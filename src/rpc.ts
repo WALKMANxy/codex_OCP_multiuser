@@ -146,6 +146,7 @@ export const CodexMultiuserRpc = Rpc.define({
       output: fast,
     },
     resetSession: { input: sessionInput, output: ok },
+    compactSession: { input: sessionInput, output: ok },
     getUsage: {
       input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
       output: usage,

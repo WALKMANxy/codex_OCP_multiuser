@@ -75,7 +75,7 @@ afterEach(async () => {
 test("every RPC method in the schema has a handler", () => {
   const methods = [
     "listProfiles", "addProfile", "removeProfile", "accountStatus", "startLogin", "loginState", "cancelLogin", "logout",
-    "chatState", "setMode", "setCodeMode", "sandboxReadiness", "setupSandbox", "setFast", "resetSession",
+    "chatState", "setMode", "setCodeMode", "sandboxReadiness", "setupSandbox", "setFast", "resetSession", "compactSession",
     "getUsage", "getChatDefaults", "setChatDefaults", "suggestProfile",
   ]
   expect(Object.keys(rpc).sort()).toEqual([...methods].sort())
@@ -167,4 +167,9 @@ test("sandbox RPCs answer on every platform", async () => {
   const { status } = await rpc.sandboxReadiness({ profileId: "codex-default" })
   expect(["ready", "notConfigured", "updateRequired", "unknown"]).toContain(status)
   if (process.platform !== "win32") expect(await rpc.setupSandbox({ profileId: "codex-default", mode: "unelevated" })).toEqual({ ok: false })
+})
+
+test("compactSession refuses a chat without a Codex thread", async () => {
+  await rejects(rpc.compactSession({ profileId: "codex-default", sessionID: "chat-9" }), /no Codex thread/)
+  await rejects(rpc.compactSession({ profileId: "nope", sessionID: "chat-9" }), /Unknown Codex profile/)
 })

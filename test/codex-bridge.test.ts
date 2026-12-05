@@ -575,3 +575,33 @@ test("switching to Auto keeps the user's workspace-write settings from their con
     await fixture.dispose()
   }
 })
+
+test("compact runs thread/compact/start on the live thread, or resumes and unsubscribes a cold one", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, effort: "low", fast: false, mode: "auto" }),
+  })
+  try {
+    const nothing = await bridge.compact(fixture.profile, "chat").then(() => new Error("resolved"), (e: Error) => e)
+    expect(nothing.message).toMatch(/no Codex thread/)
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("hi", "u1"))).stream)
+    await bridge.compact(fixture.profile, "chat")
+    let log = await fixture.log()
+    const threadId = log.find((m) => m.method === "thread/start")?.result?.thread?.id ?? log.find((m) => m.method === "turn/start")?.params.threadId
+    expect(log.filter((m) => m.method === "thread/compact/start").map((m) => m.params)).toEqual([{ threadId }])
+    expect(log.some((m) => m.method === "thread/resume")).toBe(false)
+
+    await fixture.manager.stop(fixture.profile.id)
+    await bridge.compact(fixture.profile, "chat")
+    log = await fixture.log()
+    const methods = log.map((m) => m.method).filter((m) => typeof m === "string" && m.startsWith("thread/"))
+    expect(methods.slice(-3)).toEqual(["thread/resume", "thread/compact/start", "thread/unsubscribe"])
+    expect(log.filter((m) => m.method === "thread/compact/start").at(-1)?.params).toEqual({ threadId })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

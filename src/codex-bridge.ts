@@ -1098,6 +1098,51 @@ export class CodexBridge {
     await this.threads.claim(profileId, sessionId, () => this.threads.set(profileId, sessionId, undefined))
   }
 
+  /**
+   * Asks Codex to compact the chat's thread (`thread/compact/start`). A live thread is compacted in
+   * place; otherwise it is resumed for the duration of the compaction and unsubscribed afterwards.
+   */
+  async compact(profile: ProfileInfo, sessionId: string, timeoutMs = 120_000): Promise<void> {
+    const key = this.key(profile.id, sessionId)
+    if (this.active.has(key) || this.continuations.has(key)) throw new Error("Wait for the current reply to finish first")
+    const stored = await this.threads.get(profile.id, sessionId)
+    if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
+    const live = this.handles.get(key)
+    if (live && !live.client.closed) {
+      await live.client.request("thread/compact/start", { threadId: live.threadId })
+      return
+    }
+    const lease = await this.servers.acquire(profile)
+    let unsubscribe = () => {}
+    try {
+      const { client } = lease
+      const done = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+        unsubscribe = this.servers.subscribe({
+          notification: (_profile, from, method, params) => {
+            if (from !== client || params?.threadId !== stored.threadId) return
+            if (method === "thread/compacted" || method === "turn/completed") {
+              clearTimeout(timer)
+              resolve()
+            }
+          },
+        })
+      })
+      const resumed = await client.request("thread/resume", { threadId: stored.threadId, excludeTurns: true })
+      if (resumed?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
+      try {
+        await client.request("thread/compact/start", { threadId: stored.threadId })
+        await done
+      } finally {
+        await client.request("thread/unsubscribe", { threadId: stored.threadId }, { timeoutMs: 5_000 }).catch(() => {})
+      }
+    } finally {
+      unsubscribe()
+      lease.release()
+    }
+  }
+
   async deleteSession(profileId: string, sessionId: string) {
     await this.forget(profileId, sessionId)
     await this.attachments.remove(profileId, sessionId)

@@ -365,6 +365,13 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         await bridge.forget(profileId, sessionID)
         return { ok: true }
       },
+      compactSession: async (input) => {
+        const { profileId, sessionID } = input as SessionInput
+        const profile = profileFor(profileId)
+        await ctx.session.get({ sessionID })
+        await bridge.compact(profile, sessionID)
+        return { ok: true }
+      },
       getUsage: async (input) => {
         const { profileId, force } = input as ProfileInput & { force?: boolean }
         return usage.get(profileFor(profileId), force === true)
