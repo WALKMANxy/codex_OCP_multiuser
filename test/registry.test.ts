@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { execFile } from "node:child_process"
 import { mkdtemp, mkdir, readdir, rm, symlink } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import {
@@ -11,6 +11,7 @@ import {
   resolveEffectiveProfiles,
   resolvePluginDataDir,
   updateChatDefaults,
+  validateProfileHome,
 } from "../src/registry.js"
 
 async function fixture(fn: (homeDir: string) => Promise<void>) {
@@ -72,4 +73,12 @@ test("registry and profile guards protect the default home through aliases", () 
   await symlink(codexHome, join(data, ".."), "junction")
   await expect(resolvePluginDataDir({ homeDir }, DEFAULT_PROFILE_ID)).rejects.toThrow("Codex home")
   expect(await readdir(codexHome)).toEqual([])
+}))
+
+test("the real ~/.codex stays protected when the plugin's homeDir is overridden", () => fixture(async (homeDir) => {
+  // Path checks only (realpath of the folder); nothing inside ~/.codex is read or written.
+  const real = join(homedir(), ".codex")
+  const result = await validateProfileHome(real, { homeDir, env: {} })
+  expect(result).toMatchObject({ ok: false })
+  expect(await validateProfileHome(join(real, "nested"), { homeDir, env: {} })).toMatchObject({ ok: false })
 }))

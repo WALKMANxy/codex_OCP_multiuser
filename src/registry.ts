@@ -193,8 +193,9 @@ export function resolveDefaultCodexHome(options: PathOptions = {}): string {
   return join(home, ".codex")
 }
 
+/** Never a profile home, data or deletion target: also the real `~/.codex` when `homeDir` is overridden. */
 function protectedHomes(options: PathOptions): string[] {
-  return [resolveDefaultCodexHome(options), join(options.homeDir ?? homedir(), ".codex")]
+  return [...new Set([resolveDefaultCodexHome(options), join(options.homeDir ?? homedir(), ".codex"), join(homedir(), ".codex")])]
 }
 
 function unsafeWindowsPath(path: string, platform: NodeJS.Platform): boolean {
