@@ -43,7 +43,7 @@ async function runSteps(steps, ctx) {
       const id = nextServerId++
       const answer = new Promise((r) => waiting.set(id, r))
       send({ id, method: step.request.method, params: fill(step.request.params ?? {}, ctx) })
-      await answer
+      if (!step.request.background) await answer
     } else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep))
     else if (step.waitInterrupt && !ctx.interrupted) await new Promise((r) => (ctx.interruptWaiter = r))
     else if (step.complete) {

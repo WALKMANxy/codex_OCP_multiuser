@@ -234,6 +234,79 @@ test("native file approval requires a matching started item and honors OpenCode'
   }
 })
 
+test("native command, stdin, network and permissions use separate rules and scope grants to the turn", async () => {
+  const request = (method: string, params: object) => ({ request: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } } })
+  const permissions = { fileSystem: { read: null, write: ["workspace/out"] }, network: { enabled: true } }
+  const command = "echo example"
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: { type: "commandExecution", id: "cmd", command, cwd: "workspace", status: "inProgress" } }),
+    request("item/commandExecution/requestApproval", { itemId: "cmd" }),
+    request("item/commandExecution/requestApproval", { itemId: "cmd", kind: "writeStdin" }),
+    request("item/commandExecution/requestApproval", { itemId: "cmd", networkApprovalContext: { host: "example.com", protocol: "https" } }),
+    request("item/permissions/requestApproval", { itemId: "perm", permissions }),
+    request("mcpServer/elicitation/request", { serverName: "example", mode: "url", url: "https://example.com", message: "Open URL" }),
+    { complete: "completed" },
+  ]] })
+  const seen: ApprovalInput[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => {
+      seen.push(input)
+      if (input.action === "codex.stdin") throw { _tag: "Tool.Error" }
+    },
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("approve", "u1"))).stream)
+    expect(seen.map((input) => input.action)).toEqual([
+      "codex.execute", "codex.stdin", "codex.network", "codex.permissions", "codex.network", "codex.mcp",
+    ])
+    expect(seen[2].save).toEqual(["example.com"])
+    expect(seen[4].save).toBeUndefined()
+    const responses = (await fixture.log()).filter((message) => message.result)
+    expect(responses.map((message) => message.result)).toEqual([
+      { decision: "accept" }, { decision: "decline" }, { decision: "accept" }, { permissions, scope: "turn" },
+      { action: "accept", content: null, _meta: null },
+    ])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("interrupt withdraws pending OpenCode approval and sends a cancellation only once", async () => {
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: { type: "commandExecution", id: "cmd", command: "echo example", cwd: "workspace" } }),
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "$THREAD", turnId: "$TURN", itemId: "cmd" } } },
+    { waitInterrupt: true },
+    { complete: "interrupted" },
+  ]] })
+  const asked = Promise.withResolvers<string>()
+  const pending = Promise.withResolvers<void>()
+  const withdrawn: string[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => {
+      asked.resolve(input.metadata.codexApprovalId as string)
+      return pending.promise
+    },
+    cancelPermission: async (_, id) => { withdrawn.push(id) },
+  })
+  try {
+    const run = drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("stop", "u1"))).stream)
+    const approvalId = await asked.promise
+    bridge.interruptSession("chat")
+    pending.resolve()
+    await run
+    expect(withdrawn).toEqual([approvalId])
+    expect((await fixture.log()).filter((message) => message.result).map((message) => message.result)).toEqual([{ decision: "cancel" }])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("resuming a thread continued elsewhere reports local progress without replaying it", async () => {
   const fixture = await serverFixture({ handlers: {
     "thread/resume": { result: { thread: { id: "$THREAD" }, initialTurnsPage: { data: [{ id: "external-turn" }] } } },

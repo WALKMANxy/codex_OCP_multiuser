@@ -49,6 +49,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const replacing = new Set<string>()
   const controller = new AbortController()
   const steering = new Map<string, AbortController>()
+  const withdrawnApprovals = new Set<string>()
   const settings = new ChatSettings(paths)
   const sandbox = new WindowsSandbox(servers)
   const background = (promise: Promise<unknown>) => { void promise.catch(() => {}) }
@@ -88,6 +89,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     modelContext: (profile, model, window) => background(catalog.context(profile, model, window)),
     assertPermission: ctx.permission?.assert ? (input) => ctx.permission.assert(input) : undefined,
     cancelPermission: ctx.permission?.list ? async (sessionID, approvalId) => {
+      withdrawnApprovals.add(approvalId)
+      if (withdrawnApprovals.size > 1_024) withdrawnApprovals.delete(withdrawnApprovals.values().next().value!)
       const pending = await ctx.permission.list({ sessionID })
       for (const request of pending) {
         if (request.metadata?.codexApprovalId === approvalId) {
@@ -333,13 +336,18 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       for await (const event of ctx.event.subscribe({
         types: [
           "session.inbox.enqueued", "session.inbox.cancelled", "session.inbox.delivery.changed",
-          "session.execution.interrupted", "session.execution.failed", "session.deleted",
+          "session.execution.interrupted", "session.execution.failed", "session.deleted", "permission.asked",
         ],
         signal: controller.signal,
       })) {
         if (event.location?.directory && !samePath(cwd, event.location.directory)) continue
         const { sessionID } = event.data
-        if (event.type === "session.inbox.enqueued") {
+        if (event.type === "permission.asked") {
+          const approvalId = event.data.metadata?.codexApprovalId
+          if (typeof approvalId === "string" && withdrawnApprovals.has(approvalId)) {
+            background(ctx.permission.reply({ sessionID, requestID: event.data.id, decision: "reject" }))
+          }
+        } else if (event.type === "session.inbox.enqueued") {
           const { item } = event.data
           if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
               !item.payload.skills?.length && !item.payload.agents?.length) {
