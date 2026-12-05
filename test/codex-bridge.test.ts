@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { CodexBridge, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
@@ -548,9 +550,11 @@ test("a Codex error notification is redacted and the failed turn does not add a 
 })
 
 test("switching to Auto keeps the user's workspace-write settings from their config", async () => {
+  // Absolute on every platform; the scenario is written before fixture.dir exists.
+  const extra = join(tmpdir(), "codex-extra-root")
   const fixture = await serverFixture({ handlers: {
     "config/read": { result: { config: { sandbox_workspace_write: {
-      writable_roots: ["C:/extra"], network_access: true, exclude_tmpdir_env_var: true, exclude_slash_tmp: false,
+      writable_roots: [extra], network_access: true, exclude_tmpdir_env_var: true, exclude_slash_tmp: false,
     } } } },
   } })
   let mode: ApprovalMode = "ask"
@@ -566,7 +570,7 @@ test("switching to Auto keeps the user's workspace-write settings from their con
     const log = await fixture.log()
     expect(log.filter((message) => message.method === "turn/start").map((message) => message.params.sandboxPolicy)).toEqual([
       undefined,
-      { type: "workspaceWrite", writableRoots: ["C:/extra"], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: false },
+      { type: "workspaceWrite", writableRoots: [extra], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: false },
       undefined,
     ])
     expect(log.filter((message) => message.method === "config/read").map((message) => message.params)).toEqual([{ includeLayers: false, cwd: fixture.dir }])
