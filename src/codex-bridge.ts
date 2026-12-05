@@ -255,7 +255,7 @@ export class CodexBridge {
     const sessionId = !generate && kind !== "generate" ? options.headers?.["x-opencode-session-id"] : undefined
     const key = this.key(profile.id, sessionId || randomUUID())
     const waiting = this.continuations.get(key)
-    if (waiting && !waiting.step) {
+    if (waiting && !waiting.step && waiting.profile.codexHome === profile.codexHome) {
       const { results, following } = resultFromPrompt(options.prompt, waiting.deliveredTools)
       const continuation = results.size || options.prompt.some((message) => message.role === "assistant" &&
         message.content.some((part) => part.type === "tool-call" && waiting.deliveredTools.has(part.toolCallId)))
@@ -915,6 +915,7 @@ export class CodexBridge {
   }
 
   interruptSession(sessionId: string) {
+    this.abandonToolStep(sessionId)
     for (const run of this.active.values()) if (run.sessionId === sessionId) this.interrupt(run)
   }
 
@@ -933,6 +934,12 @@ export class CodexBridge {
   }
 
   async settleProfile(profileId: string): Promise<void> {
+    for (const run of this.continuations.values()) {
+      if (run.profile.id !== profileId) continue
+      this.clearContinuation(run)
+      run.deliveredTools.clear()
+      this.interrupt(run)
+    }
     const runs = [...this.active.values()].filter((run) => run.profile.id === profileId)
     for (const run of runs) this.interrupt(run)
     await Promise.all(runs.map((run) => run.done.promise))

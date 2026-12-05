@@ -92,18 +92,43 @@ export function mcpQuestions(schema: unknown): QuestionPlan | undefined {
     if (!field) return
     const multiple = field.type === "array"
     const item = multiple ? record(field.items) : field
-    const kind = item?.type
+    const kind = item?.type ?? (multiple && item && (Array.isArray(item.enum) || Array.isArray(item.anyOf)) ? "string" : undefined)
     if (field.writeOnly === true || field.format === "password" || !item ||
         (kind !== "string" && kind !== "number" && kind !== "integer" && kind !== "boolean")) return
     const choices = kind === "boolean" ? [true, false] : Array.isArray(item.enum) ? item.enum : undefined
-    const labels = new Map(choices?.filter((value) => typeof value === kind).map((value) => [String(value), value]) ?? [])
-    if (choices && labels.size !== choices.length || multiple && !labels.size) return
+    const titled = Array.isArray(item.oneOf) ? item.oneOf : Array.isArray(item.anyOf) ? item.anyOf : undefined
+    const labels = new Map<string, unknown>()
+    if (titled) {
+      for (const alternative of titled) {
+        const option = record(alternative)
+        if (typeof option?.const !== "string" || typeof option?.title !== "string") return
+        let label = option.title
+        for (let n = 2; labels.has(label); n++) label = `${option.title} (${n})`
+        labels.set(label, option.const)
+      }
+    } else if (choices) {
+      const enumNames = Array.isArray(item.enumNames) ? item.enumNames : []
+      for (const [index, choice] of choices.entries()) {
+        if (typeof choice !== (kind === "integer" ? "number" : kind)) return
+        const title = typeof enumNames[index] === "string" ? enumNames[index] : String(choice)
+        let label = title
+        for (let n = 2; labels.has(label); n++) label = `${title} (${n})`
+        labels.set(label, choice)
+      }
+    }
+    if ((choices || titled || multiple) && !labels.size) return
     const convert = (value: string): unknown => {
       if (labels.size) return labels.get(value)
-      if (kind === "string") return value
+      if (kind === "string") {
+        if ((typeof item.minLength === "number" && value.length < item.minLength) ||
+            (typeof item.maxLength === "number" && value.length > item.maxLength)) return undefined
+        return value
+      }
       if (!value.trim()) return undefined
       const number = Number(value)
-      return Number.isFinite(number) && (kind !== "integer" || Number.isInteger(number)) ? number : undefined
+      return Number.isFinite(number) && (kind !== "integer" || Number.isInteger(number)) &&
+        (typeof item.minimum !== "number" || number >= item.minimum) &&
+        (typeof item.maximum !== "number" || number <= item.maximum) ? number : undefined
     }
     fields.push({
       key,
@@ -111,7 +136,13 @@ export function mcpQuestions(schema: unknown): QuestionPlan | undefined {
         header: "MCP request", question: String(field.title ?? field.description ?? key),
         options: [...labels.keys()].map((label) => ({ label, description: "" })), custom: !labels.size, multiple,
       },
-      convert: (values) => multiple ? values.map(convert).filter((value) => value !== undefined) : values.length ? convert(values[0]) : undefined,
+      convert: (values) => {
+        if (!multiple) return values.length ? convert(values[0]) : undefined
+        const selected = [...new Set(values.map(convert).filter((value) => value !== undefined))]
+        if ((typeof field.minItems === "number" && selected.length < field.minItems) ||
+            (typeof field.maxItems === "number" && selected.length > field.maxItems)) return undefined
+        return selected
+      },
     })
   }
   if (!fields.length) return

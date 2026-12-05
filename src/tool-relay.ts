@@ -91,6 +91,6 @@ export function toolResponse(output: LanguageModelV3ToolResultOutput | undefined
   }
   return {
     success: output.type === "json" || output.type === "text",
-    contentItems: [{ type: "inputText", text: typeof output.value === "string" ? output.value : JSON.stringify(output.value) }],
+    contentItems: [{ type: "inputText", text: output.type === "json" || output.type === "error-json" ? JSON.stringify(output.value) : output.value }],
   }
 }

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge } from "../src/codex-bridge.js"
+import { mcpQuestions } from "../src/question-bridge.js"
 import { serverFixture } from "./server-fixture.js"
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
@@ -174,6 +175,52 @@ test("input admitted at a tool boundary falls back to one follow-up when Codex r
     expect(final.filter((part) => part.type === "finish")).toHaveLength(1)
     const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
     expect(turns.map((message) => [message.params.threadId, message.params.clientUserMessageId])).toEqual([["thread-1", "u1"], ["thread-1", "u2"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("MCP forms translate labels, multiselect and primitive values back into typed answers", () => {
+  const plan = mcpQuestions({
+    type: "object", required: ["choice", "many", "count", "enabled"],
+    properties: {
+      choice: { type: "string", oneOf: [{ title: "Friendly", const: "raw-value" }] },
+      many: { type: "array", items: { anyOf: [{ title: "Two, three", const: "pair" }, { title: "One", const: "single" }] } },
+      count: { type: "integer", minimum: 1, maximum: 3 },
+      enabled: { type: "boolean" },
+    },
+  })
+  expect(plan?.questions[0].options[0].label).toBe("Friendly")
+  expect(plan?.reply({ type: "json", value: { answers: [["Friendly"], ["Two, three", "One"], ["2"], ["true"]] } })).toEqual({
+    action: "accept", content: { choice: "raw-value", many: ["pair", "single"], count: 2, enabled: true }, _meta: null,
+  })
+  expect(plan?.reply({ type: "json", value: { answers: [["Friendly"], ["One"], ["10"], ["true"]] } })).toEqual({
+    action: "cancel", content: null, _meta: null,
+  })
+})
+
+test("interrupt between tool steps cancels the pending call and does not swallow the next user message", async () => {
+  const fixture = await serverFixture({ turns: [
+    [request(), { waitInterrupt: true }, { complete: "interrupted" }],
+    [delta("next turn"), { complete: "completed" }],
+  ] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const first = call("u1", "use tool")
+    await drain((await model.doStream(first)).stream)
+    bridge.interruptSession("chat")
+    const next = resume(first, "tool-1", "cancelled", true)
+    next.headers = { ...next.headers, "x-opencode-user-message-id": "u2" }
+    next.prompt.push({ role: "user", content: [{ type: "text", text: "new request" }] })
+    const result = await drain((await model.doStream(next)).stream)
+    expect(result.find((part) => part.type === "text-delta")).toMatchObject({ delta: "next turn" })
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(2)
+    expect(log.find((message) => message.result?.success === false)?.result.contentItems[0].text).toBe("The Codex turn was interrupted.")
   } finally {
     await bridge.dispose()
     await fixture.dispose()
