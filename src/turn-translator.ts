@@ -1,0 +1,914 @@
+import type { JSONValue, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+
+/** Max characters kept from a single tool result forwarded to OpenCode. */
+export const MAX_TOOL_RESULT_CHARS = 30_000
+/** Max characters of a progress/subagent line snippet. */
+const MAX_PROGRESS_SNIPPET = 160
+const MAX_TITLE_CHARS = 80
+
+type RecordObj = Record<string, unknown>
+
+interface EmittedTool {
+  readonly name: string
+  resolved: boolean
+}
+
+function isRecord(value: unknown): value is RecordObj {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+function stringifyInput(input: unknown): string {
+  if (input === undefined || input === null) return "{}"
+  try {
+    return JSON.stringify(input)
+  } catch {
+    return "{}"
+  }
+}
+
+/** Flattens MCP `result.content` (or arbitrary JSON content blocks) to plain text. */
+function mcpContentToText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) {
+    if (content === undefined || content === null) return ""
+    return stringifyInput(content)
+  }
+  const chunks: string[] = []
+  for (const block of content) {
+    if (typeof block === "string") {
+      chunks.push(block)
+      continue
+    }
+    if (!isRecord(block)) continue
+    if (block.type === "text" && typeof block.text === "string") {
+      chunks.push(block.text)
+    } else if (block.type === "image") {
+      chunks.push("[image]")
+    } else if (block.type === "audio") {
+      chunks.push("[audio]")
+    } else if (block.type === "resource" && isRecord(block.resource)) {
+      const text = asString(block.resource.text)
+      chunks.push(text ?? `[resource:${asString(block.resource.uri) ?? ""}]`)
+    } else if (typeof block.type === "string") {
+      chunks.push(`[${block.type}]`)
+    } else {
+      chunks.push(stringifyInput(block))
+    }
+  }
+  return chunks.join("\n")
+}
+
+/** Flattens `dynamicToolCall.contentItems` to plain text. */
+function dynamicContentToText(contentItems: unknown): string {
+  if (!Array.isArray(contentItems)) return ""
+  const chunks: string[] = []
+  for (const item of contentItems) {
+    if (!isRecord(item)) continue
+    if (item.type === "inputText" && typeof item.text === "string") {
+      chunks.push(item.text)
+    } else if (item.type === "inputImage") {
+      chunks.push("[image]")
+    } else if (item.type === "inputAudio") {
+      chunks.push("[audio]")
+    } else if (typeof item.type === "string") {
+      chunks.push(`[${item.type}]`)
+    }
+  }
+  return chunks.join("\n")
+}
+
+interface NormalizedFileChange {
+  readonly path: string
+  readonly kind: { readonly type: string; readonly move_path?: string | null }
+  readonly diff: string
+}
+
+function normalizeFileChanges(raw: unknown): NormalizedFileChange[] {
+  if (!Array.isArray(raw)) return []
+  const changes: NormalizedFileChange[] = []
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue
+    const path = asString(entry.path) ?? ""
+    const rawKind = isRecord(entry.kind) ? entry.kind : {}
+    const kindType = asString(rawKind.type) ?? "update"
+    const movePath = asString(rawKind.move_path)
+    const diff = asString(entry.diff) ?? ""
+    changes.push({
+      path,
+      kind: movePath !== undefined ? { type: kindType, move_path: movePath } : { type: kindType },
+      diff,
+    })
+  }
+  return changes
+}
+
+function mapTodoStatus(status: unknown): "pending" | "in_progress" | "completed" {
+  if (status === "inProgress" || status === "in_progress") return "in_progress"
+  if (status === "completed") return "completed"
+  return "pending"
+}
+
+function describeCommandItem(item: RecordObj): { toolName: string; title: string; input: RecordObj } {
+  const command = asString(item.command) ?? ""
+  const cwd = asString(item.cwd)
+  const actions = Array.isArray(item.commandActions) ? item.commandActions.filter(isRecord) : []
+
+  if (actions.length === 1) {
+    const action = actions[0]
+    if (action.type === "read") {
+      const filePath = asString(action.path)
+      if (filePath) {
+        const name = asString(action.name) || filePath
+        return {
+          toolName: "read",
+          title: truncate(oneLine(name), MAX_TITLE_CHARS),
+          input: { filePath, ...(command ? { command } : {}) },
+        }
+      }
+    } else if (action.type === "search") {
+      const pattern = asString(action.query)
+      if (pattern) {
+        const path = asString(action.path)
+        return {
+          toolName: "grep",
+          title: truncate(oneLine(path ? `${pattern} in ${path}` : pattern), MAX_TITLE_CHARS),
+          input: { pattern, ...(path ? { path } : {}) },
+        }
+      }
+    } else if (action.type === "listFiles") {
+      const path = asString(action.path) ?? cwd ?? "."
+      return {
+        toolName: "list",
+        title: truncate(oneLine(path), MAX_TITLE_CHARS),
+        input: { path },
+      }
+    }
+  }
+
+  const description = truncate(oneLine(command), 120)
+  return {
+    toolName: "bash",
+    title: truncate(oneLine(command), MAX_TITLE_CHARS) || "bash",
+    input: {
+      command,
+      ...(cwd ? { cwd, workdir: cwd } : {}),
+      ...(description ? { description } : {}),
+    },
+  }
+}
+
+/**
+ * Pure translator from `codex app-server` turn notifications into AI SDK
+ * `LanguageModelV3StreamPart`s for OpenCode.
+ */
+export class TurnTranslator {
+  private readonly threadId: string
+  private readonly turnId: string | undefined
+
+  private openTextId: string | null = null
+  private openReasoningId: string | null = null
+  private syntheticCounter = 0
+
+  /** Text/plan item ids that have already streamed deltas or emitted completed text. */
+  private readonly streamedTextIds = new Set<string>()
+  /** Reasoning item ids that have already streamed deltas or emitted completed reasoning. */
+  private readonly streamedReasoningIds = new Set<string>()
+  /** One-shot progress/error item ids already emitted (deduplicates started + completed). */
+  private readonly seenItemIds = new Set<string>()
+
+  /** Provider-executed tool calls emitted during this turn, keyed by item id. */
+  private readonly emittedTools = new Map<string, EmittedTool>()
+  /** Buffered commandExecution output deltas, keyed by item id. */
+  private readonly commandOutputs = new Map<string, string>()
+  /** Latest fileChange patches, keyed by item id. */
+  private readonly fileChanges = new Map<string, NormalizedFileChange[]>()
+  /** Queued progress lines (subagents, warnings, etc.) flushed between text/reasoning blocks. */
+  private progressQueue: string[] = []
+
+  constructor(opts: { threadId: string; turnId?: string }) {
+    this.threadId = opts.threadId
+    this.turnId = opts.turnId
+  }
+
+  handle(method: string, params: unknown): LanguageModelV3StreamPart[] {
+    if (typeof method !== "string" || !isRecord(params)) return []
+
+    // Warnings may omit threadId (null/undefined) when global.
+    if (method === "warning") {
+      const pThread = params.threadId
+      if (typeof pThread === "string" && pThread !== this.threadId) return []
+      const message = asString(params.message)
+      if (!message || !message.trim()) return []
+      const out: LanguageModelV3StreamPart[] = []
+      this.queueProgress(`Warning: ${truncate(oneLine(message), MAX_PROGRESS_SNIPPET)}`, out)
+      return out
+    }
+
+    if (params.threadId !== this.threadId) return []
+    if (this.turnId !== undefined && typeof params.turnId === "string" && params.turnId !== this.turnId) {
+      return []
+    }
+
+    const out: LanguageModelV3StreamPart[] = []
+
+    switch (method) {
+      case "item/started":
+        this.handleItemStarted(params.item, out)
+        return out
+      case "item/completed":
+        this.handleItemCompleted(params.item, out)
+        return out
+      case "item/agentMessage/delta":
+      case "item/plan/delta":
+        this.handleTextDelta(params, out)
+        return out
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta":
+        this.handleReasoningDelta(params, out)
+        return out
+      case "item/reasoning/summaryPartAdded":
+        this.handleReasoningSummaryPartAdded(params, out)
+        return out
+      case "item/commandExecution/outputDelta":
+        this.handleCommandOutputDelta(params)
+        return out
+      case "item/fileChange/patchUpdated":
+        this.handleFileChangePatchUpdated(params)
+        return out
+      case "item/mcpToolCall/progress":
+        this.handleMcpProgress(params, out)
+        return out
+      case "turn/plan/updated":
+        this.handleTurnPlanUpdated(params, out)
+        return out
+      case "thread/compacted":
+        this.queueProgress("Context compacted", out)
+        return out
+      case "model/rerouted":
+        this.handleModelRerouted(params, out)
+        return out
+      case "error":
+        this.handleErrorNotification(params, out)
+        return out
+      default:
+        return out
+    }
+  }
+
+  /** Closes any open text/reasoning blocks and flushes queued progress lines. */
+  finish(): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    this.closeOpenBlocks(out)
+    return out
+  }
+
+  private closeTextAndReasoning(out: LanguageModelV3StreamPart[]): void {
+    if (this.openTextId !== null) {
+      out.push({ type: "text-end", id: this.openTextId })
+      this.openTextId = null
+    }
+    if (this.openReasoningId !== null) {
+      out.push({ type: "reasoning-end", id: this.openReasoningId })
+      this.openReasoningId = null
+    }
+  }
+
+  private closeOpenBlocks(out: LanguageModelV3StreamPart[]): void {
+    this.closeTextAndReasoning(out)
+    this.flushProgress(out)
+  }
+
+  private ensureText(itemId: string, out: LanguageModelV3StreamPart[]): void {
+    if (this.openTextId === itemId) return
+    this.closeOpenBlocks(out)
+    this.openTextId = itemId
+    out.push({ type: "text-start", id: itemId })
+  }
+
+  private ensureReasoning(itemId: string, out: LanguageModelV3StreamPart[]): void {
+    if (this.openReasoningId === itemId) return
+    this.closeOpenBlocks(out)
+    this.openReasoningId = itemId
+    out.push({ type: "reasoning-start", id: itemId })
+  }
+
+  private queueProgress(line: string, out: LanguageModelV3StreamPart[]): void {
+    this.progressQueue.push(line)
+    if (this.openTextId === null && this.openReasoningId === null) {
+      this.flushProgress(out)
+    }
+  }
+
+  private flushProgress(out: LanguageModelV3StreamPart[]): void {
+    if (this.progressQueue.length === 0) return
+    const lines = this.progressQueue
+    this.progressQueue = []
+    const id = `progress-${++this.syntheticCounter}`
+    out.push({ type: "reasoning-start", id })
+    out.push({ type: "reasoning-delta", id, delta: `${lines.join("\n")}\n` })
+    out.push({ type: "reasoning-end", id })
+  }
+
+  private emitToolStart(
+    toolCallId: string,
+    toolName: string,
+    input: unknown,
+    title: string,
+    out: LanguageModelV3StreamPart[],
+  ): void {
+    if (this.emittedTools.has(toolCallId)) return
+    this.closeOpenBlocks(out)
+    const serialized = stringifyInput(input)
+    this.emittedTools.set(toolCallId, { name: toolName, resolved: false })
+    out.push({
+      type: "tool-input-start",
+      id: toolCallId,
+      toolName,
+      providerExecuted: true,
+      dynamic: true,
+      title,
+    })
+    out.push({
+      type: "tool-input-end",
+      id: toolCallId,
+    })
+    out.push({
+      type: "tool-call",
+      toolCallId,
+      toolName,
+      input: serialized,
+      providerExecuted: true,
+      dynamic: true,
+    })
+  }
+
+  private emitToolResult(
+    toolCallId: string,
+    fallbackToolName: string,
+    result: JSONValue,
+    isError: boolean,
+    out: LanguageModelV3StreamPart[],
+  ): void {
+    const entry = this.emittedTools.get(toolCallId)
+    if (!entry) return
+    if (entry.resolved) return
+    entry.resolved = true
+    this.closeOpenBlocks(out)
+    out.push({
+      type: "tool-result",
+      toolCallId,
+      toolName: entry.name || fallbackToolName,
+      result,
+      isError,
+      providerExecuted: true,
+      dynamic: true,
+    } as LanguageModelV3StreamPart)
+  }
+
+  private handleTextDelta(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const itemId = asString(params.itemId)
+    const delta = asString(params.delta)
+    if (!itemId || !delta) return
+    this.ensureText(itemId, out)
+    this.streamedTextIds.add(itemId)
+    out.push({ type: "text-delta", id: itemId, delta })
+  }
+
+  private handleReasoningDelta(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const itemId = asString(params.itemId)
+    const delta = asString(params.delta)
+    if (!itemId || !delta) return
+    this.ensureReasoning(itemId, out)
+    this.streamedReasoningIds.add(itemId)
+    out.push({ type: "reasoning-delta", id: itemId, delta })
+  }
+
+  private handleReasoningSummaryPartAdded(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const itemId = asString(params.itemId)
+    if (!itemId) return
+    if (!this.streamedReasoningIds.has(itemId)) return
+    this.ensureReasoning(itemId, out)
+    out.push({ type: "reasoning-delta", id: itemId, delta: "\n\n" })
+  }
+
+  private handleCommandOutputDelta(params: RecordObj): void {
+    const itemId = asString(params.itemId)
+    const delta = asString(params.delta)
+    if (!itemId || !delta) return
+    const prev = this.commandOutputs.get(itemId) ?? ""
+    if (prev.length >= MAX_TOOL_RESULT_CHARS) return
+    const remaining = MAX_TOOL_RESULT_CHARS - prev.length
+    this.commandOutputs.set(itemId, prev + delta.slice(0, remaining))
+  }
+
+  private handleFileChangePatchUpdated(params: RecordObj): void {
+    const itemId = asString(params.itemId)
+    if (!itemId) return
+    const changes = normalizeFileChanges(params.changes)
+    if (changes.length > 0) this.fileChanges.set(itemId, changes)
+  }
+
+  private handleMcpProgress(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const itemId = asString(params.itemId)
+    const message = asString(params.message)
+    if (!message || !message.trim()) return
+    const label = (itemId && this.emittedTools.get(itemId)?.name) || "mcp"
+    this.queueProgress(`[${label}] ${truncate(oneLine(message), MAX_PROGRESS_SNIPPET)}`, out)
+  }
+
+  private handleTurnPlanUpdated(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const rawPlan = Array.isArray(params.plan) ? params.plan : []
+    const explanation = asString(params.explanation)
+    const todos: Array<{ id: string; content: string; status: "pending" | "in_progress" | "completed"; priority: "medium" }> = []
+    for (let i = 0; i < rawPlan.length; i++) {
+      const entry = rawPlan[i]
+      if (!isRecord(entry)) continue
+      const step = asString(entry.step)
+      if (!step) continue
+      todos.push({
+        id: String(i + 1),
+        content: step,
+        status: mapTodoStatus(entry.status),
+        priority: "medium",
+      })
+    }
+    if (todos.length === 0 && !explanation) return
+
+    const id = `plan-${++this.syntheticCounter}`
+    const input: RecordObj = { todos, ...(explanation ? { explanation } : {}) }
+    const title = explanation ? truncate(oneLine(explanation), MAX_TITLE_CHARS) : "Update plan"
+    this.emitToolStart(id, "todowrite", input, title, out)
+    this.emitToolResult(
+      id,
+      "todowrite",
+      explanation || `${todos.length} todo${todos.length === 1 ? "" : "s"}`,
+      false,
+      out,
+    )
+  }
+
+  private handleModelRerouted(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const fromModel = asString(params.fromModel)
+    const toModel = asString(params.toModel)
+    if (!toModel) return
+    const reason = asString(params.reason)
+    const fromPart = fromModel ? ` from ${fromModel}` : ""
+    const reasonPart = reason ? ` (${reason})` : ""
+    this.queueProgress(`Model rerouted${fromPart} to ${toModel}${reasonPart}`, out)
+  }
+
+  private handleErrorNotification(params: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const errObj = isRecord(params.error) ? params.error : {}
+    const message = asString(errObj.message) || "Codex error"
+    const willRetry = params.willRetry === true
+    if (willRetry) {
+      this.queueProgress(`Retrying: ${truncate(oneLine(message), MAX_PROGRESS_SNIPPET)}`, out)
+      return
+    }
+    this.closeOpenBlocks(out)
+    out.push({ type: "error", error: new Error(message) })
+  }
+
+  private handleItemStarted(rawItem: unknown, out: LanguageModelV3StreamPart[]): void {
+    if (!isRecord(rawItem)) return
+    const type = asString(rawItem.type)
+    const id = asString(rawItem.id)
+    if (!type || !id) return
+
+    switch (type) {
+      case "userMessage":
+      case "hookPrompt":
+      case "functionCallOutput":
+      case "sleep":
+      case "agentMessage":
+      case "plan":
+      case "reasoning":
+        return
+
+      case "commandExecution": {
+        const { toolName, title, input } = describeCommandItem(rawItem)
+        this.emitToolStart(id, toolName, input, title, out)
+        return
+      }
+
+      case "fileChange": {
+        const changes = normalizeFileChanges(rawItem.changes)
+        this.fileChanges.set(id, changes)
+        const title =
+          changes.length === 1 && changes[0].path
+            ? truncate(changes[0].path, MAX_TITLE_CHARS)
+            : changes.length > 1
+              ? `apply_patch (${changes.length} files)`
+              : "apply_patch"
+        this.emitToolStart(id, "apply_patch", { changes }, title, out)
+        return
+      }
+
+      case "mcpToolCall": {
+        const server = asString(rawItem.server) ?? ""
+        const tool = asString(rawItem.tool) ?? ""
+        const toolName = server && tool ? `${server}_${tool}` : tool || server || "mcp_tool"
+        const title = server && tool ? `${server}/${tool}` : toolName
+        this.emitToolStart(id, toolName, rawItem.arguments ?? {}, title, out)
+        return
+      }
+
+      case "dynamicToolCall": {
+        const namespace = asString(rawItem.namespace)
+        const tool = asString(rawItem.tool) ?? "dynamic_tool"
+        const toolName = namespace ? `${namespace}.${tool}` : tool
+        this.emitToolStart(id, toolName, rawItem.arguments ?? {}, toolName, out)
+        return
+      }
+
+      case "webSearch": {
+        const query = asString(rawItem.query) ?? ""
+        const action = isRecord(rawItem.action) ? rawItem.action : undefined
+        const actionQuery = action ? asString(action.query) : undefined
+        const actionUrl = action ? asString(action.url) : undefined
+        const effectiveQuery = query || actionQuery || ""
+        const title = truncate(oneLine(effectiveQuery || actionUrl || "websearch"), MAX_TITLE_CHARS)
+        this.emitToolStart(
+          id,
+          "websearch",
+          { query: effectiveQuery, ...(action ? { action } : {}) },
+          title,
+          out,
+        )
+        return
+      }
+
+      case "imageView": {
+        const path = asString(rawItem.path) ?? ""
+        this.emitToolStart(id, "read", { filePath: path }, truncate(path || "imageView", MAX_TITLE_CHARS), out)
+        return
+      }
+
+      case "imageGeneration": {
+        const prompt = asString(rawItem.revisedPrompt) ?? ""
+        this.emitToolStart(
+          id,
+          "image_generation",
+          { ...(prompt ? { prompt } : {}) },
+          truncate(oneLine(prompt) || "image_generation", MAX_TITLE_CHARS),
+          out,
+        )
+        return
+      }
+
+      case "collabAgentToolCall": {
+        const tool = asString(rawItem.tool) ?? "agent"
+        const prompt = asString(rawItem.prompt)
+        const model = asString(rawItem.model)
+        const modelTag = model ? ` (${model})` : ""
+        const detail = prompt ? `: ${truncate(oneLine(prompt), MAX_PROGRESS_SNIPPET)}` : ""
+        this.queueProgress(`▸ Subagent ${tool}${modelTag}${detail}`, out)
+        return
+      }
+
+      case "subAgentActivity":
+        this.emitSubAgentActivity(id, rawItem, out)
+        return
+
+      case "contextCompaction":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          this.queueProgress("Context compacted", out)
+        }
+        return
+
+      case "enteredReviewMode":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          const review = asString(rawItem.review)
+          const detail = review ? `: ${truncate(oneLine(review), MAX_PROGRESS_SNIPPET)}` : ""
+          this.queueProgress(`Entered review mode${detail}`, out)
+        }
+        return
+
+      case "exitedReviewMode":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          const review = asString(rawItem.review)
+          const detail = review ? `: ${truncate(oneLine(review), MAX_PROGRESS_SNIPPET)}` : ""
+          this.queueProgress(`Exited review mode${detail}`, out)
+        }
+        return
+
+      case "error":
+        this.emitErrorItem(id, rawItem, out)
+        return
+    }
+  }
+
+  private handleItemCompleted(rawItem: unknown, out: LanguageModelV3StreamPart[]): void {
+    if (!isRecord(rawItem)) return
+    const type = asString(rawItem.type)
+    const id = asString(rawItem.id)
+    if (!type || !id) return
+
+    switch (type) {
+      case "userMessage":
+      case "hookPrompt":
+      case "functionCallOutput":
+      case "sleep":
+        return
+
+      case "agentMessage":
+      case "plan": {
+        const text = asString(rawItem.text) ?? ""
+        if (this.streamedTextIds.has(id)) {
+          if (this.openTextId === id) {
+            this.closeOpenBlocks(out)
+          }
+        } else if (text.length > 0) {
+          this.ensureText(id, out)
+          this.streamedTextIds.add(id)
+          out.push({ type: "text-delta", id, delta: text })
+          this.closeOpenBlocks(out)
+        } else if (this.openTextId === id) {
+          this.closeOpenBlocks(out)
+        }
+        return
+      }
+
+      case "reasoning": {
+        if (this.streamedReasoningIds.has(id)) {
+          if (this.openReasoningId === id) {
+            this.closeOpenBlocks(out)
+          }
+          return
+        }
+        const summaryParts = Array.isArray(rawItem.summary)
+          ? rawItem.summary.filter((s): s is string => typeof s === "string" && s.length > 0)
+          : []
+        const contentParts = Array.isArray(rawItem.content)
+          ? rawItem.content.filter((s): s is string => typeof s === "string" && s.length > 0)
+          : []
+        const combined = [...summaryParts, ...contentParts].join("\n\n")
+        if (combined.length > 0) {
+          this.ensureReasoning(id, out)
+          this.streamedReasoningIds.add(id)
+          out.push({ type: "reasoning-delta", id, delta: combined })
+          this.closeOpenBlocks(out)
+        } else if (this.openReasoningId === id) {
+          this.closeOpenBlocks(out)
+        }
+        return
+      }
+
+      case "commandExecution": {
+        if (!this.emittedTools.has(id)) {
+          const { toolName, title, input } = describeCommandItem(rawItem)
+          this.emitToolStart(id, toolName, input, title, out)
+        }
+        const status = asString(rawItem.status) ?? "completed"
+        const exitCode = asNumber(rawItem.exitCode)
+        const durationMs = asNumber(rawItem.durationMs)
+        const buffered = this.commandOutputs.get(id) ?? ""
+        this.commandOutputs.delete(id)
+        const aggregated = asString(rawItem.aggregatedOutput)
+        const rawOutput = aggregated && aggregated.length > 0 ? aggregated : buffered
+        const isError =
+          status === "failed" ||
+          status === "declined" ||
+          (exitCode !== undefined && exitCode !== 0)
+        const output =
+          truncate(rawOutput, MAX_TOOL_RESULT_CHARS) ||
+          (status === "declined" ? "Declined" : status === "failed" ? "Command failed" : "")
+        const result: Record<string, JSONValue> = {
+          output,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(status === "declined" ? { status } : {}),
+        }
+        this.emitToolResult(id, "bash", result, isError, out)
+        return
+      }
+
+      case "fileChange": {
+        const incoming = normalizeFileChanges(rawItem.changes)
+        const stored = this.fileChanges.get(id) ?? []
+        const changes = incoming.length > 0 ? incoming : stored
+        this.fileChanges.delete(id)
+        if (!this.emittedTools.has(id)) {
+          const title =
+            changes.length === 1 && changes[0].path
+              ? truncate(changes[0].path, MAX_TITLE_CHARS)
+              : changes.length > 1
+                ? `apply_patch (${changes.length} files)`
+                : "apply_patch"
+          this.emitToolStart(id, "apply_patch", { changes }, title, out)
+        }
+        const status = asString(rawItem.status) ?? "completed"
+        const isError = status === "failed" || status === "declined"
+        const diffSummary = changes
+          .map((c) => (c.diff ? `--- ${c.path} (${c.kind.type})\n${c.diff}` : `${c.kind.type}: ${c.path}`))
+          .join("\n")
+        const result: Record<string, JSONValue> = {
+          status,
+          files: changes.map((c) => c.path),
+          ...(diffSummary ? { diff: truncate(diffSummary, MAX_TOOL_RESULT_CHARS) } : {}),
+        }
+        this.emitToolResult(id, "apply_patch", result, isError, out)
+        return
+      }
+
+      case "mcpToolCall": {
+        const server = asString(rawItem.server) ?? ""
+        const tool = asString(rawItem.tool) ?? ""
+        const toolName = server && tool ? `${server}_${tool}` : tool || server || "mcp_tool"
+        if (!this.emittedTools.has(id)) {
+          const title = server && tool ? `${server}/${tool}` : toolName
+          this.emitToolStart(id, toolName, rawItem.arguments ?? {}, title, out)
+        }
+        const status = asString(rawItem.status) ?? "completed"
+        const errObj = isRecord(rawItem.error) ? rawItem.error : null
+        const errMsg = errObj ? asString(errObj.message) : undefined
+        const isError = status === "failed" || errObj !== null
+        let text = ""
+        if (errMsg) {
+          text = errMsg
+        } else if (isRecord(rawItem.result)) {
+          text = mcpContentToText(rawItem.result.content)
+          if (!text && rawItem.result.structuredContent !== null && rawItem.result.structuredContent !== undefined) {
+            text = stringifyInput(rawItem.result.structuredContent)
+          }
+        }
+        const finalText = truncate(text, MAX_TOOL_RESULT_CHARS) || (isError ? "MCP tool call failed" : "(empty)")
+        this.emitToolResult(id, toolName, finalText, isError, out)
+        return
+      }
+
+      case "dynamicToolCall": {
+        const namespace = asString(rawItem.namespace)
+        const tool = asString(rawItem.tool) ?? "dynamic_tool"
+        const toolName = namespace ? `${namespace}.${tool}` : tool
+        if (!this.emittedTools.has(id)) {
+          this.emitToolStart(id, toolName, rawItem.arguments ?? {}, toolName, out)
+        }
+        const status = asString(rawItem.status) ?? "completed"
+        const isError = status === "failed" || rawItem.success === false
+        const text = dynamicContentToText(rawItem.contentItems)
+        const finalText = truncate(text, MAX_TOOL_RESULT_CHARS) || (isError ? "Dynamic tool failed" : "(empty)")
+        this.emitToolResult(id, toolName, finalText, isError, out)
+        return
+      }
+
+      case "webSearch": {
+        const query = asString(rawItem.query) ?? ""
+        const action = isRecord(rawItem.action) ? rawItem.action : undefined
+        const actionQuery = action ? asString(action.query) : undefined
+        const actionUrl = action ? asString(action.url) : undefined
+        const effectiveQuery = query || actionQuery || ""
+        if (!this.emittedTools.has(id)) {
+          const title = truncate(oneLine(effectiveQuery || actionUrl || "websearch"), MAX_TITLE_CHARS)
+          this.emitToolStart(
+            id,
+            "websearch",
+            { query: effectiveQuery, ...(action ? { action } : {}) },
+            title,
+            out,
+          )
+        }
+        let result: JSONValue
+        if (Array.isArray(rawItem.results) && rawItem.results.length > 0) {
+          result = truncate(stringifyInput(rawItem.results), MAX_TOOL_RESULT_CHARS)
+        } else {
+          result = effectiveQuery ? `Searched: ${effectiveQuery}` : actionUrl ? `Opened: ${actionUrl}` : "Completed"
+        }
+        this.emitToolResult(id, "websearch", result, false, out)
+        return
+      }
+
+      case "imageView": {
+        const path = asString(rawItem.path) ?? ""
+        if (!this.emittedTools.has(id)) {
+          this.emitToolStart(id, "read", { filePath: path }, truncate(path || "imageView", MAX_TITLE_CHARS), out)
+        }
+        this.emitToolResult(id, "read", path || "Viewed image", false, out)
+        return
+      }
+
+      case "imageGeneration": {
+        const prompt = asString(rawItem.revisedPrompt) ?? ""
+        if (!this.emittedTools.has(id)) {
+          this.emitToolStart(
+            id,
+            "image_generation",
+            { ...(prompt ? { prompt } : {}) },
+            truncate(oneLine(prompt) || "image_generation", MAX_TITLE_CHARS),
+            out,
+          )
+        }
+        const status = asString(rawItem.status) ?? "completed"
+        const failure = isRecord(rawItem.failure) ? rawItem.failure : null
+        const isError = status === "failed" || failure !== null
+        const savedPath = asString(rawItem.savedPath)
+        const failureMsg = failure ? asString(failure.message) : undefined
+        const result =
+          (isError ? failureMsg || "Image generation failed" : savedPath || prompt || status) || "Image generated"
+        this.emitToolResult(id, "image_generation", result, isError, out)
+        return
+      }
+
+      case "collabAgentToolCall": {
+        const tool = asString(rawItem.tool) ?? "agent"
+        const status = asString(rawItem.status) ?? "completed"
+        const mark = status === "completed" ? "✓" : "✗"
+        let detail = ""
+        if (isRecord(rawItem.agentsStates)) {
+          for (const state of Object.values(rawItem.agentsStates)) {
+            if (isRecord(state) && typeof state.message === "string" && state.message.trim()) {
+              detail = `: ${truncate(oneLine(state.message), MAX_PROGRESS_SNIPPET)}`
+              break
+            }
+          }
+        }
+        this.queueProgress(`${mark} Subagent ${tool} ${status}${detail}`, out)
+        return
+      }
+
+      case "subAgentActivity":
+        this.emitSubAgentActivity(id, rawItem, out)
+        return
+
+      case "contextCompaction":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          this.queueProgress("Context compacted", out)
+        }
+        return
+
+      case "enteredReviewMode":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          const review = asString(rawItem.review)
+          const detail = review ? `: ${truncate(oneLine(review), MAX_PROGRESS_SNIPPET)}` : ""
+          this.queueProgress(`Entered review mode${detail}`, out)
+        }
+        return
+
+      case "exitedReviewMode":
+        if (!this.seenItemIds.has(id)) {
+          this.seenItemIds.add(id)
+          const review = asString(rawItem.review)
+          const detail = review ? `: ${truncate(oneLine(review), MAX_PROGRESS_SNIPPET)}` : ""
+          this.queueProgress(`Exited review mode${detail}`, out)
+        }
+        return
+
+      case "error":
+        this.emitErrorItem(id, rawItem, out)
+        return
+    }
+  }
+
+  private emitSubAgentActivity(id: string, rawItem: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    if (this.seenItemIds.has(id)) return
+    this.seenItemIds.add(id)
+    const kind = asString(rawItem.kind) ?? "activity"
+    const label = asString(rawItem.agentPath) || asString(rawItem.agentThreadId) || "subagent"
+    const model = asString(rawItem.model)
+    const modelTag = model ? ` (${model})` : ""
+    switch (kind) {
+      case "started":
+        this.queueProgress(`▸ Subagent ${label} started${modelTag}`, out)
+        return
+      case "completed":
+        this.queueProgress(`✓ Subagent ${label} completed`, out)
+        return
+      case "interrupted":
+        this.queueProgress(`✗ Subagent ${label} interrupted`, out)
+        return
+      default:
+        this.queueProgress(`[${label}] ${kind}`, out)
+        return
+    }
+  }
+
+  private emitErrorItem(id: string, rawItem: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    if (this.seenItemIds.has(id)) return
+    this.seenItemIds.add(id)
+    const errObj = isRecord(rawItem.error) ? rawItem.error : null
+    const message = asString(rawItem.message) || (errObj && asString(errObj.message)) || "Codex error"
+    this.closeOpenBlocks(out)
+    out.push({ type: "error", error: new Error(message) })
+  }
+}

@@ -1,0 +1,1065 @@
+import { describe, expect, test } from "bun:test"
+import { MAX_TOOL_RESULT_CHARS, TurnTranslator } from "../src/turn-translator.js"
+
+const THREAD = "0194f000-0000-7000-8000-000000000001"
+const OTHER_THREAD = "0194f000-0000-7000-8000-000000000099"
+const TURN = "turn-001"
+const OTHER_TURN = "turn-002"
+
+function base(extra: Record<string, unknown> = {}) {
+  return { threadId: THREAD, turnId: TURN, ...extra }
+}
+
+describe("TurnTranslator", () => {
+  describe("agentMessage & plan text streaming", () => {
+    test("streams agentMessage deltas and suppresses duplicate text on item/completed (probe Turn 1)", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+
+      // Probe Turn 1: userMessage ignored
+      expect(
+        tr.handle("item/started", {
+          ...base(),
+          startedAtMs: 1700000000000,
+          item: { type: "userMessage", id: "u-1", clientId: null, content: [{ type: "text", text: "ping" }] },
+        }),
+      ).toEqual([])
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 1700000000001,
+          item: { type: "userMessage", id: "u-1", clientId: null, content: [{ type: "text", text: "ping" }] },
+        }),
+      ).toEqual([])
+
+      // agentMessage started (empty text, lazy open)
+      expect(
+        tr.handle("item/started", {
+          ...base(),
+          startedAtMs: 1700000000002,
+          item: { type: "agentMessage", id: "msg-1", phase: "final_answer", text: "" },
+        }),
+      ).toEqual([])
+
+      // empty delta ignored
+      expect(tr.handle("item/agentMessage/delta", { ...base(), itemId: "msg-1", delta: "" })).toEqual([])
+
+      // deltas stream text-start + text-delta
+      expect(tr.handle("item/agentMessage/delta", { ...base(), itemId: "msg-1", delta: "po" })).toEqual([
+        { type: "text-start", id: "msg-1" },
+        { type: "text-delta", id: "msg-1", delta: "po" },
+      ])
+      expect(tr.handle("item/agentMessage/delta", { ...base(), itemId: "msg-1", delta: "ng" })).toEqual([
+        { type: "text-delta", id: "msg-1", delta: "ng" },
+      ])
+
+      // completed closes block without duplicating "pong"
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 1700000000010,
+          item: { type: "agentMessage", id: "msg-1", phase: "final_answer", text: "pong" },
+        }),
+      ).toEqual([{ type: "text-end", id: "msg-1" }])
+    })
+
+    test("emits text from item/completed when no deltas arrived, and suppresses duplicate completed", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const completed = {
+        ...base(),
+        completedAtMs: 1700000000010,
+        item: { type: "agentMessage", id: "msg-2", phase: "commentary", text: "Checking files..." },
+      }
+      expect(tr.handle("item/completed", completed)).toEqual([
+        { type: "text-start", id: "msg-2" },
+        { type: "text-delta", id: "msg-2", delta: "Checking files..." },
+        { type: "text-end", id: "msg-2" },
+      ])
+      expect(tr.handle("item/completed", completed)).toEqual([])
+    })
+
+    test("translates plan item deltas and completed plan without duplication", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      expect(tr.handle("item/plan/delta", { ...base(), itemId: "plan-1", delta: "1. Step A\n" })).toEqual([
+        { type: "text-start", id: "plan-1" },
+        { type: "text-delta", id: "plan-1", delta: "1. Step A\n" },
+      ])
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 1,
+          item: { type: "plan", id: "plan-1", text: "1. Step A\n" },
+        }),
+      ).toEqual([{ type: "text-end", id: "plan-1" }])
+
+      // plan item without deltas
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 2,
+          item: { type: "plan", id: "plan-2", text: "Final plan" },
+        }),
+      ).toEqual([
+        { type: "text-start", id: "plan-2" },
+        { type: "text-delta", id: "plan-2", delta: "Final plan" },
+        { type: "text-end", id: "plan-2" },
+      ])
+    })
+  })
+
+  describe("reasoning blocks", () => {
+    test("streams summaryTextDelta, inserts blank line on summaryPartAdded boundary, and closes on completed", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      // First summaryPartAdded (index 0) before any delta produces no leading blank line
+      expect(
+        tr.handle("item/reasoning/summaryPartAdded", { ...base(), itemId: "r-1", summaryIndex: 0 }),
+      ).toEqual([])
+
+      expect(
+        tr.handle("item/reasoning/summaryTextDelta", {
+          ...base(),
+          itemId: "r-1",
+          delta: "Inspecting code",
+          summaryIndex: 0,
+        }),
+      ).toEqual([
+        { type: "reasoning-start", id: "r-1" },
+        { type: "reasoning-delta", id: "r-1", delta: "Inspecting code" },
+      ])
+
+      // Second part boundary adds blank line
+      expect(
+        tr.handle("item/reasoning/summaryPartAdded", { ...base(), itemId: "r-1", summaryIndex: 1 }),
+      ).toEqual([{ type: "reasoning-delta", id: "r-1", delta: "\n\n" }])
+
+      expect(
+        tr.handle("item/reasoning/textDelta", {
+          ...base(),
+          itemId: "r-1",
+          delta: "Raw thought",
+          contentIndex: 0,
+        }),
+      ).toEqual([{ type: "reasoning-delta", id: "r-1", delta: "Raw thought" }])
+
+      // Completed closes without duplicating
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 10,
+          item: { type: "reasoning", id: "r-1", summary: ["Inspecting code"], content: ["Raw thought"] },
+        }),
+      ).toEqual([{ type: "reasoning-end", id: "r-1" }])
+    })
+
+    test("emits reasoning from item/completed when no deltas arrived", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 10,
+          item: { type: "reasoning", id: "r-2", summary: ["Part A", "Part B"], content: ["Detail"] },
+        }),
+      ).toEqual([
+        { type: "reasoning-start", id: "r-2" },
+        { type: "reasoning-delta", id: "r-2", delta: "Part A\n\nPart B\n\nDetail" },
+        { type: "reasoning-end", id: "r-2" },
+      ])
+    })
+  })
+
+  describe("commandExecution", () => {
+    test("emits bash card, buffers outputDelta, and settles with exitCode and durationMs", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "commandExecution",
+          id: "cmd-1",
+          pluginId: null,
+          scriptPath: null,
+          command: "npm test",
+          cwd: "/home/alice/project",
+          processId: "p-1",
+          source: "agent",
+          status: "inProgress",
+          commandActions: [],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      })
+      expect(started).toEqual([
+        {
+          type: "tool-input-start",
+          id: "cmd-1",
+          toolName: "bash",
+          providerExecuted: true,
+          dynamic: true,
+          title: "npm test",
+        },
+        { type: "tool-input-end", id: "cmd-1" },
+        {
+          type: "tool-call",
+          toolCallId: "cmd-1",
+          toolName: "bash",
+          input: JSON.stringify({
+            command: "npm test",
+            cwd: "/home/alice/project",
+            workdir: "/home/alice/project",
+            description: "npm test",
+          }),
+          providerExecuted: true,
+          dynamic: true,
+        },
+      ])
+
+      // Output deltas buffered silently
+      expect(
+        tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "cmd-1", delta: "line 1\n" }),
+      ).toEqual([])
+      expect(
+        tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "cmd-1", delta: "line 2\n" }),
+      ).toEqual([])
+
+      // Completed uses buffered output when aggregatedOutput is null
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 250,
+          item: {
+            type: "commandExecution",
+            id: "cmd-1",
+            command: "npm test",
+            cwd: "/home/alice/project",
+            status: "completed",
+            commandActions: [],
+            aggregatedOutput: null,
+            exitCode: 0,
+            durationMs: 249,
+          },
+        }),
+      ).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "cmd-1",
+          toolName: "bash",
+          result: { output: "line 1\nline 2\n", exitCode: 0, durationMs: 249 },
+          isError: false,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+    })
+
+    test("marks non-zero exitCode and declined commands as isError and caps output", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "commandExecution",
+          id: "cmd-fail",
+          command: "rm -rf /nope",
+          cwd: "/home/alice",
+          status: "inProgress",
+          commandActions: [],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      })
+      const declined = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: {
+          type: "commandExecution",
+          id: "cmd-fail",
+          command: "rm -rf /nope",
+          cwd: "/home/alice",
+          status: "declined",
+          commandActions: [],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: 1,
+        },
+      })
+      expect(declined).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "cmd-fail",
+          toolName: "bash",
+          result: { output: "Declined", durationMs: 1, status: "declined" },
+          isError: true,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+
+      // Output cap at MAX_TOOL_RESULT_CHARS
+      const huge = "x".repeat(MAX_TOOL_RESULT_CHARS + 500)
+      const res = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 3,
+        item: {
+          type: "commandExecution",
+          id: "cmd-huge",
+          command: "cat big.log",
+          cwd: "/home/alice",
+          status: "completed",
+          commandActions: [],
+          aggregatedOutput: huge,
+          exitCode: 1,
+          durationMs: 5,
+        },
+      })
+      const toolResult = res.find((p) => p.type === "tool-result") as any
+      expect(toolResult.isError).toBe(true)
+      expect(toolResult.result.exitCode).toBe(1)
+      expect(toolResult.result.output.length).toBe(MAX_TOOL_RESULT_CHARS)
+      expect(toolResult.result.output.endsWith("…")).toBe(true)
+    })
+
+    test("maps single read/search/listFiles commandActions to native OpenCode cards", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      const readStart = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "commandExecution",
+          id: "ca-read",
+          command: "cat src/index.ts",
+          cwd: "/home/alice",
+          status: "inProgress",
+          commandActions: [{ type: "read", command: "cat src/index.ts", name: "index.ts", path: "src/index.ts" }],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      })
+      expect((readStart[0] as any).toolName).toBe("read")
+      expect(JSON.parse((readStart[2] as any).input)).toEqual({ filePath: "src/index.ts", command: "cat src/index.ts" })
+
+      const grepStart = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 2,
+        item: {
+          type: "commandExecution",
+          id: "ca-grep",
+          command: "rg TODO src",
+          cwd: "/home/alice",
+          status: "inProgress",
+          commandActions: [{ type: "search", command: "rg TODO src", query: "TODO", path: "src" }],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      })
+      expect((grepStart[0] as any).toolName).toBe("grep")
+      expect(JSON.parse((grepStart[2] as any).input)).toEqual({ pattern: "TODO", path: "src" })
+
+      const listStart = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 3,
+        item: {
+          type: "commandExecution",
+          id: "ca-list",
+          command: "ls src",
+          cwd: "/home/alice",
+          status: "inProgress",
+          commandActions: [{ type: "listFiles", command: "ls src", path: "src" }],
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      })
+      expect((listStart[0] as any).toolName).toBe("list")
+      expect(JSON.parse((listStart[2] as any).input)).toEqual({ path: "src" })
+    })
+  })
+
+  describe("fileChange", () => {
+    test("emits apply_patch card, supports patchUpdated, and marks declined as isError (probe Turn 3)", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "fileChange",
+          id: "exec-fc-1",
+          changes: [{ path: "C:/Users/alice/a.txt", kind: { type: "add" }, diff: "x\n" }],
+          status: "inProgress",
+        },
+      })
+      expect(started).toEqual([
+        {
+          type: "tool-input-start",
+          id: "exec-fc-1",
+          toolName: "apply_patch",
+          providerExecuted: true,
+          dynamic: true,
+          title: "C:/Users/alice/a.txt",
+        },
+        { type: "tool-input-end", id: "exec-fc-1" },
+        {
+          type: "tool-call",
+          toolCallId: "exec-fc-1",
+          toolName: "apply_patch",
+          input: JSON.stringify({
+            changes: [{ path: "C:/Users/alice/a.txt", kind: { type: "add" }, diff: "x\n" }],
+          }),
+          providerExecuted: true,
+          dynamic: true,
+        },
+      ])
+
+      // Declined in probe Turn 3 (changes may be omitted or repeated)
+      const completed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: { type: "fileChange", id: "exec-fc-1", changes: [], status: "declined" },
+      })
+      expect(completed).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "exec-fc-1",
+          toolName: "apply_patch",
+          result: {
+            status: "declined",
+            files: ["C:/Users/alice/a.txt"],
+            diff: "--- C:/Users/alice/a.txt (add)\nx\n",
+          },
+          isError: true,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+    })
+
+    test("handles item/fileChange/patchUpdated and multi-file completed status", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "fileChange",
+          id: "fc-2",
+          changes: [
+            { path: "a.ts", kind: { type: "update", move_path: null }, diff: "+1" },
+            { path: "b.ts", kind: { type: "delete" }, diff: "-2" },
+          ],
+          status: "inProgress",
+        },
+      })
+      expect((started[0] as any).title).toBe("apply_patch (2 files)")
+
+      expect(
+        tr.handle("item/fileChange/patchUpdated", {
+          ...base(),
+          itemId: "fc-2",
+          changes: [{ path: "a.ts", kind: { type: "update", move_path: "a2.ts" }, diff: "+updated" }],
+        }),
+      ).toEqual([])
+
+      const completed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: { type: "fileChange", id: "fc-2", changes: [], status: "completed" },
+      })
+      expect((completed[0] as any).isError).toBe(false)
+      expect((completed[0] as any).result.files).toEqual(["a.ts"])
+      expect((completed[0] as any).result.diff).toContain("+updated")
+    })
+  })
+
+  describe("mcpToolCall", () => {
+    test("emits server_tool card, progress line, and flattens result.content or error", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "mcpToolCall",
+          id: "mcp-1",
+          server: "github",
+          tool: "get_issue",
+          status: "inProgress",
+          arguments: { number: 42 },
+          result: null,
+          error: null,
+          durationMs: null,
+        },
+      })
+      expect((started[0] as any).toolName).toBe("github_get_issue")
+      expect((started[0] as any).title).toBe("github/get_issue")
+
+      const progress = tr.handle("item/mcpToolCall/progress", {
+        ...base(),
+        itemId: "mcp-1",
+        message: "Fetching issue #42",
+      })
+      expect(progress.map((p) => p.type)).toEqual(["reasoning-start", "reasoning-delta", "reasoning-end"])
+      expect((progress[1] as any).delta).toBe("[github_get_issue] Fetching issue #42\n")
+
+      const completed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: {
+          type: "mcpToolCall",
+          id: "mcp-1",
+          server: "github",
+          tool: "get_issue",
+          status: "completed",
+          arguments: { number: 42 },
+          result: {
+            content: [
+              { type: "text", text: "Issue #42: Fix bug" },
+              { type: "image", data: "..." },
+            ],
+            structuredContent: null,
+            _meta: null,
+          },
+          error: null,
+          durationMs: 120,
+        },
+      })
+      expect(completed).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "mcp-1",
+          toolName: "github_get_issue",
+          result: "Issue #42: Fix bug\n[image]",
+          isError: false,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+
+      // Failed MCP call
+      const failed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 3,
+        item: {
+          type: "mcpToolCall",
+          id: "mcp-2",
+          server: "db",
+          tool: "query",
+          status: "failed",
+          arguments: {},
+          result: null,
+          error: { message: "connection refused" },
+          durationMs: 10,
+        },
+      })
+      const failResult = failed.find((p) => p.type === "tool-result") as any
+      expect(failResult.toolName).toBe("db_query")
+      expect(failResult.isError).toBe(true)
+      expect(failResult.result).toBe("connection refused")
+    })
+  })
+
+  describe("webSearch", () => {
+    test("emits websearch card with query/action and results", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "webSearch",
+          id: "ws-1",
+          query: "codex app-server protocol",
+          action: { type: "search", query: "codex app-server protocol", queries: ["codex app-server protocol"] },
+          results: null,
+        },
+      })
+      expect((started[0] as any).toolName).toBe("websearch")
+      expect((started[0] as any).title).toBe("codex app-server protocol")
+
+      const completed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: {
+          type: "webSearch",
+          id: "ws-1",
+          query: "codex app-server protocol",
+          action: { type: "search", query: "codex app-server protocol", queries: null },
+          results: [{ title: "Docs", url: "https://example.com" }],
+        },
+      })
+      expect(completed).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "ws-1",
+          toolName: "websearch",
+          result: JSON.stringify([{ title: "Docs", url: "https://example.com" }]),
+          isError: false,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+    })
+  })
+
+  describe("turn/plan/updated", () => {
+    test("maps step statuses to todowrite card", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const parts = tr.handle("turn/plan/updated", {
+        ...base(),
+        explanation: "Starting implementation",
+        plan: [
+          { step: "Read spec", status: "completed" },
+          { step: "Write translator", status: "inProgress" },
+          { step: "Add tests", status: "pending" },
+        ],
+      })
+      expect(parts.map((p) => p.type)).toEqual(["tool-input-start", "tool-input-end", "tool-call", "tool-result"])
+      expect((parts[0] as any).toolName).toBe("todowrite")
+      expect(JSON.parse((parts[2] as any).input)).toEqual({
+        explanation: "Starting implementation",
+        todos: [
+          { id: "1", content: "Read spec", status: "completed", priority: "medium" },
+          { id: "2", content: "Write translator", status: "in_progress", priority: "medium" },
+          { id: "3", content: "Add tests", status: "pending", priority: "medium" },
+        ],
+      })
+      expect((parts[3] as any).result).toBe("Starting implementation")
+    })
+  })
+
+  describe("subagent & collab items", () => {
+    test("emits reasoning progress lines and queues them while text is open", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      // Open a text block
+      tr.handle("item/agentMessage/delta", { ...base(), itemId: "m-1", delta: "Working on it" })
+
+      // Subagent events arrive while text is open -> queued, not splitting text
+      expect(
+        tr.handle("item/started", {
+          ...base(),
+          startedAtMs: 1,
+          item: {
+            type: "collabAgentToolCall",
+            id: "col-1",
+            tool: "spawnAgent",
+            status: "inProgress",
+            senderThreadId: THREAD,
+            receiverThreadIds: ["child-1"],
+            prompt: "Audit src/protocol.ts",
+            model: "gpt-6-luna",
+            reasoningEffort: "medium",
+            agentsStates: {},
+          },
+        }),
+      ).toEqual([])
+
+      expect(
+        tr.handle("item/started", {
+          ...base(),
+          startedAtMs: 2,
+          item: {
+            type: "subAgentActivity",
+            id: "sub-1",
+            kind: "started",
+            agentThreadId: "child-1",
+            agentPath: "auditor",
+            model: "gpt-6-luna",
+            reasoningEffort: null,
+          },
+        }),
+      ).toEqual([])
+
+      // Duplicate subAgentActivity on item/completed is suppressed
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 3,
+          item: {
+            type: "subAgentActivity",
+            id: "sub-1",
+            kind: "started",
+            agentThreadId: "child-1",
+            agentPath: "auditor",
+            model: "gpt-6-luna",
+            reasoningEffort: null,
+          },
+        }),
+      ).toEqual([])
+
+      // Closing text flushes queued progress lines as a reasoning block
+      const closed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 4,
+        item: { type: "agentMessage", id: "m-1", text: "Working on it" },
+      })
+      expect(closed.map((p) => p.type)).toEqual(["text-end", "reasoning-start", "reasoning-delta", "reasoning-end"])
+      expect((closed[2] as any).delta).toBe(
+        "▸ Subagent spawnAgent (gpt-6-luna): Audit src/protocol.ts\n▸ Subagent auditor started (gpt-6-luna)\n",
+      )
+
+      // Collab completion emitted immediately since no block is open
+      const done = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 5,
+        item: {
+          type: "collabAgentToolCall",
+          id: "col-1",
+          tool: "spawnAgent",
+          status: "completed",
+          senderThreadId: THREAD,
+          receiverThreadIds: ["child-1"],
+          prompt: null,
+          model: null,
+          reasoningEffort: null,
+          agentsStates: { "child-1": { status: "completed", message: "No issues found" } },
+        },
+      })
+      expect((done[1] as any).delta).toBe("✓ Subagent spawnAgent completed: No issues found\n")
+    })
+  })
+
+  describe("dynamicToolCall (shown, not executed)", () => {
+    test("emits provider-executed card and result from probe Turn 2 shapes", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const started = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: {
+          type: "dynamicToolCall",
+          id: "exec-dyn-1",
+          namespace: null,
+          tool: "oc_echo",
+          arguments: { text: "hi" },
+          status: "inProgress",
+          contentItems: null,
+          success: null,
+          durationMs: null,
+        },
+      })
+      expect(started).toEqual([
+        {
+          type: "tool-input-start",
+          id: "exec-dyn-1",
+          toolName: "oc_echo",
+          providerExecuted: true,
+          dynamic: true,
+          title: "oc_echo",
+        },
+        { type: "tool-input-end", id: "exec-dyn-1" },
+        {
+          type: "tool-call",
+          toolCallId: "exec-dyn-1",
+          toolName: "oc_echo",
+          input: JSON.stringify({ text: "hi" }),
+          providerExecuted: true,
+          dynamic: true,
+        },
+      ])
+
+      const completed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 12,
+        item: {
+          type: "dynamicToolCall",
+          id: "exec-dyn-1",
+          namespace: null,
+          tool: "oc_echo",
+          arguments: { text: "hi" },
+          status: "completed",
+          contentItems: [
+            { type: "inputText", text: 'echo:{"text":"hi"}' },
+            { type: "inputImage", imageUrl: "data:image/png;base64,abc" },
+          ],
+          success: true,
+          durationMs: 11,
+        },
+      })
+      expect(completed).toEqual([
+        {
+          type: "tool-result",
+          toolCallId: "exec-dyn-1",
+          toolName: "oc_echo",
+          result: 'echo:{"text":"hi"}\n[image]',
+          isError: false,
+          providerExecuted: true,
+          dynamic: true,
+        } as any,
+      ])
+
+      // Namespaced + failed dynamic tool
+      const failed = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 20,
+        item: {
+          type: "dynamicToolCall",
+          id: "exec-dyn-2",
+          namespace: "opencode",
+          tool: "question",
+          arguments: {},
+          status: "failed",
+          contentItems: [{ type: "inputText", text: "User cancelled" }],
+          success: false,
+          durationMs: 5,
+        },
+      })
+      const call = failed.find((p) => p.type === "tool-call") as any
+      const res = failed.find((p) => p.type === "tool-result") as any
+      expect(call.toolName).toBe("opencode.question")
+      expect(call.providerExecuted).toBe(true)
+      expect(res.isError).toBe(true)
+      expect(res.result).toBe("User cancelled")
+    })
+  })
+
+  describe("other items & notifications", () => {
+    test("translates imageView, imageGeneration, contextCompaction, review mode, reroute, and warnings", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      const imgView = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 1,
+        item: { type: "imageView", id: "iv-1", path: "/home/alice/shot.png" },
+      })
+      expect((imgView[0] as any).toolName).toBe("read")
+      expect((imgView[3] as any).result).toBe("/home/alice/shot.png")
+
+      const imgGen = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 2,
+        item: {
+          type: "imageGeneration",
+          id: "ig-1",
+          status: "completed",
+          revisedPrompt: "a cat",
+          failure: null,
+          savedPath: "/home/alice/cat.png",
+          generationId: "gen-1",
+          result: "ok",
+        },
+      })
+      expect((imgGen[0] as any).toolName).toBe("image_generation")
+      expect((imgGen[3] as any).result).toBe("/home/alice/cat.png")
+      expect((imgGen[3] as any).isError).toBe(false)
+
+      const compact = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 3,
+        item: { type: "contextCompaction", id: "cc-1" },
+      })
+      expect((compact[1] as any).delta).toBe("Context compacted\n")
+      // Duplicate on completed suppressed
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 4,
+          item: { type: "contextCompaction", id: "cc-1" },
+        }),
+      ).toEqual([])
+
+      const reviewIn = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 5,
+        item: { type: "enteredReviewMode", id: "rev-1", review: "PR #12" },
+      })
+      expect((reviewIn[1] as any).delta).toBe("Entered review mode: PR #12\n")
+
+      const reviewOut = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 6,
+        item: { type: "exitedReviewMode", id: "rev-2", review: "Done" },
+      })
+      expect((reviewOut[1] as any).delta).toBe("Exited review mode: Done\n")
+
+      const reroute = tr.handle("model/rerouted", {
+        ...base(),
+        fromModel: "gpt-6.2-sol",
+        toModel: "gpt-6-luna",
+        reason: "highRiskCyberActivity",
+      })
+      expect((reroute[1] as any).delta).toBe("Model rerouted from gpt-6.2-sol to gpt-6-luna (highRiskCyberActivity)\n")
+
+      // Warning with null threadId accepted, other threadId rejected
+      const warn = tr.handle("warning", { threadId: null, message: "Config deprecated" })
+      expect((warn[1] as any).delta).toBe("Warning: Config deprecated\n")
+      expect(tr.handle("warning", { threadId: OTHER_THREAD, message: "Other thread" })).toEqual([])
+    })
+  })
+
+  describe("errors", () => {
+    test("handles retrying error notification as progress and fatal error notification/item as error part", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      const retrying = tr.handle("error", {
+        ...base(),
+        willRetry: true,
+        error: { message: "Transient 502", codexErrorInfo: null, additionalDetails: null, misalignment: null },
+      })
+      expect(retrying.map((p) => p.type)).toEqual(["reasoning-start", "reasoning-delta", "reasoning-end"])
+      expect((retrying[1] as any).delta).toBe("Retrying: Transient 502\n")
+
+      // Open text block before fatal error -> closes text first
+      tr.handle("item/agentMessage/delta", { ...base(), itemId: "m-err", delta: "partial" })
+      const fatal = tr.handle("error", {
+        ...base(),
+        willRetry: false,
+        error: { message: "Upstream failure", codexErrorInfo: null, additionalDetails: null, misalignment: null },
+      })
+      expect(fatal.map((p) => p.type)).toEqual(["text-end", "error"])
+      expect((fatal[1] as any).error).toBeInstanceOf(Error)
+      expect((fatal[1] as any).error.message).toBe("Upstream failure")
+
+      // Error item deduplicated across started + completed
+      const itemErr = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: { type: "error", id: "err-item-1", message: "Sandbox crashed" },
+      })
+      expect(itemErr.map((p) => p.type)).toEqual(["error"])
+      expect((itemErr[0] as any).error.message).toBe("Sandbox crashed")
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 2,
+          item: { type: "error", id: "err-item-1", message: "Sandbox crashed" },
+        }),
+      ).toEqual([])
+    })
+  })
+
+  describe("interleaved items & delta ordering", () => {
+    test("keeps concurrent commandExecution buffers isolated and closes open blocks cleanly on switch", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+
+      // Reasoning -> Text (without completed yet) -> Tool 1 -> Tool 2 interleaved -> Tool 1 done -> Text completed late
+      const p1 = tr.handle("item/reasoning/summaryTextDelta", {
+        ...base(),
+        itemId: "r-a",
+        delta: "Thinking",
+        summaryIndex: 0,
+      })
+      expect(p1.map((p) => p.type)).toEqual(["reasoning-start", "reasoning-delta"])
+
+      const p2 = tr.handle("item/agentMessage/delta", { ...base(), itemId: "t-a", delta: "Running commands" })
+      expect(p2.map((p) => p.type)).toEqual(["reasoning-end", "text-start", "text-delta"])
+
+      const p3 = tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 1,
+        item: { type: "commandExecution", id: "c-1", command: "echo one", cwd: "/tmp", status: "inProgress", commandActions: [] },
+      })
+      expect(p3.map((p) => p.type)).toEqual(["text-end", "tool-input-start", "tool-input-end", "tool-call"])
+
+      tr.handle("item/started", {
+        ...base(),
+        startedAtMs: 2,
+        item: { type: "commandExecution", id: "c-2", command: "echo two", cwd: "/tmp", status: "inProgress", commandActions: [] },
+      })
+
+      tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "c-1", delta: "one-" })
+      tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "c-2", delta: "two-" })
+      tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "c-1", delta: "done" })
+      tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "c-2", delta: "done" })
+
+      const c2Res = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 3,
+        item: { type: "commandExecution", id: "c-2", command: "echo two", cwd: "/tmp", status: "completed", aggregatedOutput: null, exitCode: 0, durationMs: 5 },
+      })
+      expect((c2Res[0] as any).result.output).toBe("two-done")
+
+      const c1Res = tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 4,
+        item: { type: "commandExecution", id: "c-1", command: "echo one", cwd: "/tmp", status: "completed", aggregatedOutput: null, exitCode: 0, durationMs: 6 },
+      })
+      expect((c1Res[0] as any).result.output).toBe("one-done")
+
+      // Late completed for t-a does not re-emit text or text-end
+      expect(
+        tr.handle("item/completed", {
+          ...base(),
+          completedAtMs: 5,
+          item: { type: "agentMessage", id: "t-a", text: "Running commands" },
+        }),
+      ).toEqual([])
+    })
+  })
+
+  describe("filtering & unknown methods", () => {
+    test("ignores notifications for other threads, other turns, and unknown methods", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+
+      expect(
+        tr.handle("item/agentMessage/delta", { threadId: OTHER_THREAD, turnId: TURN, itemId: "m-1", delta: "nope" }),
+      ).toEqual([])
+      expect(
+        tr.handle("item/agentMessage/delta", { threadId: THREAD, turnId: OTHER_TURN, itemId: "m-1", delta: "nope" }),
+      ).toEqual([])
+      expect(tr.handle("turn/moderationMetadata", { ...base(), metadata: {} })).toEqual([])
+      expect(tr.handle("thread/tokenUsage/updated", { ...base(), tokenUsage: {} })).toEqual([])
+      expect(tr.handle("unknown/future/event", { ...base(), foo: "bar" })).toEqual([])
+      expect(tr.finish()).toEqual([])
+    })
+
+    test("accepts any turnId when turnId option is omitted", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      expect(
+        tr.handle("item/agentMessage/delta", { threadId: THREAD, turnId: OTHER_TURN, itemId: "m-1", delta: "ok" }),
+      ).toEqual([
+        { type: "text-start", id: "m-1" },
+        { type: "text-delta", id: "m-1", delta: "ok" },
+      ])
+    })
+  })
+
+  describe("finish()", () => {
+    test("closes open text or reasoning blocks and flushes queued progress; idempotent", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      tr.handle("item/agentMessage/delta", { ...base(), itemId: "m-open", delta: "hello" })
+      tr.handle("thread/compacted", base())
+
+      const closed = tr.finish()
+      expect(closed.map((p) => p.type)).toEqual(["text-end", "reasoning-start", "reasoning-delta", "reasoning-end"])
+      expect((closed[0] as any).id).toBe("m-open")
+      expect((closed[2] as any).delta).toBe("Context compacted\n")
+      expect(tr.finish()).toEqual([])
+
+      // Also closes open reasoning block
+      tr.handle("item/reasoning/textDelta", { ...base(), itemId: "r-open", delta: "hmm", contentIndex: 0 })
+      expect(tr.finish()).toEqual([{ type: "reasoning-end", id: "r-open" }])
+      expect(tr.finish()).toEqual([])
+    })
+  })
+
+  describe("malformed params never throw", () => {
+    test("safely ignores null, primitives, arrays, circular objects, and missing fields", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      const circular: Record<string, unknown> = {}
+      circular.self = circular
+
+      const badInputs: Array<[string, unknown]> = [
+        ["item/started", null],
+        ["item/started", undefined],
+        ["item/started", "not-an-object"],
+        ["item/started", 42],
+        ["item/started", []],
+        ["item/started", {}],
+        ["item/started", { threadId: THREAD, item: null }],
+        ["item/started", { threadId: THREAD, item: { type: "commandExecution" } }],
+        ["item/started", { threadId: THREAD, item: { type: "mcpToolCall", id: "circ", server: "s", tool: "t", arguments: circular } }],
+        ["item/completed", { threadId: THREAD, item: { type: "reasoning", id: "r-bad", summary: "not-array", content: 123 } }],
+        ["item/completed", { threadId: THREAD, item: { type: "fileChange", id: "fc-bad", changes: "nope", status: 99 } }],
+        ["item/agentMessage/delta", { threadId: THREAD, itemId: 123, delta: null }],
+        ["turn/plan/updated", { threadId: THREAD, plan: "not-an-array", explanation: 123 }],
+        ["error", { threadId: THREAD, error: null, willRetry: "yes" }],
+        ["warning", { threadId: 123, message: null }],
+      ]
+
+      for (const [method, params] of badInputs) {
+        expect(() => tr.handle(method, params)).not.toThrow()
+      }
+      expect(() => tr.finish()).not.toThrow()
+    })
+  })
+})
