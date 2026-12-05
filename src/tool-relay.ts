@@ -26,9 +26,10 @@ function description(name: string, value?: string): string {
   if (name === "subagent" || name === "task") {
     return `${base}\n\nRuns a real OpenCode subagent (it shows in OpenCode's agent list). Optional model: "<provider>/<modelID>".` +
       "\n\nAssistants and accounts the user names (a Claude, Codex or Antigravity profile such as \"claude1\" or \"work\", " +
-      "Gemini, Antigravity, ...) are OpenCode providers: delegate to them only through this tool, with the exact model reference " +
-      "(look it up with OpenCode's model search first). Never run their command-line tools (claude, codex, agy, ...) yourself: " +
-      "they would bypass OpenCode's sessions and approvals."
+      "Gemini, Antigravity, ...) are OpenCode providers: delegate work to them only through this tool, with the exact model " +
+      "reference. Unless the user gave one, look it up first: in Code Mode, search({ query: \"model search\" }) finds " +
+      "tools.opencode.models. If no configured provider matches, ask the user. Don't delegate by running their command-line " +
+      "tools (claude, codex, agy, ...): that bypasses OpenCode's sessions and approvals."
   }
   if (name === "question") return `${base}\n\nShows OpenCode's question prompt and returns the user's answer.`
   if (name === "execute") return `${base}\n\nOpenCode Code Mode JavaScript runtime. Use search({ query }) to discover tools.`

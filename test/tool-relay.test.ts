@@ -292,5 +292,5 @@ test("the subagent tool tells Codex to delegate to named assistants through Open
   expect(description.startsWith("Start a subagent.")).toBe(true)
   expect(description).toContain("claude1")
   expect(description).toContain("<provider>/<modelID>")
-  expect(description).toContain("Never run their command-line tools")
+  expect(description).toContain("Don't delegate by running their command-line tools")
 })
