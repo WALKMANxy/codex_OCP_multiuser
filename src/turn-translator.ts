@@ -1,4 +1,5 @@
 import type { JSONValue, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { redactSecrets } from "./debug-stream.js"
 
 /** Max characters kept from a single tool result forwarded to OpenCode. */
 export const MAX_TOOL_RESULT_CHARS = 30_000
@@ -482,7 +483,7 @@ export class TurnTranslator {
       return
     }
     this.closeOpenBlocks(out)
-    out.push({ type: "error", error: new Error(message) })
+    out.push({ type: "error", error: new Error(redactSecrets(message)) })
   }
 
   private handleItemStarted(rawItem: unknown, out: LanguageModelV3StreamPart[]): void {

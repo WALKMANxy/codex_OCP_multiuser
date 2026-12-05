@@ -525,3 +525,24 @@ test("a turn lost to a server crash is not reported as continued elsewhere on re
     await fixture.dispose()
   }
 })
+
+test("a Codex error notification is redacted and the failed turn does not add a second error", async () => {
+  const secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+  const fixture = await serverFixture({ turns: [[
+    notify("error", { error: { message: `upstream rejected key ${secret}` }, willRetry: false }),
+    { complete: "failed", error: { message: `upstream rejected key ${secret}`, codexErrorInfo: "other" } },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("go", "u1"))).stream)
+    const errors = parts.filter((part) => part.type === "error").map((part) => String((part as { error: unknown }).error))
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).not.toContain(secret)
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "error" } })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

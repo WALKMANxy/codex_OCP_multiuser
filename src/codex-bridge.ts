@@ -100,6 +100,8 @@ interface Run {
   outputTokens?: number
   reasoningTokens?: number
   finishing?: boolean
+  /** Codex already reported this turn's failure through an `error` notification. */
+  errorReported?: boolean
   interrupted?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
 }
@@ -764,7 +766,10 @@ export class CodexBridge {
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
     } else if (params.item?.type !== "dynamicToolCall" || params.item.namespace !== TOOL_NAMESPACE) {
-      for (const part of run.translator?.handle(method, params) ?? []) this.emit(run, part)
+      for (const part of run.translator?.handle(method, params) ?? []) {
+        if (part.type === "error") run.errorReported = true
+        this.emit(run, part)
+      }
     }
   }
 
@@ -903,7 +908,7 @@ export class CodexBridge {
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       const info = turn?.error?.codexErrorInfo
       if (info === "unauthorized") this.options.unauthorized?.(run.profile)
-      if (error || turn?.status === "failed") {
+      if (error || (turn?.status === "failed" && !run.errorReported)) {
         const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
         this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
       }
