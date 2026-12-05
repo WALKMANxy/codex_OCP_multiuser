@@ -830,6 +830,21 @@ describe("TurnTranslator", () => {
       )
     })
 
+    test("live actions use Codex's command parse, never arguments; agent paths become names", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      tr.handle("item/started", { ...base(), item: { type: "subAgentActivity", id: "s", kind: "started", agentThreadId: "kid", agentPath: "/root/count_src" } })
+      const action = (item: any) => {
+        tr.noteChildEvent("kid", "item/started", { threadId: "kid", turnId: "kt", item: { type: "commandExecution", id: String(Math.random()), ...item } })
+        return tr.activity[0].lastAction
+      }
+      const wrapped = '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content x --token=abc"'
+      expect(action({ command: wrapped, commandActions: [{ type: "read", command: "Get-Content x", name: "x", path: "x" }] })).toBe("Read: x")
+      expect(action({ command: wrapped, commandActions: [{ type: "listFiles", command: "ls src", path: "src" }] })).toBe("List: src")
+      expect(action({ command: wrapped, commandActions: [{ type: "unknown", command: "git log --secret=1" }] })).toBe("Bash: git")
+      expect(action({ command: wrapped, commandActions: [] })).toBe("Bash: powershell.exe")
+      expect(tr.activity[0].label).toBe("count_src")
+    })
+
     test("a spawn that failed without an agent says so", () => {
       const tr = new TurnTranslator({ threadId: THREAD })
       const parts = tr.handle("item/completed", { ...base(), item: { type: "collabAgentToolCall", id: "x", tool: "spawnAgent", status: "failed", receiverThreadIds: [], prompt: "Do it", agentsStates: {} } })

@@ -29,13 +29,30 @@ function toolCount(n: number): string {
   return n ? ` · ${n} ${n === 1 ? "tool" : "tools"}` : ""
 }
 
+/** A command's program name, without its path, quotes or arguments. */
+function programName(command: string | undefined): string {
+  const first = (command ?? "").trim().match(/^"([^"]+)"|^'([^']+)'|^(\S+)/)
+  const program = (first?.[1] ?? first?.[2] ?? first?.[3] ?? "").split(/[\\/]/).pop()
+  return program || "command"
+}
+
+/** An agent's display name: the last part of its Codex agent path (`/root/count_src` -> `count_src`). */
+function agentName(path: string | undefined): string | undefined {
+  return path?.split("/").filter(Boolean).pop() || undefined
+}
+
 /** What a subagent's item does, for its live status (only tool items count). */
 function childAction(item: RecordObj): string | undefined {
   switch (item.type) {
     case "commandExecution": {
-      // The program only: arguments can carry secrets no pattern catches.
-      const program = (asString(item.command) ?? "").trim().split(/\s+/)[0]?.split(/[\\/]/).pop()
-      return `Bash: ${program || "command"}`
+      // Codex's parse of the command (it sees through shell wrappers like powershell.exe -Command).
+      // Only names and paths: arguments can carry secrets no pattern catches.
+      const actions = Array.isArray(item.commandActions) ? item.commandActions.filter(isRecord) : []
+      const action = actions[0]
+      if (actions.length === 1 && action.type === "read") return `Read: ${asString(action.name) ?? asString(action.path) ?? "file"}`
+      if (actions.length === 1 && action.type === "listFiles") return `List: ${asString(action.path) ?? "."}`
+      if (actions.length === 1 && action.type === "search") return "Search files"
+      return `Bash: ${programName(asString(action?.command) ?? asString(item.command))}`
     }
     case "fileChange":
       return `Edit: ${normalizeFileChanges(item.changes).map((c) => c.path).join(", ")}`
@@ -1178,7 +1195,7 @@ export class TurnTranslator {
     const kind = asString(rawItem.kind)
     const threadId = asString(rawItem.agentThreadId)
     if (!threadId) return
-    this.learnAgent(threadId, { label: asString(rawItem.agentPath), model: asString(rawItem.model) })
+    this.learnAgent(threadId, { label: agentName(asString(rawItem.agentPath)), model: asString(rawItem.model) })
     switch (kind) {
       case "started":
         this.trackAgent(threadId)
