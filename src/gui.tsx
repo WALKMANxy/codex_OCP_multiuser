@@ -797,7 +797,7 @@ export default Plugin.define({
       const directory = currentTarget()?.directory
       openModal((dialog) => {
         const [name, setName] = createSignal(initialName ?? "")
-        const [suggestion, setSuggestion] = createSignal<Suggestion | undefined>(undefined)
+        const [suggestion, setSuggestion] = createSignal<(Suggestion & { readonly name: string }) | undefined>(undefined)
         const [busy, setBusy] = createSignal(false)
         const [created, setCreated] = createSignal<Profile | undefined>(undefined)
         let seq = 0
@@ -806,18 +806,25 @@ export default Plugin.define({
           const mine = ++seq
           const handle = setTimeout(() => {
             void rpc().suggestProfile(value.trim() ? { name: value } : {}, opts(directory)).then(
-              (s) => { if (mine === seq) setSuggestion(s) },
+              (s) => { if (mine === seq) setSuggestion({ ...s, name: value }) },
               () => {},
             )
           }, 150)
           onCleanup(() => clearTimeout(handle))
         })
-        const submit = async () => {
+        /** The suggestion for the name as typed now; a quick Enter can beat the debounce. */
+        const fresh = () => {
           const s = suggestion()
-          if (busy() || !s || s.error) return
+          return s && s.name === name() ? s : undefined
+        }
+        const submit = async () => {
+          const s = fresh()
+          if (busy() || s?.error) return
           setBusy(true)
           try {
-            const profile = await rpc().addProfile({ ...(name().trim() ? { name: name().trim() } : {}), id: s.id }, opts(directory))
+            // Without a fresh suggestion the server derives (and checks) the id from the name itself.
+            const trimmed = name().trim()
+            const profile = await rpc().addProfile({ ...(trimmed ? { name: trimmed } : {}), ...(s ? { id: s.id } : {}) }, opts(directory))
             await loadProfiles(directory, true)
             setCreated(profile)
             void refreshAccount(profile.id, directory)
@@ -834,7 +841,7 @@ export default Plugin.define({
                 <Show when={created()} fallback={
                   <>
                     <ctx.ui.Button variant="neutral" onClick={dialog.close}>Cancel</ctx.ui.Button>
-                    <ctx.ui.Button variant="contrast" busy={busy()} disabled={!suggestion() || !!suggestion()?.error} onClick={() => void submit()}>Add</ctx.ui.Button>
+                    <ctx.ui.Button variant="contrast" busy={busy()} disabled={!!fresh()?.error} onClick={() => void submit()}>Add</ctx.ui.Button>
                   </>
                 }>
                   {(p) => (
