@@ -183,6 +183,7 @@ export class CodexBridge {
   private readonly handles = new Map<string, Handle>()
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
   private readonly steeredMessages = new Map<string, Set<string>>()
+  private readonly compacting = new Map<string, Promise<void>>()
   private readonly unsubscribe: () => void
   private disposed = false
 
@@ -562,6 +563,12 @@ export class CodexBridge {
       return this.finish(run)
     }
     while (true) {
+      const compaction = this.compacting.get(run.key)
+      if (compaction) {
+        await compaction.catch(() => {})
+        if (run.interrupted) return this.finish(run)
+        continue
+      }
       const active = this.active.get(run.key)
       if (!active) break
       if (id && active.userMessageId === id) {
@@ -1104,40 +1111,59 @@ export class CodexBridge {
    */
   async compact(profile: ProfileInfo, sessionId: string, timeoutMs = 120_000): Promise<void> {
     const key = this.key(profile.id, sessionId)
+    // Same rule as the turn side: a chat runs one thing at a time. Compaction refuses to start
+    // over a reply; a turn that arrives during compaction waits for it (see execute).
+    if (this.compacting.has(key)) throw new Error("This chat is already being compacted")
     if (this.active.has(key) || this.continuations.has(key)) throw new Error("Wait for the current reply to finish first")
+    const pending = this.runCompaction(profile, sessionId, key, timeoutMs)
+    this.compacting.set(key, pending)
+    try {
+      await pending
+    } finally {
+      if (this.compacting.get(key) === pending) this.compacting.delete(key)
+    }
+  }
+
+  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number): Promise<void> {
     const stored = await this.threads.get(profile.id, sessionId)
     if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
-    const live = this.handles.get(key)
-    if (live && !live.client.closed) {
-      await live.client.request("thread/compact/start", { threadId: live.threadId })
-      return
-    }
+    const { threadId } = stored
     const lease = await this.servers.acquire(profile)
+    const { client } = lease
+    let timer: ReturnType<typeof setTimeout> | undefined
     let unsubscribe = () => {}
     try {
-      const { client } = lease
-      const done = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, timeoutMs)
+      const done = new Promise<void>((resolve, reject) => {
+        timer = setTimeout(resolve, timeoutMs)
         timer.unref?.()
         unsubscribe = this.servers.subscribe({
           notification: (_profile, from, method, params) => {
-            if (from !== client || params?.threadId !== stored.threadId) return
-            if (method === "thread/compacted" || method === "turn/completed") {
-              clearTimeout(timer)
-              resolve()
-            }
+            if (from !== client || params?.threadId !== threadId) return
+            if (method === "thread/compacted" || method === "turn/completed") resolve()
+          },
+          exit: (_profile, from) => {
+            if (from === client) reject(new Error("Codex app-server exited during the compaction"))
           },
         })
       })
-      const resumed = await client.request("thread/resume", { threadId: stored.threadId, excludeTurns: true })
-      if (resumed?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
+      done.catch(() => {})
+      if (client.closed) throw new Error("Codex app-server exited during the compaction")
+      const live = this.handles.get(key)
+      if (live?.client === client && live.threadId === threadId) {
+        await client.request("thread/compact/start", { threadId })
+        await done
+        return
+      }
+      const resumed = await client.request("thread/resume", { threadId, excludeTurns: true })
+      if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       try {
-        await client.request("thread/compact/start", { threadId: stored.threadId })
+        await client.request("thread/compact/start", { threadId })
         await done
       } finally {
-        await client.request("thread/unsubscribe", { threadId: stored.threadId }, { timeoutMs: 5_000 }).catch(() => {})
+        if (!client.closed) await client.request("thread/unsubscribe", { threadId }, { timeoutMs: 5_000 }).catch(() => {})
       }
     } finally {
+      clearTimeout(timer)
       unsubscribe()
       lease.release()
     }

@@ -576,6 +576,50 @@ test("switching to Auto keeps the user's workspace-write settings from their con
   }
 })
 
+test("a cold compaction fails as soon as the app-server exits instead of waiting for the timeout", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ sleep: 50 }, { exit: 1 }] } },
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("hi", "u1"))).stream)
+    await fixture.manager.stop(fixture.profile.id)
+    const started = Date.now()
+    const outcome = await bridge.compact(fixture.profile, "chat", 5_000).then(() => new Error("resolved"), (e: Error) => e)
+    expect(outcome.message).toMatch(/exited during the compaction/)
+    expect(Date.now() - started).toBeLessThan(3_000)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a chat compacts once at a time, and a turn sent meanwhile waits for the compaction", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ sleep: 300 }, { notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    const order: string[] = []
+    const compaction = bridge.compact(fixture.profile, "chat").then(() => order.push("compacted"))
+    const second = await bridge.compact(fixture.profile, "chat").then(() => new Error("resolved"), (e: Error) => e)
+    expect(second.message).toMatch(/already being compacted/)
+    const turn = drain((await model.doStream(call("next", "u2"))).stream).then(() => order.push("turn"))
+    await Promise.all([compaction, turn])
+    expect(order).toEqual(["compacted", "turn"])
+    expect((await fixture.log()).filter((m) => m.method === "thread/compact/start")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("compact runs thread/compact/start on the live thread, or resumes and unsubscribes a cold one", async () => {
   const fixture = await serverFixture({
     handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
