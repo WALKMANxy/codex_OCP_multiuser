@@ -600,7 +600,18 @@ export default Plugin.define({
         if (saving()) return
         setSaving(true)
         try {
-          setDefaults(await rpc().setChatDefaults(patch, opts(props.directory)))
+          const next = await rpc().setChatDefaults(patch, opts(props.directory))
+          if (ctx.signal.aborted) return
+          setDefaults(next)
+          // A chat without its own picks follows the defaults: refetch the open chat now, and the
+          // others when their pill shows again.
+          requested.clear()
+          const target = currentTarget()
+          const providerID = ctx.screen.current()?.composer.model()?.providerID
+          if (target && isProfile(providerID)) {
+            requested.add(`${target.sessionID}\0${providerID}`)
+            void loadChat(target.sessionID, providerID, target.directory)
+          }
         } catch (err) {
           toastError("Couldn't save the settings", err)
         } finally {
