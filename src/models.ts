@@ -5,7 +5,8 @@ import { resolvePluginDataDir, withFileLock, writePrivateJson, type ProfileInfo,
 import type { ServerManager } from "./server-manager.js"
 import { readPrivateJson } from "./thread-store.js"
 
-export const PACKAGE_ID = "@opencode/codex-multiuser"
+// A virtual aisdk package ID: OpenCode resolves it through this plugin's sdk/language hooks instead of npm.
+export const PACKAGE_ID = "aisdk:codex-multiuser"
 const CONTEXT_FALLBACK = 258_400
 const OUTPUT_FALLBACK = 128_000
 const CACHE_MS = 6 * 60 * 60_000
