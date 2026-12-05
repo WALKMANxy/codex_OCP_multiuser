@@ -706,6 +706,8 @@ export default Plugin.define({
                     const account = () => accounts.get(p.id)[0]()
                     const login = () => logins.get(p.id)[0]()
                     const [showSignIn, setShowSignIn] = createSignal(false)
+                    // The card closes once the account is signed in.
+                    createEffect(() => { if (account() && !account()!.signInRequired) setShowSignIn(false) })
                     const isActive = () => active() === p.id
                     return (
                       <div class="cxm-profile" data-active={isActive() ? "true" : "false"}>
