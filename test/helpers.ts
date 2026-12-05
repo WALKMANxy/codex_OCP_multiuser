@@ -5,7 +5,8 @@ import { join } from "node:path"
 import type { ResolvedCodexBinary } from "../src/codex-binary.js"
 
 export const FAKE_SERVER = join(import.meta.dir, "fake-app-server.mjs")
-export const FAKE_BINARY: ResolvedCodexBinary = { command: "/fake/codex", kind: "native", resolvedPath: "/fake/codex" }
+const FAKE_PATH = process.platform === "win32" ? "C:\\fake\\codex.exe" : "/fake/codex"
+export const FAKE_BINARY: ResolvedCodexBinary = { command: FAKE_PATH, kind: "native", resolvedPath: FAKE_PATH }
 
 export interface FakeEnv {
   readonly dir: string

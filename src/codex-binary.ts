@@ -20,11 +20,6 @@ function windowsAbsolute(path: string): boolean {
   return /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(path)
 }
 
-/** Absolute on either platform: a bare or relative name would be searched in the working folder. */
-function absolute(path: string): boolean {
-  return windowsAbsolute(path) || (path.startsWith("/") && !path.startsWith("//"))
-}
-
 export interface ResolvedCodexBinary {
   /** What is spawned: the binary itself, or ComSpec for a `.cmd` wrapper. */
   readonly command: string
@@ -93,8 +88,11 @@ function defaultIsFile(path: string): boolean {
   }
 }
 
-/** Absolute folders only (PATH and env-derived install folders): a relative entry (`.`, `node_modules\.bin`) would resolve inside the project. */
-function absoluteDir(path: string, platform: NodeJS.Platform): boolean {
+/**
+ * Absolute for the platform: a relative entry (`.`, `node_modules\.bin`) would resolve inside the
+ * project, and on Windows `\x` or `/x` is relative to the current drive.
+ */
+function absoluteOn(path: string, platform: NodeJS.Platform): boolean {
   return platform === "win32" ? windowsAbsolute(path) : posixPath.isAbsolute(path)
 }
 
@@ -103,7 +101,7 @@ function splitPath(value: string | undefined, platform: NodeJS.Platform): string
   return value
     .split(platform === "win32" ? ";" : ":")
     .map((p) => p.trim().replace(/^"(.*)"$/, "$1"))
-    .filter((p) => absoluteDir(p, platform))
+    .filter((p) => absoluteOn(p, platform))
 }
 
 /**
@@ -147,7 +145,7 @@ export function resolveCodexBinary(options: ResolveCodexBinaryOptions = {}): Res
       pathApi.join(local, "Programs", "OpenAI", "Codex", "bin"),
       pathApi.join(roaming, "npm"),
     ]
-    for (const dir of [...dirs, ...known].filter((dir) => absoluteDir(dir, platform))) {
+    for (const dir of [...dirs, ...known].filter((dir) => absoluteOn(dir, platform))) {
       for (const name of names) {
         const candidate = pathApi.join(dir, name)
         if (isFile(candidate)) return classify(candidate, "native")
@@ -155,7 +153,7 @@ export function resolveCodexBinary(options: ResolveCodexBinaryOptions = {}): Res
     }
   } else {
     const known = [pathApi.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-    for (const dir of [...dirs, ...known].filter((dir) => absoluteDir(dir, platform))) {
+    for (const dir of [...dirs, ...known].filter((dir) => absoluteOn(dir, platform))) {
       const candidate = pathApi.join(dir, "codex")
       if (isFile(candidate)) return { command: candidate, kind: "posix-bin", resolvedPath: candidate }
     }
@@ -181,7 +179,9 @@ export function spawnCodex(
   args: readonly string[],
   spawnOptions: SpawnOptions = {},
   spawnFn: typeof childProcess.spawn = childProcess.spawn,
+  platform: NodeJS.Platform = process.platform,
 ): ChildProcess {
+  const absolute = (path: string) => absoluteOn(path, platform)
   if (!absolute(resolved.command) || (resolved.kind === "cmd-shell" && !absolute(resolved.resolvedPath ?? ""))) {
     throw new CodexNotFoundError("Refusing to start Codex from a bare or relative path.")
   }

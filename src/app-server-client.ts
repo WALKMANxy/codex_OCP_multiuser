@@ -146,6 +146,7 @@ export class AppServerClient {
           detached: (this.options.platform ?? process.platform) !== "win32",
         },
         this.options.spawnFn,
+        this.options.platform,
       )
     } catch (err) {
       this.exited = true

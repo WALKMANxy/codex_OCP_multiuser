@@ -190,6 +190,11 @@ describe("codex-binary", () => {
     const spawnFn = (() => ({})) as any
     expect(() => spawnCodex({ command: "codex", kind: "override", resolvedPath: null }, [], {}, spawnFn)).toThrow(CodexNotFoundError)
     expect(() => spawnCodex({ command: "cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, [], {}, spawnFn)).toThrow(CodexNotFoundError)
+    // Rooted but drive-relative on Windows; absolute on POSIX. Each platform judges its own paths.
+    expect(() => spawnCodex({ command: "/usr/bin/codex", kind: "native", resolvedPath: "/usr/bin/codex" }, [], {}, spawnFn, "win32")).toThrow(CodexNotFoundError)
+    expect(() => spawnCodex({ command: "\\\\server\\share\\codex.exe", kind: "native", resolvedPath: null }, [], {}, spawnFn, "win32")).not.toThrow()
+    expect(() => spawnCodex({ command: "/usr/bin/codex", kind: "native", resolvedPath: "/usr/bin/codex" }, [], {}, spawnFn, "linux")).not.toThrow()
+    expect(() => spawnCodex({ command: "C:\\codex.exe", kind: "native", resolvedPath: "C:\\codex.exe" }, [], {}, spawnFn, "linux")).toThrow(CodexNotFoundError)
   })
 
   test(".cmd wrappers go through cmd.exe verbatim and refuse expandable characters", () => {
@@ -198,10 +203,10 @@ describe("codex-binary", () => {
       calls.push({ cmd, args, opts })
       return {} as any
     }) as any
-    spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, ["app-server", "--listen", "stdio://"], {}, spawnFn)
+    spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, ["app-server", "--listen", "stdio://"], {}, spawnFn, "win32")
     expect(calls[0].args).toEqual(["/d", "/s", "/c", '"C:\\npm\\codex.cmd app-server --listen stdio://"'])
     expect(calls[0].opts.windowsVerbatimArguments).toBe(true)
-    expect(() => spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\x.cmd" }, ["%PATH%"], {}, spawnFn))
+    expect(() => spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\x.cmd" }, ["%PATH%"], {}, spawnFn, "win32"))
       .toThrow(/cannot be passed to a Windows \.cmd wrapper/)
   })
 
