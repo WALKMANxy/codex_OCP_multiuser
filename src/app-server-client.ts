@@ -303,7 +303,7 @@ export class AppServerClient {
           "taskkill",
           ["/PID", String(proc.pid), "/T", "/F"],
           { windowsHide: true },
-          () => {},
+          (error) => { if (error && !this.exited) proc.kill() },
         )
       } else {
         try {
