@@ -1,5 +1,6 @@
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
+import { realpath } from "node:fs/promises"
 import { resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { buildCodexSpawnEnv, spawnCodex, type ResolvedCodexBinary } from "./codex-binary.js"
@@ -197,10 +198,10 @@ export class AppServerClient {
       ),
       spawnFailed,
     ])) as InitializeResponse
-    this.notify("initialized")
-    this.initResult = init
-
-    if (!init?.codexHome || !samePath(init.codexHome, this.options.codexHome, this.options.platform)) {
+    const sameHome = init?.codexHome && (samePath(init.codexHome, this.options.codexHome, this.options.platform) ||
+      await Promise.all([realpath(init.codexHome), realpath(this.options.codexHome)])
+        .then(([actual, expected]) => samePath(actual, expected, this.options.platform), () => false))
+    if (!sameHome) {
       await this.dispose()
       throw new AppServerError(
         "Codex started with a different home folder than this profile's; refusing to continue so accounts never mix.",
@@ -208,11 +209,15 @@ export class AppServerClient {
     }
     if (!this.options.skipVersionCheck) {
       const version = parseCodexVersion(init.userAgent ?? "")
-      if (version && compareVersions(version, MIN_CODEX_VERSION) < 0) {
+      if (!version || compareVersions(version, MIN_CODEX_VERSION) < 0) {
         await this.dispose()
-        throw new AppServerError(`Codex CLI ${version} is too old; this plugin needs ${MIN_CODEX_VERSION} or newer (run \`codex update\`).`)
+        throw new AppServerError(version
+          ? `Codex CLI ${version} is too old; this plugin needs ${MIN_CODEX_VERSION} or newer (run \`codex update\`).`
+          : `Codex CLI did not report a version; this plugin needs ${MIN_CODEX_VERSION} or newer.`)
       }
     }
+    this.notify("initialized")
+    this.initResult = init
     return init
   }
 
