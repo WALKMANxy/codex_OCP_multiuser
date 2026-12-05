@@ -246,6 +246,7 @@ export class AppServerClient {
   }
 
   notify(method: string, params?: unknown): void {
+    if (method !== "initialized") throw new AppServerError(`Notification ${method} is not allowed by the plugin`)
     this.write(params === undefined ? { method } : { method, params })
   }
 
@@ -271,8 +272,19 @@ export class AppServerClient {
       proc.once("exit", () => r())
       proc.once("close", () => r())
     })
-    const timer = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), DISPOSE_GRACE_MS).unref?.())
-    if ((await Promise.race([exited, timer])) === "timeout") this.killTree()
+    let handle: ReturnType<typeof setTimeout> | undefined
+    const timer = new Promise<"timeout">((r) => {
+      handle = setTimeout(() => r("timeout"), DISPOSE_GRACE_MS)
+      handle.unref?.()
+    })
+    try {
+      if ((await Promise.race([exited, timer])) === "timeout") {
+        this.killTree()
+        await exited
+      }
+    } finally {
+      clearTimeout(handle)
+    }
   }
 
   /** Immediate stop (plugin unload). */
@@ -303,7 +315,7 @@ export class AppServerClient {
     } catch {}
   }
 
-  private write(payload: unknown, done?: (err?: Error | null) => void): void {
+  private write(payload: { method?: string; [key: string]: unknown }, done?: (err?: Error | null) => void): void {
     const proc = this.proc
     const stdin = proc?.stdin
     if (this.exited || !stdin || stdin.destroyed || !stdin.writable) {
@@ -311,7 +323,7 @@ export class AppServerClient {
       return
     }
     const line = JSON.stringify(payload)
-    this.options.debugLog?.sent(line)
+    if (!payload.method?.startsWith("account/") && !("result" in payload)) this.options.debugLog?.sent(line)
     try {
       stdin.write(`${line}\n`, (err) => done?.(err ?? null))
     } catch (err) {
@@ -355,16 +367,17 @@ export class AppServerClient {
     } catch {
       return
     }
-    this.options.debugLog?.line(line)
     if (!msg || typeof msg !== "object") return
     const hasId = msg.id !== undefined && msg.id !== null
     if (hasId && !msg.method) {
       const entry = this.settle(msg.id as RequestId)
       if (!entry) return
+      if (!entry.method.startsWith("account/")) this.options.debugLog?.line(line)
       if (msg.error) entry.reject(new AppServerError(msg.error.message || `${entry.method} failed`, msg.error.code, msg.error.data))
       else entry.resolve(msg.result)
       return
     }
+    if (!msg.method?.startsWith("account/")) this.options.debugLog?.line(line)
     if (hasId && msg.method) {
       const handler = this.options.onServerRequest
       if (!handler) {
