@@ -11,6 +11,7 @@ Native OpenCode 2.4+ plugin and cross-platform CLI for using several Codex (Chat
 1. OpenCode 2.4+ (`@opencode/plugin` 2.4.1+).
 2. The official Codex CLI (`codex`) installed and on `PATH`, with your default account signed in (`codex login`). Extra accounts sign in from the plugin.
 3. Node.js >= 20 for the `codex-multiuser` CLI helper.
+4. Windows, recommended: a regular PowerShell 7 install (`winget install --id Microsoft.PowerShell --source winget`). The Microsoft Store PowerShell can't run inside Codex's Windows sandbox, so without a regular install commands use Windows PowerShell 5.1 (see [Windows sandbox](#windows-sandbox)).
 
 ## Install
 
@@ -72,6 +73,13 @@ Until it's ready, the plugin fails closed, because Codex can't enforce `read-onl
 - **Full access** is unchanged: it uses no sandbox.
 
 To set it up, click **Set up** next to the sandbox notice in the popover. It runs Codex's own setup for that profile (`windowsSandbox/setupStart`, through the plugin's `setupSandbox` call) and waits for Codex to report the result (`windowsSandbox/setupCompleted`, up to 5 minutes). The `elevated` setup is the stronger one and Windows asks for administrator approval once; `unelevated` needs no admin rights but isolates less. When setup succeeds, the popover checks again and the next turn gets the normal policies.
+
+**Which PowerShell runs commands.** Codex runs every command through PowerShell, and it picks the first `pwsh` on the app-server's `PATH` (then `C:\Program Files\PowerShell\7\pwsh.exe`, then `powershell`). It has no setting for this on Windows. The Microsoft Store PowerShell is an app alias under `WindowsApps` that the sandbox's restricted token can't start, so every sandboxed command would fail with `CreateProcessAsUserW failed: 5 (Access is denied.)`. When Codex would pick it, the plugin changes only the `PATH` of its own `codex app-server` processes:
+
+- If a regular PowerShell 7 is installed (on `PATH` or in `Program Files`), its folder goes first.
+- Otherwise the Store PowerShell folders are left out, so Codex uses Windows PowerShell 5.1 from System32. The other app aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps` (`winget`, `python` stubs and so on) are then not on `PATH` for Codex's commands. They can't start inside the sandbox anyway, but in Full access they can't be called by name either.
+
+Nothing changes when Codex would already pick a regular PowerShell, including one you put first on `PATH`, or on other platforms. Your Codex config and other processes are never touched. The pick is made when a profile's app-server starts and applies to every mode, so switching modes never switches shells. The shell name in Codex's context stays `powershell`. If you install PowerShell 7 later, the next app-server uses it, and an existing thread may get a short context update with the new version.
 
 ## Approvals and the `codex.*` permission actions
 

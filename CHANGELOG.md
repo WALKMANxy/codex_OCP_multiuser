@@ -16,3 +16,6 @@
 - **GUI:** composer pill and popover, Manage Codex Profiles window with Settings (defaults for new chats, "Remember my last choice").
 - **Slash commands:** `/codex-add-profile [name]`, `/codex-profiles`, `/codex-reset`, `/codex-usage`, `/codex-compact`.
 - **CLI** `codex-multiuser`: `list`, `add`, `login`, `status [--usage]`, `logout`, `remove`, `shim`.
+
+### Fixed
+- **Windows: sandboxed commands failed with the Microsoft Store PowerShell** (`CreateProcessAsUserW failed: 5`). Codex picks its shell from `PATH` and has no setting for it, so when it would pick the Store `pwsh`, the plugin adjusts only its app-server's `PATH`: a regular PowerShell 7 goes first if one is installed, otherwise the Store PowerShell folders are left out and Codex uses Windows PowerShell 5.1. A regular PowerShell 7 (`winget install --id Microsoft.PowerShell --source winget`) is recommended.
