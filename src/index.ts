@@ -11,9 +11,10 @@ import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   DEFAULT_PROFILE_ID, addProfileToRegistry, removeProfileFromRegistry, resolveChatDefaults, resolveEffectiveProfiles,
-  updateChatDefaults, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
+  updateChatDefaults, type ApprovalMode, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
 } from "./registry.js"
 import { CodexMultiuserRpc } from "./rpc.js"
+import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 
 type ProfileInput = { profileId: string }
@@ -49,6 +50,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const controller = new AbortController()
   const steering = new Map<string, AbortController>()
   const settings = new ChatSettings(paths)
+  const sandbox = new WindowsSandbox(servers)
   const background = (promise: Promise<unknown>) => { void promise.catch(() => {}) }
   const catalog = new ModelCatalog(paths, servers, (id) => {
     generation.set(id, randomUUID())
@@ -70,12 +72,13 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     paths,
     cwd,
     profileActive: (profile) => !stopping && available(profile.id)?.codexHome === profile.codexHome,
-    selection: async (profile, model, effort, sessionID) => {
+    selection: async (profile, model, effort, sessionID, agent) => {
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
       await catalog.refresh(profile).catch(() => {})
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
-      const fast = sessionID ? await settings.fast(profile.id, sessionID, defaults.fast, true) : defaults.fast
-      return catalog.selection(profile, model, effort, fast)
+      const selected = sessionID ? await settings.get(profile.id, sessionID, defaults, true, agent) : { ...defaults, mode: "ask" as const }
+      const mode = selected.mode === "auto" && await sandbox.readiness(profile).catch(() => "unknown") !== "ready" ? "ask" : selected.mode
+      return { ...catalog.selection(profile, model, effort, selected.fast), mode }
     },
     session: async (sessionID) => {
       const session = await ctx.session.get({ sessionID })
@@ -290,13 +293,29 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       chatState: async (input) => {
         const { profileId, sessionID } = input as SessionInput
         profileFor(profileId)
-        return { fast: await settings.fast(profileId, sessionID, defaults.fast) }
+        return settings.get(profileId, sessionID, defaults, false, (await ctx.session.get({ sessionID })).agent)
+      },
+      setMode: async (input) => {
+        const { profileId, sessionID, mode } = input as SessionInput & { mode: ApprovalMode }
+        profileFor(profileId)
+        const session = await ctx.session.get({ sessionID })
+        await settings.set(profileId, sessionID, { modeOverride: mode })
+        defaults = await updateChatDefaults(paths, { mode }, { onlyIfRemember: true })
+        return settings.get(profileId, sessionID, defaults, false, session.agent)
+      },
+      sandboxReadiness: async (input) => {
+        const { profileId } = input as ProfileInput
+        return { status: await sandbox.readiness(profileFor(profileId), true).catch(() => "unknown" as const) }
+      },
+      setupSandbox: async (input) => {
+        const { profileId, mode } = input as ProfileInput & { mode: "elevated" | "unelevated" }
+        return { ok: await sandbox.setup(profileFor(profileId), mode, cwd) }
       },
       setFast: async (input) => {
         const { profileId, sessionID, fast } = input as SessionInput & { fast: boolean }
         profileFor(profileId)
         await ctx.session.get({ sessionID })
-        await settings.setFast(profileId, sessionID, fast)
+        await settings.set(profileId, sessionID, { fast })
         defaults = await updateChatDefaults(paths, { fast }, { onlyIfRemember: true })
         return { fast }
       },
@@ -337,7 +356,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
           latestUser.delete(sessionID)
           for (const profile of profiles.values()) {
             background(bridge.forget(profile.id, sessionID))
-            background(settings.setFast(profile.id, sessionID, undefined))
+            background(settings.forget(profile.id, sessionID))
           }
         } else bridge.interruptSession(sessionID)
       }

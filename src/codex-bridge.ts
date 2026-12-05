@@ -6,7 +6,8 @@ import type {
 import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { redactSecrets } from "./debug-stream.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
-import type { ProfileInfo, ResolveProfilesOptions } from "./registry.js"
+import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
+import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, type StoredThread } from "./thread-store.js"
 import { TurnTranslator } from "./turn-translator.js"
@@ -17,9 +18,9 @@ const INTERRUPT_TIMEOUT_MS = 10_000
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 type Controller = ReadableStreamDefaultController<Part>
-type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean }
+type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode }
 type SessionDetails = { title?: string; cwd?: string }
-type Selection = { model: string; effort?: string; fast: boolean }
+type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode }
 type ApprovalMethod = "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
 
 export interface ApprovalInput {
@@ -41,7 +42,7 @@ function deferred<T>() {
 interface BridgeOptions {
   paths: ResolveProfilesOptions
   cwd: string
-  selection(profile: ProfileInfo, modelId: string, variant?: string, sessionId?: string): Selection | Promise<Selection>
+  selection(profile: ProfileInfo, modelId: string, variant?: string, sessionId?: string, agent?: string): Selection | Promise<Selection>
   profileActive?(profile: ProfileInfo): boolean
   session?(sessionId: string): Promise<SessionDetails>
   modelContext?(profile: ProfileInfo, model: string, window: number): void
@@ -56,6 +57,7 @@ interface Handle {
   readonly threadId: string
   readonly ephemeral: boolean
   settings: TurnSettings
+  plan: boolean
   idle?: ReturnType<typeof setTimeout>
 }
 
@@ -302,10 +304,10 @@ export class CodexBridge {
   }
 
   private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, input: UserInput[]) {
-    const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId)
+    const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
-    const desired = { ...settings, cwd: session?.cwd ?? this.options.cwd }
+    const desired: TurnSettings = { ...settings, mode: settings.mode ?? "ask", cwd: session?.cwd ?? this.options.cwd }
     if (run.interrupted || this.disposed) return this.finish(run)
     if (this.options.profileActive && !this.options.profileActive(run.profile)) throw new Error("The Codex profile is no longer active")
     run.lease = await this.servers.acquire(run.profile)
@@ -321,6 +323,8 @@ export class CodexBridge {
     if (!routes) this.routes.set(client, routes = new Map())
     routes.set(handle.threadId, run)
     const previous = handle.settings
+    const plan = desired.mode === "plan"
+    const updatePlan = plan !== handle.plan || (plan && (desired.model !== previous.model || desired.effort !== previous.effort))
     const { turn } = await client.request<{ turn: TurnInfo }>("turn/start", {
       threadId: handle.threadId,
       input,
@@ -329,11 +333,21 @@ export class CodexBridge {
       ...(desired.effort === previous.effort || !desired.effort ? {} : { effort: desired.effort }),
       ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
       ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : "default" }),
+      ...(desired.mode === previous.mode ? {} : {
+        sandboxPolicy: turnSandbox(desired.mode), approvalPolicy: modePolicy(desired.mode).approvalPolicy, approvalsReviewer: "user",
+      }),
+      ...(updatePlan ? {
+        collaborationMode: {
+          mode: plan ? "plan" : "default",
+          settings: { model: desired.model, reasoning_effort: desired.effort ?? null, developer_instructions: null },
+        },
+      } : {}),
       ...(options.responseFormat?.type === "json" ? { outputSchema: options.responseFormat.schema } : {}),
     })
     if (run.finishing) return
     if (!turn?.id) throw new Error("Codex did not return a turn ID")
     handle.settings = desired
+    handle.plan = plan
     run.translator = new TurnTranslator({ threadId: handle.threadId, turnId: turn.id })
     run.turnId = turn.id
     run.started.resolve(true)
@@ -352,11 +366,11 @@ export class CodexBridge {
     const existing = this.handles.get(run.key)
     if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
     const settings = {
-      model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", sandbox: "read-only", approvalPolicy: "on-request",
+      model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode),
       serviceTier: desired.fast ? "priority" : "default",
       config: { model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}) },
     }
-    let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null }
+    let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }
     if (run.stored) {
       response = await client.request("thread/resume", {
         ...settings, threadId: run.stored.threadId, excludeTurns: true,
@@ -375,7 +389,9 @@ export class CodexBridge {
         await this.threads.set(run.profile.id, run.sessionId, run.stored)
       }
     }
-    const handle: Handle = { client, threadId: response.thread.id, settings: desired, ephemeral: !run.sessionId }
+    const handle: Handle = {
+      client, threadId: response.thread.id, settings: desired, ephemeral: !run.sessionId, plan: response.collaborationMode?.mode === "plan",
+    }
     if (run.sessionId) this.handles.set(run.key, handle)
     return handle
   }

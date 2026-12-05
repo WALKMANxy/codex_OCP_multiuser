@@ -33,6 +33,11 @@ const removed = {
 } as const
 const ok = { type: "object", properties: { ok: bool }, required: ["ok"], additionalProperties: false } as const
 const fast = { type: "object", properties: { fast: bool }, required: ["fast"], additionalProperties: false } as const
+const mode = { type: "string", enum: ["ask", "auto", "full-access", "plan"] } as const
+const chat = {
+  type: "object", properties: { fast: bool, mode, codeMode: bool },
+  required: ["fast", "mode", "codeMode"], additionalProperties: false,
+} as const
 const login = {
   type: "object",
   properties: {
@@ -78,7 +83,19 @@ export const CodexMultiuserRpc = Rpc.define({
       input: { ...profileInput, properties: { ...profileInput.properties, confirmDefault: bool } },
       output: ok,
     },
-    chatState: { input: sessionInput, output: fast },
+    chatState: { input: sessionInput, output: chat },
+    setMode: {
+      input: { ...sessionInput, properties: { ...sessionInput.properties, mode }, required: ["profileId", "sessionID", "mode"] },
+      output: chat,
+    },
+    sandboxReadiness: {
+      input: profileInput,
+      output: { type: "object", properties: { status: { type: "string", enum: ["ready", "notConfigured", "updateRequired", "unknown"] } }, required: ["status"], additionalProperties: false },
+    },
+    setupSandbox: {
+      input: { ...profileInput, properties: { ...profileInput.properties, mode: { type: "string", enum: ["elevated", "unelevated"] } }, required: ["profileId", "mode"] },
+      output: ok,
+    },
     setFast: {
       input: { ...sessionInput, properties: { ...sessionInput.properties, fast: bool }, required: ["profileId", "sessionID", "fast"] },
       output: fast,

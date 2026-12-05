@@ -222,6 +222,7 @@ export const ALLOWED_CLIENT_METHODS: ReadonlySet<string> = new Set([
   "config/read",
   "collaborationMode/list",
   "windowsSandbox/readiness",
+  "windowsSandbox/setupStart",
 ])
 
 /** Notifications the plugin never needs (sent as `optOutNotificationMethods`). */

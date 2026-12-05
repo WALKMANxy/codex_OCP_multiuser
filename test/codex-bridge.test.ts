@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge, type ApprovalInput } from "../src/codex-bridge.js"
+import type { ApprovalMode } from "../src/registry.js"
 import { serverFixture } from "./server-fixture.js"
 
 const notify = (method: string, params: Record<string, unknown> = {}) => ({
@@ -17,6 +18,39 @@ const call = (text: string, id: string, sessionId = "chat"): LanguageModelV3Call
     { role: "assistant", content: [{ type: "text", text: "Old reply" }] },
     { role: "user", content: [{ type: "text", text }] },
   ],
+})
+
+test("mode changes use sticky turn overrides and leaving Plan restores Default collaboration", async () => {
+  const fixture = await serverFixture({})
+  let mode: ApprovalMode = "auto"
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, effort: "low", fast: false, mode }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    for (const [index, choice] of (["auto", "plan", "plan", "full-access", "ask"] as const).entries()) {
+      mode = choice
+      await drain((await model.doStream(call(choice, `u${index}`))).stream)
+    }
+    const log = await fixture.log()
+    expect(log.find((message) => message.method === "thread/start")?.params).toMatchObject({
+      sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user",
+    })
+    const turns = log.filter((message) => message.method === "turn/start").map((message) => message.params)
+    expect(turns[1]).toMatchObject({
+      collaborationMode: { mode: "plan", settings: { reasoning_effort: "low", developer_instructions: null } },
+      sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request", approvalsReviewer: "user",
+    })
+    expect(turns[2].collaborationMode).toBeUndefined()
+    expect(turns[3]).toMatchObject({
+      collaborationMode: { mode: "default" }, sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never", approvalsReviewer: "user",
+    })
+    expect(turns[4]).toMatchObject({ sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request" })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
 })
 
 async function drain(stream: ReadableStream<LanguageModelV3StreamPart>) {

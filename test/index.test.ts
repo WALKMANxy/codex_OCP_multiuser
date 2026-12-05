@@ -41,9 +41,9 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     const profileId = fixture.profile.id
     const sessionID = "chat"
     const rpc = registrations.get("rpc")
-    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: false })
+    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: false, mode: "auto", codeMode: true })
     await rpc.setFast({ profileId, sessionID, fast: true })
-    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: true })
+    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: true, mode: "auto", codeMode: true })
     await expect(rpc.logout({ profileId })).rejects.toThrow("Confirm")
     const messages = [{ role: "user", id: "message", content: [{ type: "text", text: "Write a short title" }] }]
     const title = { model: { providerID: profileId }, messages }
