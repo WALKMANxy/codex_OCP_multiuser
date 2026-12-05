@@ -6,4 +6,5 @@ node_modules/
 coverage/
 package-lock.json
 .reference/
+dist/cli.mjs
 # Keep dist/gui-experimental.cjs tracked so OpenCode loads the prebuilt GUI bundle without a build step.

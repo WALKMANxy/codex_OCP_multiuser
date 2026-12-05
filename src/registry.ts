@@ -639,6 +639,7 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
     const profile = effective.profiles.find((p) => p.id === input.id)
     if (!profile) throw new Error(`Profile "${input.id}" not found`)
     if (!profile.removable) throw new Error(`Profile "${input.id}" comes from the OpenCode config and can't be removed here`)
+    const dataDir = await resolvePluginDataDir({ ...input, registryPath }, profile.id)
     let deletedHome = false
     if (input.deleteHome) {
       const check = await validateProfileHome(profile.codexHome, {
@@ -656,6 +657,7 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
       await rm(check.codexHome, { recursive: true, force: true })
       deletedHome = true
     }
+    await rm(dataDir, { recursive: true, force: true })
     const profiles = registry.profiles.filter((p) => p.id !== input.id)
     // A discovered ~/.codexN that stays on disk would come back: remember it as disabled.
     const disabledIds = !deletedHome ? [...new Set([...registry.disabledIds, input.id])] : registry.disabledIds

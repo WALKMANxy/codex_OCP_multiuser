@@ -15,6 +15,9 @@
     "multiuser"
   ],
   "type": "module",
+  "bin": {
+    "codex-multiuser": "./dist/cli.mjs"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
@@ -27,7 +30,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && npm run build:cli",
+    "build:cli": "vite build --config vite.cli.config.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
