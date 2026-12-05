@@ -157,6 +157,16 @@ function heldThread(error: unknown): boolean {
   return /writer.?lock|already (?:locked|held|loaded|in use)|(?:lock|held) by another/i.test(`${error.message} ${detail}`)
 }
 
+/** A form-mode elicitation whose schema asks for no fields. */
+function emptyForm(params: Record<string, unknown>): boolean {
+  if (params.mode !== "form" && params.mode !== "openai/form" && params.mode !== "openaiForm") return false
+  const schema = record(params.requestedSchema)
+  if (!schema || schema.type !== "object") return false
+  const properties = schema.properties === undefined ? {} : record(schema.properties)
+  const required = schema.required
+  return !!properties && Object.keys(properties).length === 0 && (required === undefined || (Array.isArray(required) && !required.length))
+}
+
 function marker(profileId: string): SharedV3ProviderMetadata {
   return { [profileId]: { codexMultiuser: true } }
 }
@@ -752,6 +762,12 @@ export class CodexBridge {
         })
       }
       if (run.approvals.get(id) !== pending) return
+      // A form with nothing to fill in is a plain approval (Codex asks for MCP tool calls this
+      // way): the codex.mcp permission just granted is the answer.
+      if (method === "mcpServer/elicitation/request" && emptyForm(params)) {
+        answer("accept", { action: "accept", content: {}, _meta: null })
+        return
+      }
       if (method === "item/tool/requestUserInput" || method === "mcpServer/elicitation/request") {
         const question = method === "item/tool/requestUserInput" ? nativeQuestions(params.questions)
           : params.mode === "form" || params.mode === "openai/form" || params.mode === "openaiForm" ? mcpQuestions(params.requestedSchema)

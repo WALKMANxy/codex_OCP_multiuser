@@ -420,3 +420,38 @@ test("retrying the same user message after a failed or interrupted turn starts a
     await fixture.dispose()
   }
 })
+
+test("an MCP approval form with no fields is accepted once codex.mcp is granted; other modes stay declined", async () => {
+  const elicit = (params: object) => ({ request: { method: "mcpServer/elicitation/request", params: { threadId: "$THREAD", turnId: "$TURN", serverName: "github", _meta: null, ...params } } })
+  const emptySchema = { type: "object", properties: {} }
+  const fixture = await serverFixture({ turns: [[
+    elicit({ mode: "form", message: "Allow github.create_issue?", requestedSchema: emptySchema }),
+    elicit({ mode: "openai/userVerification", title: "Verify", description: "Verify", challenge: "x" }),
+    elicit({ mode: "something-new", message: "?", requestedSchema: emptySchema }),
+    elicit({ mode: "form", message: "Denied one", requestedSchema: emptySchema }),
+    { complete: "completed" },
+  ]] })
+  const seen: string[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => {
+      seen.push(input.action)
+      if (input.metadata.message === "Denied one") throw { _tag: "Tool.Error" }
+    },
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("mcp", "u1"))).stream)
+    expect(seen).toEqual(["codex.mcp", "codex.mcp", "codex.mcp", "codex.mcp"])
+    const responses = (await fixture.log()).filter((message) => message.result).map((message) => message.result)
+    expect(responses).toEqual([
+      { action: "accept", content: {}, _meta: null },
+      { action: "decline", content: null, _meta: null },
+      { action: "decline", content: null, _meta: null },
+      { action: "decline", content: null, _meta: null },
+    ])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
