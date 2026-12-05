@@ -1,0 +1,323 @@
+import { randomUUID } from "node:crypto"
+import { unwatchFile, watchFile } from "node:fs"
+import { stat } from "node:fs/promises"
+import { homedir } from "node:os"
+import { isAbsolute, resolve } from "node:path"
+import { Plugin, Provider } from "@opencode/plugin"
+import { samePath } from "./app-server-client.js"
+import { AuthManager, type LoginState } from "./auth.js"
+import { ChatSettings } from "./chat-settings.js"
+import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
+import { ModelCatalog, PACKAGE_ID } from "./models.js"
+import {
+  DEFAULT_PROFILE_ID, addProfileToRegistry, removeProfileFromRegistry, resolveChatDefaults, resolveEffectiveProfiles,
+  updateChatDefaults, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
+} from "./registry.js"
+import { CodexMultiuserRpc } from "./rpc.js"
+import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
+
+type ProfileInput = { profileId: string }
+type SessionInput = ProfileInput & { sessionID: string }
+
+export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<ServerManagerOptions> = {}) {
+  const cwd = ctx.location.directory
+  const options = ctx.options ?? {}
+  const configuredCodexPath = typeof options.codexPath === "string" ? options.codexPath.trim() || undefined : undefined
+  const paths: ResolveProfilesOptions = {
+    homeDir: typeof options.homeDir === "string" ? options.homeDir : undefined,
+    registryPath: typeof options.registryPath === "string" ? options.registryPath : undefined,
+    env: process.env,
+    optionProfiles: Array.isArray(options.profiles) ? options.profiles.filter((profile): profile is ProfileOption =>
+      !!profile && typeof profile === "object" && "codexHome" in profile && typeof profile.codexHome === "string" &&
+      (!("id" in profile) || typeof profile.id === "string") && (!("name" in profile) || typeof profile.name === "string"),
+    ) : undefined,
+  }
+  let effective = await resolveEffectiveProfiles(paths)
+  let profiles = new Map(effective.profiles.map((profile) => [profile.id, profile]))
+  let defaults = resolveChatDefaults(effective.registry)
+  let stopping = false
+  let reconcile = Promise.resolve()
+  const servers = new ServerManager({
+    cwd, homeDir: paths.homeDir, codexPath: configuredCodexPath ?? effective.registry.codexPath, ...serverOptions,
+  })
+  const generation = new Map<string, string>()
+  const registrations: { dispose(): Promise<void> }[] = []
+  const latestUser = new Map<string, string>()
+  const terminalLogins = new Map<string, LoginState>()
+  const removing = new Set<string>()
+  const replacing = new Set<string>()
+  const controller = new AbortController()
+  const settings = new ChatSettings(paths)
+  const background = (promise: Promise<unknown>) => { void promise.catch(() => {}) }
+  const catalog = new ModelCatalog(paths, servers, (id) => {
+    generation.set(id, randomUUID())
+    if (!stopping) background(ctx.provider.reload())
+  })
+  const available = (id: string) => removing.has(id) || replacing.has(id) ? undefined : profiles.get(id)
+  const profileFor = (id: string) => {
+    const profile = available(id)
+    if (!profile || stopping) throw new Error(`Unknown Codex profile: ${id}`)
+    return profile
+  }
+  const refreshAfterAuth = (profile: ProfileInfo) => {
+    if (available(profile.id)?.codexHome !== profile.codexHome || stopping) return
+    catalog.invalidate(profile)
+    background(catalog.refresh(profile))
+  }
+  const auth = new AuthManager(servers, refreshAfterAuth)
+  const bridge = new CodexBridge(servers, {
+    paths,
+    cwd,
+    selection: async (profile, model, effort, sessionID) => {
+      if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
+      await catalog.refresh(profile).catch(() => {})
+      if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
+      const fast = sessionID ? await settings.fast(profile.id, sessionID, defaults.fast, true) : defaults.fast
+      return catalog.selection(profile, model, effort, fast)
+    },
+    session: async (sessionID) => {
+      const session = await ctx.session.get({ sessionID })
+      const base = session.location?.directory ?? cwd
+      return { title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd }
+    },
+    modelContext: (profile, model, window) => background(catalog.context(profile, model, window)),
+    unauthorized: (profile) => {
+      auth.invalidate(profile.id)
+      background(auth.status(profile).then(() => refreshAfterAuth(profile)))
+    },
+  })
+
+  const warmCatalog = (profile: ProfileInfo) => background(stat(profile.codexHome).then(async (info) => {
+    if (info.isDirectory() && !stopping && available(profile.id)?.codexHome === profile.codexHome) await catalog.refresh(profile)
+  }))
+  const refreshProfiles = () => {
+    const pending = reconcile.then(async () => {
+      if (stopping) return
+      const next = await resolveEffectiveProfiles(paths)
+      const previous = profiles
+      const nextById = new Map(next.profiles.map((profile) => [profile.id, profile]))
+      const nextCodexPath = configuredCodexPath ?? next.registry.codexPath
+      const binaryChanged = nextCodexPath !== (configuredCodexPath ?? effective.registry.codexPath)
+      const replaced = [...previous.values()].filter((profile) => binaryChanged || nextById.get(profile.id)?.codexHome !== profile.codexHome)
+      servers.setCodexPath(nextCodexPath ?? serverOptions.codexPath)
+      for (const { id } of replaced) replacing.add(id)
+      try {
+        await Promise.all(replaced.map(async ({ id }) => {
+          const job = auth.loginJob(id)
+          job?.cancel()
+          await servers.stop(id)
+          await bridge.settleProfile(id)
+          await job?.done
+          auth.invalidate(id)
+          catalog.remove(id)
+          generation.delete(id)
+          terminalLogins.delete(id)
+        }))
+        if (stopping) return
+        effective = next
+        profiles = nextById
+      } finally {
+        for (const { id } of replaced) replacing.delete(id)
+      }
+      defaults = resolveChatDefaults(next.registry)
+      await Promise.all(next.profiles.map(async (profile) => {
+        if (!generation.has(profile.id)) {
+          generation.set(profile.id, randomUUID())
+          await catalog.load(profile)
+          warmCatalog(profile)
+        }
+      }))
+      await ctx.provider.reload()
+    })
+    reconcile = pending.catch(() => {})
+    return pending
+  }
+  const registryPath = effective.registryPath
+  const onRegistryChange = () => background(refreshProfiles())
+  const cleanup = async () => {
+    stopping = true
+    unwatchFile(registryPath, onRegistryChange)
+    controller.abort()
+    await Promise.allSettled([auth.dispose(), bridge.dispose(), reconcile, ...registrations.map((reg) => reg.dispose())])
+  }
+
+  try {
+    await Promise.all(effective.profiles.map(async (profile) => {
+      generation.set(profile.id, randomUUID())
+      await catalog.load(profile)
+    }))
+    registrations.push(await ctx.provider.transform((editor) => {
+      for (const profile of profiles.values()) {
+        if (editor.get(profile.id)) editor.remove(profile.id)
+        editor.add({
+          info: { ...Provider.Info.empty(Provider.ID.make(profile.id)), name: profile.name, activation: "enabled", package: PACKAGE_ID },
+          models: catalog.entries(profile, generation.get(profile.id) ?? ""),
+        })
+      }
+    }))
+    registrations.push(await ctx.agent.transform((editor) => {
+      for (const agent of editor.list()) {
+        editor.update(agent.id, (draft) => {
+          const rules = draft.permissions
+          if (rules.some((rule) => rule.action === "codex.*" && rule.resource === "*")) return
+          const fallback = rules.findIndex((rule) => rule.action === "*" && rule.resource === "*" && rule.effect === "allow")
+          if (fallback >= 0) rules.splice(fallback + 1, 0, { action: "codex.*", resource: "*", effect: "ask" })
+        })
+      }
+    }))
+    registrations.push(await ctx.aisdk.hook("sdk", (input) => {
+      if (input.package !== PACKAGE_ID && input.model?.package !== PACKAGE_ID) return
+      const profile = input.model && available(input.model.providerID)
+      if (profile) input.sdk = { languageModel: (id: string) => bridge.model(profile, id) }
+    }))
+    registrations.push(await ctx.aisdk.hook("language", (input) => {
+      if (input.model?.package !== PACKAGE_ID) return
+      const profile = available(input.model.providerID)
+      if (profile) input.language = bridge.model(profile, input.model.modelID ?? input.model.id)
+    }))
+    registrations.push(await ctx.session.hook("context", (input) => {
+      if (!available(input.model.providerID)) return
+      const user = input.messages.findLast((message) => message.role === "user")
+      if (user?.id) latestUser.set(input.sessionID, user.id)
+      else latestUser.delete(input.sessionID)
+      input.system = []
+      input.tools = {}
+    }))
+    registrations.push(await ctx.session.hook("model.request", (input) => {
+      if (!available(input.model.providerID)) return
+      input.headers["x-opencode-session-id"] = input.sessionID
+      input.headers["x-opencode-request-kind"] = input.kind
+      input.headers["x-opencode-agent"] = input.agent
+      input.headers["x-opencode-variant"] = input.model.variant ?? ""
+      const messageId = latestUser.get(input.sessionID)
+      if (messageId && input.kind === "primary") input.headers["x-opencode-user-message-id"] = messageId
+    }))
+    registrations.push(await ctx.session.hook("title", (input) => {
+      if (!available(input.model.providerID) || input.result) return
+      const text = input.messages.filter((message) => message.role === "user")
+        .flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : [])).join("\n")
+      input.result = chatTitle(text)
+    }))
+    registrations.push(await ctx.session.hook("compaction", (input) => {
+      if (!available(input.model.providerID) || input.result) return
+      const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
+      input.result = { summary: compactionDigest(messages) }
+    }))
+    registrations.push(await ctx.rpc.register(CodexMultiuserRpc, {
+      listProfiles: async () => ({ profiles: effective.profiles }),
+      addProfile: async (input) => {
+        const { name, id, codexHome } = input as { name?: string; id?: string; codexHome?: string }
+        const profile = await addProfileToRegistry({ ...paths, homeDir: paths.homeDir ?? homedir(), name, id, codexHome })
+        await refreshProfiles()
+        return profile
+      },
+      removeProfile: async (input) => {
+        const { profileId, deleteHome } = input as ProfileInput & { deleteHome?: boolean }
+        const profile = profileFor(profileId)
+        if (!profile.removable) throw new Error("This Codex profile can't be removed")
+        removing.add(profileId)
+        try {
+          const job = auth.loginJob(profileId)
+          job?.cancel()
+          await servers.stop(profileId)
+          await bridge.settleProfile(profileId)
+          await job?.done
+          await catalog.settle(profile)
+          const { deletedHome } = await removeProfileFromRegistry({ ...paths, homeDir: paths.homeDir ?? homedir(), id: profileId, deleteHome })
+          await refreshProfiles()
+          return { profiles: effective.profiles, deletedHome }
+        } finally {
+          removing.delete(profileId)
+        }
+      },
+      accountStatus: async (input) => {
+        const { profileId } = input as ProfileInput
+        const { account, requiresOpenaiAuth } = await auth.status(profileFor(profileId))
+        return {
+          type: account?.type ?? null,
+          email: account?.type === "chatgpt" && typeof account.email === "string" ? account.email : null,
+          plan: account?.type === "chatgpt" && typeof account.planType === "string" ? account.planType : null,
+          signInRequired: !account && requiresOpenaiAuth,
+        }
+      },
+      startLogin: async (input) => {
+        const { profileId, method, apiKey } = input as ProfileInput & { method: "chatgpt" | "chatgptDeviceCode" | "apiKey"; apiKey?: string }
+        const profile = profileFor(profileId)
+        if (method === "apiKey" && !apiKey?.trim()) throw new Error("Enter an API key")
+        const job = auth.login(profile, method === "apiKey" ? { type: method, apiKey: apiKey! } : { type: method })
+        terminalLogins.delete(profileId)
+        background(job.done.then((state) => { terminalLogins.set(profileId, state) }))
+        return method === "apiKey" ? job.done : job.ready
+      },
+      loginState: async (input) => {
+        const { profileId } = input as ProfileInput
+        profileFor(profileId)
+        return auth.loginJob(profileId)?.state ?? terminalLogins.get(profileId) ?? { phase: "idle" }
+      },
+      cancelLogin: async (input) => {
+        const { profileId } = input as ProfileInput
+        profileFor(profileId)
+        const job = auth.loginJob(profileId)
+        job?.cancel()
+        return { ok: !!job }
+      },
+      logout: async (input) => {
+        const { profileId, confirmDefault } = input as ProfileInput & { confirmDefault?: boolean }
+        if (profileId === DEFAULT_PROFILE_ID && !confirmDefault) throw new Error("Confirm sign-out from Codex desktop and CLI")
+        await auth.logout(profileFor(profileId))
+        terminalLogins.delete(profileId)
+        return { ok: true }
+      },
+      chatState: async (input) => {
+        const { profileId, sessionID } = input as SessionInput
+        profileFor(profileId)
+        return { fast: await settings.fast(profileId, sessionID, defaults.fast) }
+      },
+      setFast: async (input) => {
+        const { profileId, sessionID, fast } = input as SessionInput & { fast: boolean }
+        profileFor(profileId)
+        await ctx.session.get({ sessionID })
+        await settings.setFast(profileId, sessionID, fast)
+        defaults = await updateChatDefaults(paths, { fast }, { onlyIfRemember: true })
+        return { fast }
+      },
+      resetSession: async (input) => {
+        const { profileId, sessionID } = input as SessionInput
+        profileFor(profileId)
+        await ctx.session.get({ sessionID })
+        await bridge.forget(profileId, sessionID)
+        return { ok: true }
+      },
+    }))
+    watchFile(registryPath, { interval: 1_000, persistent: false }, onRegistryChange)
+    for (const profile of effective.profiles) warmCatalog(profile)
+    background((async () => {
+      for await (const event of ctx.event.subscribe({
+        types: ["session.inbox.enqueued", "session.execution.interrupted", "session.execution.failed", "session.deleted"],
+        signal: controller.signal,
+      })) {
+        if (event.location?.directory && !samePath(cwd, event.location.directory)) continue
+        const { sessionID } = event.data
+        if (event.type === "session.inbox.enqueued") {
+          const { item } = event.data
+          if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
+              !item.payload.skills?.length && !item.payload.agents?.length) {
+            background(bridge.steerSession(sessionID, event.data.inboxID, item.payload.text))
+          }
+        } else if (event.type === "session.deleted") {
+          latestUser.delete(sessionID)
+          for (const profile of profiles.values()) {
+            background(bridge.forget(profile.id, sessionID))
+            background(settings.setFast(profile.id, sessionID, undefined))
+          }
+        } else bridge.interruptSession(sessionID)
+      }
+    })())
+    return cleanup
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+export default Plugin.define({ id: "codex-multiuser", setup: setupCodex })

@@ -77,6 +77,10 @@ export class ModelCatalog {
     this.profiles.delete(id)
   }
 
+  async settle(profile: ProfileInfo): Promise<void> {
+    await this.profiles.get(profile.id)?.pending?.catch(() => {})
+  }
+
   invalidate(profile: ProfileInfo): void {
     const entry = this.entry(profile)
     entry.epoch++

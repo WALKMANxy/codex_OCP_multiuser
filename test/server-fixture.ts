@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { AppServerClient } from "../src/app-server-client.js"
+import { AppServerClient, type AppServerClientOptions } from "../src/app-server-client.js"
 import { DEFAULT_PROFILE_ID, type ProfileInfo } from "../src/registry.js"
 import { ServerManager } from "../src/server-manager.js"
 
@@ -17,18 +17,19 @@ export async function serverFixture(scenario: unknown, idleMs?: number) {
   const scenarioPath = join(dir, "scenario.json")
   const logPath = join(dir, "rpc.jsonl")
   await writeFile(scenarioPath, JSON.stringify(scenario))
-  const manager = new ServerManager({
+  const serverOptions = {
     cwd: dir,
     codexPath: process.execPath,
     idleMs,
     env: { ...process.env, FAKE_SCENARIO: scenarioPath, FAKE_LOG: logPath },
-    createClient: (options) => new AppServerClient({
+    createClient: (options: AppServerClientOptions) => new AppServerClient({
       ...options,
       spawnFn: (command, _args, spawnOptions) => spawn(command, [fake], spawnOptions),
     }),
-  })
+  }
+  const manager = new ServerManager(serverOptions)
   return {
-    dir, profile, manager,
+    dir, profile, manager, serverOptions,
     log: async () => (await readFile(logPath, "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line)),
     dispose: async () => {
       await manager.dispose()

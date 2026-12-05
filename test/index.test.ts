@@ -1,0 +1,70 @@
+import { expect, test } from "bun:test"
+import { mkdir } from "node:fs/promises"
+import { setupCodex } from "../src/index.js"
+import { serverFixture } from "./server-fixture.js"
+
+test("plugin wires providers, Fast settings, local hooks and default approval precedence", async () => {
+  const fixture = await serverFixture({ models: [{
+    id: "gpt-test", model: "gpt-test", displayName: "Test", hidden: false, isDefault: true,
+    defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "ultra" }],
+    serviceTiers: [{ id: "priority", name: "Fast" }],
+  }] })
+  const registrations = new Map<string, any>()
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const provid: any[] = []
+    registrations.get("provider")({ get: () => undefined, add: (value: any) => provid.push(value) })
+    expect(provid[0].info.id).toBe("codex-default")
+    const rules = [{ action: "*", resource: "*", effect: "allow" }, { action: "codex.edit", resource: "*.env", effect: "deny" }]
+    registrations.get("agent")({
+      list: () => [{ id: "build" }],
+      update: (_: string, change: (draft: any) => void) => change({ permissions: rules }),
+    })
+    expect(rules.map((rule) => rule.effect)).toEqual(["allow", "ask", "deny"])
+
+    const profileId = fixture.profile.id
+    const sessionID = "chat"
+    const rpc = registrations.get("rpc")
+    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: false })
+    await rpc.setFast({ profileId, sessionID, fast: true })
+    expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: true })
+    await expect(rpc.logout({ profileId })).rejects.toThrow("Confirm")
+    const messages = [{ role: "user", id: "message", content: [{ type: "text", text: "Write a short title" }] }]
+    const title = { model: { providerID: profileId }, messages }
+    registrations.get("title")(title)
+    expect(title).toMatchObject({ result: "Write a short title" })
+    registrations.get("context")({ model: { providerID: profileId }, sessionID, messages })
+    const headers = {}
+    registrations.get("model.request")({ model: { providerID: profileId, variant: "ultra" }, sessionID, agent: "build", kind: "primary", headers })
+    const binding = { model: { package: provid[0].info.package, providerID: profileId, modelID: "gpt-test" } }
+    registrations.get("language")(binding)
+    const { stream } = await (binding as any).language.doStream({ prompt: messages, headers })
+    for await (const part of stream) expect(part.type).not.toBe("error")
+    const log = await fixture.log()
+    expect(log.find((message) => message.method === "thread/start")?.params).toMatchObject({
+      serviceTier: "priority", config: { model_reasoning_effort: "ultra" }, approvalsReviewer: "user",
+    })
+    expect(log.find((message) => message.method === "turn/start")?.params.clientUserMessageId).toBe("message")
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+  expect(registrations.size).toBe(0)
+})

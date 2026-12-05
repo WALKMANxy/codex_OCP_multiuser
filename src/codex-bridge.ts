@@ -30,7 +30,7 @@ function deferred<T>() {
 interface BridgeOptions {
   paths: ResolveProfilesOptions
   cwd: string
-  selection(profile: ProfileInfo, modelId: string, variant?: string): Selection
+  selection(profile: ProfileInfo, modelId: string, variant?: string, sessionId?: string): Selection | Promise<Selection>
   session?(sessionId: string): Promise<SessionDetails>
   modelContext?(profile: ProfileInfo, model: string, window: number): void
   unauthorized?(profile: ProfileInfo): void
@@ -62,6 +62,8 @@ interface Run {
   turnId?: string
   translator?: TurnTranslator
   usage?: ThreadTokenUsage["last"]
+  outputTokens?: number
+  reasoningTokens?: number
   finishing?: boolean
   interrupted?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
@@ -69,18 +71,18 @@ interface Run {
   cancelled?: boolean
 }
 
-function usageFor(last?: ThreadTokenUsage["last"]): LanguageModelV3Usage {
+function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, reasoning = last?.reasoningOutputTokens): LanguageModelV3Usage {
   return {
     inputTokens: {
       total: last?.inputTokens,
-      noCache: last && Math.max(0, last.inputTokens - last.cachedInputTokens),
+      noCache: last && Math.max(0, last.inputTokens - last.cachedInputTokens - (last.cacheWriteInputTokens ?? 0)),
       cacheRead: last?.cachedInputTokens,
       cacheWrite: last?.cacheWriteInputTokens,
     },
     outputTokens: {
-      total: last?.outputTokens,
-      text: last && Math.max(0, last.outputTokens - last.reasoningOutputTokens),
-      reasoning: last?.reasoningOutputTokens,
+      total: output,
+      text: output === undefined ? undefined : Math.max(0, output - (reasoning ?? 0)),
+      reasoning,
     },
   }
 }
@@ -268,7 +270,7 @@ export class CodexBridge {
   }
 
   private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, input: UserInput[]) {
-    const settings = this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"])
+    const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
     const desired = { ...settings, cwd: session?.cwd ?? this.options.cwd }
@@ -347,7 +349,11 @@ export class CodexBridge {
     if ((params.turnId ?? params.turn?.id) !== run.turnId && method !== "thread/settings/updated") return
     if (method === "thread/tokenUsage/updated") {
       const usage = params.tokenUsage as ThreadTokenUsage | undefined
-      if (usage?.last) run.usage = usage.last
+      if (usage?.last) {
+        run.usage = usage.last
+        run.outputTokens = (run.outputTokens ?? 0) + usage.last.outputTokens
+        run.reasoningTokens = (run.reasoningTokens ?? 0) + usage.last.reasoningOutputTokens
+      }
       if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
@@ -389,7 +395,7 @@ export class CodexBridge {
         this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
       }
       this.emit(run, {
-        type: "finish", usage: usageFor(run.usage),
+        type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
         finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
       })
     }
@@ -478,6 +484,12 @@ export class CodexBridge {
     for (const run of this.active.values()) if (run.sessionId === sessionId) this.interrupt(run)
   }
 
+  async settleProfile(profileId: string): Promise<void> {
+    const runs = [...this.active.values()].filter((run) => run.profile.id === profileId)
+    for (const run of runs) this.interrupt(run)
+    await Promise.all(runs.map((run) => run.done.promise))
+  }
+
   async forget(profileId: string, sessionId: string) {
     const key = this.key(profileId, sessionId)
     const run = this.active.get(key)
@@ -492,6 +504,7 @@ export class CodexBridge {
       await this.unsubscribeThread(handle)
     }
     this.steeredMessages.delete(key)
+    if (!await this.threads.get(profileId, sessionId)) return
     await this.threads.claim(profileId, sessionId, () => this.threads.set(profileId, sessionId, undefined))
   }
 

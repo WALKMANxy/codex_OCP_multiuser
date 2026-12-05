@@ -42,7 +42,7 @@ test("turns send only new user input, resume after process replacement and repor
     const first = await drain((await model.doStream(call("ping", "u1"))).stream)
     expect(first.find((part) => part.type === "text-delta")).toMatchObject({ delta: "pong" })
     expect(first.find((part) => part.type === "finish")).toMatchObject({
-      usage: { inputTokens: { total: 30, noCache: 20, cacheRead: 10 }, outputTokens: { total: 5, text: 3, reasoning: 2 } },
+      usage: { inputTokens: { total: 30, noCache: 20, cacheRead: 10 }, outputTokens: { total: 12, text: 8, reasoning: 4 } },
     })
     await fixture.manager.stop(fixture.profile.id)
     await drain((await model.doStream(call("again", "u2"))).stream)
