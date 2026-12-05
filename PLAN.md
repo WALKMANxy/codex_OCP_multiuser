@@ -143,11 +143,11 @@ Design:
 - **Catalog:** `model/list {includeHidden:false}` per profile (13 ms, local) after the first spawn; cached in plugin storage for 6 h and refreshed after login. Before any spawn, use the last cached list, else a tiny static fallback (`gpt-6.2-sol`).
   - Observed (Plus account): `gpt-6.2-sol` (default), `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.
 - **Variants = `supportedReasoningEfforts`** per model (`low, medium, high, xhigh, max`, plus `ultra` on most). Default variant = `defaultReasoningEffort`. Sent as `effort` on `thread/start`, and on `turn/start` only when it changes.
-  - `ultra` = "maximum reasoning with automatic task delegation" (spawns Codex subagents, more usage): see Q5.
+  - `ultra` = "maximum reasoning with automatic task delegation" (spawns Codex subagents, more usage); offered as a labelled variant (§13).
 - **Capabilities:** `input` from `inputModalities` (`text`, `image`), plus `pdf` handled as a file path (see §10). `tools:true`.
 - **Context limit:** `model/list` has none. Use `modelContextWindow` from the first `thread/tokenUsage/updated` (gpt-6-luna: 258400), stored per model; seed 258400 until learned. Output limit: 128k placeholder (not used for billing).
 - **Cost:** `cost: []` (subscription), as C.
-- **Fast mode:** `serviceTiers:[{id:"priority",name:"Fast"}]` ("2x speed, increased usage"). Per-chat toggle in the popover, sent as `serviceTier` (Q4). Off by default.
+- **Fast mode:** `serviceTiers:[{id:"priority",name:"Fast"}]` ("2x speed, increased usage"). Per-chat toggle in the popover, sent as `serviceTier`. Off by default (§13).
 - **Reasoning summaries:** send `summary:"auto"` on `thread/start`. The probed config had `model_reasoning_summary:"none"`, which shows no reasoning at all.
 
 ---
@@ -224,17 +224,16 @@ All parts carry `providerMetadata[profileId].codexMultiuser = true` (C marker pa
 
 ## 7. Approvals and modes
 
-### Modes (popover grid, 4 cells)
+### Modes (popover grid, 4 cells: Ask, Auto, Full access, Plan)
 | OpenCode mode | `sandbox` | `approvalPolicy` | Notes |
 |---|---|---|---|
-| **Auto** (default) | `workspace-write` | `on-request` | Codex's own default agent mode: edits and commands inside the workspace run in the sandbox without prompts; escalations prompt. |
 | **Ask** | `read-only` | `on-request` | Every edit and every non-read command prompts (the probe confirmed `apply_patch` prompts here). |
-| **Full access** | `danger-full-access` | `never` | Parity with the siblings' `bypassPermissions`. Warning colour in the GUI. |
+| **Auto** (default) | `workspace-write` | `on-request` | Codex's own default agent mode: edits and commands inside the workspace run in the sandbox without prompts; anything beyond asks. |
+| **Full access** | `danger-full-access` | `never` | No prompts, no sandbox (parity with the siblings' `bypassPermissions`). Warning colour in the GUI. |
 | **Plan** | `read-only` | `on-request` | Plus `collaborationMode {mode:"plan", settings:{model, reasoning_effort, developer_instructions:null}}` (built-in plan instructions). |
 
 - OpenCode's `plan` agent forces Plan unless the user picked a mode (C `claude-bridge.ts:2402-2406`).
 - New chats take `chatDefaults` until the first primary turn (C `:1547-1575`).
-- See Q1 for the alternative "Auto = no prompts".
 
 ### Approval requests -> `ctx.permission.assert`
 Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", messageID:"codex-approval-<id>", id}`, `metadata.codexApprovalId` for withdrawal, `save` only for concrete values without `*`/`?`.
@@ -354,17 +353,23 @@ Carry over from C's `gui.tsx` (with `codex` naming, provider check by registry m
 
 ---
 
-## 13. Open questions (need your choice)
+## 13. Decisions taken (user, 2026-12-05)
 
-- **Q1** Auto mode: Codex default (`workspace-write` + `on-request`, escalations prompt) or promptless like the siblings (`workspace-write` + `never`)? *Recommend: Codex default; Full access exists for promptless.*
-- **Q2** Extra-profile folder naming: `~/.codex1`, `~/.codex2`, custom `~/.codex-<slug>`? *Recommend: yes, mirrors C.*
-- **Q3** Should extra profiles copy anything from the default home's config (MCP servers, skills, global AGENTS.md)? *Recommend: no (isolation and cost); project AGENTS.md still applies via `cwd`.*
-- **Q4** Expose Fast mode (`priority` tier, 2x usage)? *Recommend: popover switch, off by default.*
-- **Q5** Expose `ultra` effort (automatic subagents, more usage)? *Recommend: yes, labelled.*
-- **Q6** OpenCode tools default on, accepting "tool set frozen per chat"? *Recommend: on, as C's default.*
-- **Q7** Mid-turn messages: native `turn/steer` (recommended) or the siblings' supersede?
-- **Q8** Desktop sidebar: name plugin threads after the OpenCode chat (recommend: yes) and group them in an "OpenCode" section (recommend: off by default)?
-- **Q9** Deleting an OpenCode chat: also archive the Codex thread? *Recommend: no by default; the thread may be open in the desktop app.*
+- **Default home:** the default `~/.codex` is the first profile when present; if absent, onboarding signs in there (§3a). Coexistence as §3b: separate app-server process, plugin threads visible in the desktop history (accepted), the daemon is never touched. Plugin data lives outside the default home.
+- **Modes:** Ask, Auto, Full access, Plan (§7). Auto = Codex's default (sandboxed `workspace-write`, asks beyond); Full access = no prompts, no sandbox.
+- **Extra-profile folders:** mirror C: `~/.codex1`, `~/.codex2`, `~/.codex-<name>`.
+- **No copying** of MCP servers, skills or AGENTS.md into new profiles.
+- **Fast:** popover switch, off by default. **`ultra`:** offered as a variant.
+- **OpenCode tools:** on by default for new chats; fixed per thread; toggling applies after Reset, and the UI says so.
+- **Mid-turn messages:** join the running turn with native `turn/steer`.
+- Defaults taken without a separate question: plugin threads are named after the OpenCode chat; the "OpenCode" desktop section is off by default; deleting an OpenCode chat does not archive the Codex thread.
+
+---
+
+## 13b. Sibling follow-ups (not in this repo)
+
+- The user wants **native steering as a new setting** in the Claude multiuser and Antigravity plugins later: a message sent while a turn runs joins that turn instead of superseding it (today C interrupts, `claude-bridge.ts:2384-2385`; A interrupts, `session-bridge.ts:3374-3378`).
+- Track it there; this repo never edits the sibling folders.
 
 ---
 
