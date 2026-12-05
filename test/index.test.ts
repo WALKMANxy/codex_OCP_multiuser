@@ -68,3 +68,44 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
   }
   expect(registrations.size).toBe(0)
 })
+
+test("signing out drops the account's rate limits and announces the empty snapshot", async () => {
+  const limits = { limitId: "codex", primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: 1_900_000_000 }, secondary: null }
+  const fixture = await serverFixture({ handlers: { "account/rateLimits/read": { result: { rateLimits: limits } } } })
+  const registrations = new Map<string, any>()
+  const events: { name: string; data: any }[] = []
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: {
+      register: async (_: any, methods: any) => ({
+        ...(await register("rpc", methods)), events: { emit: (name: string, data: unknown) => { events.push({ name, data }) } },
+      }),
+    },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const rpc = registrations.get("rpc")
+    const profileId = fixture.profile.id
+    expect((await rpc.getUsage({ profileId })).primary?.usedPercent).toBe(40)
+    events.length = 0
+    await rpc.logout({ profileId, confirmDefault: true })
+    const usageEvents = events.filter((event) => event.name === "usageChanged")
+    expect(usageEvents.length).toBeGreaterThan(0)
+    expect(usageEvents.at(-1)?.data).toMatchObject({ profileId, primary: null, fetchedAt: 0 })
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})

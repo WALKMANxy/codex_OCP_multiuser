@@ -67,6 +67,30 @@ test("pushed rate limits update the snapshot without a read", async () => {
   }
 })
 
+test("a read that finishes after forget() is neither stored nor announced", async () => {
+  const fixture = await serverFixture({})
+  const changes: UsageSummary[] = []
+  let usage!: UsageTracker
+  const servers = {
+    subscribe: () => () => {},
+    acquire: async () => ({
+      client: { request: async () => { usage.forget(fixture.profile.id); return { rateLimits: limits } } },
+      release: () => {},
+    }),
+  }
+  usage = new UsageTracker(servers as never, (summary) => changes.push(summary))
+  try {
+    await mkdir(fixture.profile.codexHome)
+    const summary = await usage.get(fixture.profile)
+    expect(summary.primary).toBeNull()
+    expect(usage.peek(fixture.profile.id).primary).toBeNull()
+    expect(changes).toHaveLength(0)
+  } finally {
+    usage.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a missing home is never created to read limits", async () => {
   const fixture = await serverFixture({})
   const usage = new UsageTracker(fixture.manager)

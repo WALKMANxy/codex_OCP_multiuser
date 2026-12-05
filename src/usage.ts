@@ -94,18 +94,23 @@ export class UsageTracker {
     const entry = this.entry(profile.id)
     if (!force && entry.snapshot && Date.now() - entry.at < READ_TTL_MS) return this.peek(profile.id)
     if (entry.inflight) return entry.inflight
+    // forget() during the read (sign-out, account switch) orphans this entry: its result belongs
+    // to the previous account, so it is neither stored nor announced.
+    const current = () => this.entries.get(profile.id) === entry
     const run = (async () => {
       const exists = await stat(profile.codexHome).then((s) => s.isDirectory(), () => false)
-      if (!exists) return this.peek(profile.id)
+      if (!exists || !current()) return this.peek(profile.id)
       const lease = await this.servers.acquire(profile)
       try {
         const result = await lease.client.request("account/rateLimits/read")
+        if (!current()) return this.peek(profile.id)
         const snapshot: RateLimitSnapshot | undefined = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits
         entry.snapshot = snapshot
         entry.resetCredits = Number(result?.rateLimitResetCredits?.availableCount) || 0
         entry.at = Date.now()
         entry.error = undefined
       } catch (error) {
+        if (!current()) return this.peek(profile.id)
         entry.error = (error as Error).message
       } finally {
         lease.release()
@@ -118,7 +123,7 @@ export class UsageTracker {
     try {
       return await run
     } catch (error) {
-      entry.error = (error as Error).message
+      if (current()) entry.error = (error as Error).message
       return this.peek(profile.id)
     } finally {
       entry.inflight = undefined

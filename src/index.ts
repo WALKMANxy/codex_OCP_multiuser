@@ -75,8 +75,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     if (!profile || stopping) throw new Error(`Unknown Codex profile: ${id}`)
     return profile
   }
+  // Rate limits belong to the signed-in account: drop them when it signs out or changes.
+  const resetUsage = (profile: ProfileInfo) => {
+    if (available(profile.id)?.codexHome !== profile.codexHome || stopping) return
+    usage.forget(profile.id)
+    emit("usageChanged", usage.peek(profile.id))
+  }
   const refreshAfterAuth = (profile: ProfileInfo) => {
     if (available(profile.id)?.codexHome !== profile.codexHome || stopping) return
+    resetUsage(profile)
     catalog.invalidate(profile)
     background(catalog.refresh(profile))
   }
@@ -116,6 +123,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     } : undefined,
     unauthorized: (profile) => {
       auth.invalidate(profile.id)
+      resetUsage(profile)
       background(auth.status(profile).then(() => refreshAfterAuth(profile)))
     },
   })
@@ -323,8 +331,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       logout: async (input) => {
         const { profileId, confirmDefault } = input as ProfileInput & { confirmDefault?: boolean }
         if (profileId === DEFAULT_PROFILE_ID && !confirmDefault) throw new Error("Confirm sign-out from Codex desktop and CLI")
-        await auth.logout(profileFor(profileId))
+        const profile = profileFor(profileId)
+        await auth.logout(profile)
         terminalLogins.delete(profileId)
+        resetUsage(profile)
         return { ok: true }
       },
       chatState: async (input) => {
