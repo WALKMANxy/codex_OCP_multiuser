@@ -5,7 +5,7 @@ import type {
 } from "@ai-sdk/provider"
 import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { redactSecrets } from "./debug-stream.js"
-import type { ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
+import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import type { ProfileInfo, ResolveProfilesOptions } from "./registry.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, type StoredThread } from "./thread-store.js"
@@ -20,6 +20,17 @@ type Controller = ReadableStreamDefaultController<Part>
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean }
 type SessionDetails = { title?: string; cwd?: string }
 type Selection = { model: string; effort?: string; fast: boolean }
+type ApprovalMethod = "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+
+export interface ApprovalInput {
+  sessionID: string
+  agent?: string
+  action: "codex.execute" | "codex.edit"
+  resources: string[]
+  save?: string[]
+  metadata: Record<string, unknown>
+  source: { type: "tool"; messageID: string; id: string }
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -34,6 +45,8 @@ interface BridgeOptions {
   session?(sessionId: string): Promise<SessionDetails>
   modelContext?(profile: ProfileInfo, model: string, window: number): void
   unauthorized?(profile: ProfileInfo): void
+  assertPermission?(input: ApprovalInput): Promise<void>
+  cancelPermission?(sessionId: string, approvalId: string): Promise<void>
   onBackgroundError?(error: unknown): void
 }
 
@@ -53,7 +66,10 @@ interface Run {
   readonly started: ReturnType<typeof deferred<boolean>>
   readonly done: ReturnType<typeof deferred<void>>
   readonly steered: Map<string, Promise<boolean>>
-  readonly early: [string, any][]
+  readonly early: { method: string; params: any; id?: RequestId }[]
+  readonly approvalItems: Map<string, ThreadItem>
+  readonly approvals: Map<RequestId, string>
+  agent?: string
   title?: string
   userMessageId?: string
   stored?: StoredThread
@@ -137,8 +153,16 @@ export class CodexBridge {
       notification: (_, client, method, params) => {
         const run = this.routes.get(client)?.get(params?.threadId)
         if (!run || run.finishing) return
-        if (!run.turnId) run.early.push([method, params])
+        if (!run.turnId) run.early.push({ method, params })
         else this.notification(run, method, params)
+      },
+      request: (_, client, id, method, params) => {
+        if (!isApproval(method)) return false
+        const run = this.routes.get(client)?.get(params?.threadId)
+        if (!run || run.interrupted || run.finishing) client.respond(id, { decision: "cancel" })
+        else if (!run.turnId) run.early.push({ method, params, id })
+        else this.approve(run, id, method, params)
+        return true
       },
       exit: (_, client) => {
         for (const [key, handle] of this.handles) {
@@ -202,7 +226,8 @@ export class CodexBridge {
       start: (controller) => {
         run = {
           key, profile, sessionId, controller, started: deferred<boolean>(), done: deferred<void>(),
-          early: [], steered: new Map(),
+          early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(),
+          agent: options.headers?.["x-opencode-agent"] || undefined,
         }
         const onAbort = () => this.interrupt(run)
         options.abortSignal?.addEventListener("abort", onAbort, { once: true })
@@ -311,9 +336,11 @@ export class CodexBridge {
     run.turnId = turn.id
     run.started.resolve(true)
     const early = run.early.splice(0)
-    for (const [method, params] of early) {
-      if (run.finishing) break
-      this.notification(run, method, params)
+    for (const { method, params, id } of early) {
+      if (id !== undefined && isApproval(method)) {
+        if (run.finishing || run.interrupted) client.respond(id, { decision: "cancel" })
+        else this.approve(run, id, method, params)
+      } else if (!run.finishing) this.notification(run, method, params)
     }
     if (!run.finishing && turn.status !== "inProgress") void this.finish(run, turn)
     if (run.interrupted && !run.finishing) this.sendInterrupt(run)
@@ -352,7 +379,14 @@ export class CodexBridge {
   }
 
   private notification(run: Run, method: string, params: any) {
+    if (method === "serverRequest/resolved") {
+      this.withdrawApproval(run, params.requestId, false)
+      return
+    }
     if ((params.turnId ?? params.turn?.id) !== run.turnId && method !== "thread/settings/updated") return
+    if (method === "item/started" && (params.item?.type === "commandExecution" || params.item?.type === "fileChange")) {
+      run.approvalItems.set(params.item.id, params.item)
+    } else if (method === "item/completed") run.approvalItems.delete(params.item?.id)
     if (method === "thread/tokenUsage/updated") {
       const usage = params.tokenUsage as ThreadTokenUsage | undefined
       if (usage?.last) {
@@ -366,6 +400,64 @@ export class CodexBridge {
     } else {
       for (const part of run.translator?.handle(method, params) ?? []) this.emit(run, part)
     }
+  }
+
+  private approve(run: Run, id: RequestId, method: ApprovalMethod, params: any): void {
+    const client = run.handle?.client
+    if (!client || run.approvals.has(id)) return
+    const { sessionId } = run
+    const { assertPermission } = this.options
+    const item = run.approvalItems.get(params?.itemId)
+    if (!sessionId || !assertPermission || !item || params?.turnId !== run.turnId) {
+      client.respond(id, { decision: "decline" })
+      return
+    }
+    let action: ApprovalInput["action"]
+    let resources: string[]
+    const metadata: Record<string, unknown> = { reason: params.reason }
+    if (method === "item/commandExecution/requestApproval" && item.type === "commandExecution" &&
+        (!params.kind || params.kind === "command") && !params.networkApprovalContext && !params.additionalPermissions &&
+        (!Array.isArray(params.availableDecisions) || params.availableDecisions.includes("accept"))) {
+      const command = params.command ?? item.command
+      action = "codex.execute"
+      resources = typeof command === "string" && command.trim() ? [command] : []
+      metadata.cwd = params.cwd ?? item.cwd
+    } else if (method === "item/fileChange/requestApproval" && item.type === "fileChange" && !params.grantRoot && Array.isArray(item.changes)) {
+      action = "codex.edit"
+      resources = item.changes.map((change) => change?.path)
+      metadata.changes = item.changes
+    } else {
+      client.respond(id, { decision: "decline" })
+      return
+    }
+    if (!resources.length || resources.some((resource) => typeof resource !== "string" || !resource.trim())) {
+      client.respond(id, { decision: "decline" })
+      return
+    }
+    const approvalId = randomUUID()
+    run.approvals.set(id, approvalId)
+    const save = resources.filter((resource) => !/[*?]/.test(resource))
+    const answer = (decision: "accept" | "decline" | "cancel") => {
+      if (run.approvals.get(id) !== approvalId) return
+      run.approvals.delete(id)
+      client.respond(id, { decision })
+    }
+    void Promise.resolve().then(() => run.approvals.get(id) === approvalId ? assertPermission({
+      sessionID: sessionId, agent: run.agent, action, resources,
+      ...(save.length ? { save } : {}),
+      metadata: { ...metadata, codexApprovalId: approvalId },
+      source: { type: "tool", messageID: `codex-approval-${approvalId}`, id: approvalId },
+    }) : undefined).then(() => answer("accept"), (error: unknown) => {
+      answer((error as { _tag?: unknown } | null)?._tag === "Tool.Error" ? "decline" : "cancel")
+    })
+  }
+
+  private withdrawApproval(run: Run, id: RequestId, respond: boolean) {
+    const approvalId = run.approvals.get(id)
+    if (!approvalId) return
+    run.approvals.delete(id)
+    if (respond) run.handle?.client.respond(id, { decision: "cancel" })
+    if (run.sessionId) void this.options.cancelPermission?.(run.sessionId, approvalId).catch(() => {})
   }
 
   private emit(run: Run, part: Part) {
@@ -392,6 +484,10 @@ export class CodexBridge {
     clearTimeout(run.interruptTimer)
     const handle = run.handle
     if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
+    for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
+    for (const request of run.early.splice(0)) {
+      if (request.id !== undefined) handle?.client.respond(request.id, { decision: "cancel" })
+    }
     if (!run.cancelled) {
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       const info = turn?.error?.codexErrorInfo
@@ -473,6 +569,7 @@ export class CodexBridge {
   private interrupt(run: Run) {
     if (run.interrupted || run.finishing) return
     run.interrupted = true
+    for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     if (run.turnId) this.sendInterrupt(run)
   }
 
@@ -523,6 +620,10 @@ export class CodexBridge {
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()
   }
+}
+
+function isApproval(method: string): method is ApprovalMethod {
+  return method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval"
 }
 
 export function chatTitle(text: string): string {

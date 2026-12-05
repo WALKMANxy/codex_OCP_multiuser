@@ -82,6 +82,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       return { title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd }
     },
     modelContext: (profile, model, window) => background(catalog.context(profile, model, window)),
+    assertPermission: ctx.permission?.assert ? (input) => ctx.permission.assert(input) : undefined,
+    cancelPermission: ctx.permission?.list ? async (sessionID, approvalId) => {
+      const pending = await ctx.permission.list({ sessionID })
+      for (const request of pending) {
+        if (request.metadata?.codexApprovalId === approvalId) {
+          await ctx.permission.reply({ sessionID, requestID: request.id, decision: "reject" })
+        }
+      }
+    } : undefined,
     unauthorized: (profile) => {
       auth.invalidate(profile.id)
       background(auth.status(profile).then(() => refreshAfterAuth(profile)))

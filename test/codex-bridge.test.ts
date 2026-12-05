@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { CodexBridge } from "../src/codex-bridge.js"
+import { CodexBridge, type ApprovalInput } from "../src/codex-bridge.js"
 import { serverFixture } from "./server-fixture.js"
 
 const notify = (method: string, params: Record<string, unknown> = {}) => ({
@@ -165,6 +165,35 @@ test("a non-steerable turn queues the follow-up for a new turn on the same threa
     expect((await second).some((part) => part.type === "text-delta" && part.delta === "queued")).toBe(true)
     const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
     expect(turns.map((message) => [message.params.threadId, message.params.clientUserMessageId])).toEqual([["thread-1", "u1"], ["thread-1", "u2"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("native file approval requires a matching started item and honors OpenCode's decision", async () => {
+  const approval = (itemId: string) => ({
+    request: { method: "item/fileChange/requestApproval", params: { threadId: "$THREAD", turnId: "$TURN", itemId } },
+  })
+  const fixture = await serverFixture({ turns: [[
+    approval("unknown-item"),
+    notify("item/started", { item: { type: "fileChange", id: "patch", changes: [{ path: "example.txt", kind: { type: "add" }, diff: "+text" }] } }),
+    approval("patch"),
+    { complete: "completed" },
+  ]] })
+  const seen: ApprovalInput[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir,
+    paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => { seen.push(input) },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("patch", "u1"))).stream)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ action: "codex.edit", sessionID: "chat", resources: ["example.txt"], save: ["example.txt"] })
+    expect((await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)).toEqual(["decline", "accept"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()
