@@ -5,6 +5,7 @@ import type {
 } from "@ai-sdk/provider"
 import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
+import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -25,6 +26,7 @@ type Controller = ReadableStreamDefaultController<Part>
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode }
 type SessionDetails = { title?: string; cwd?: string }
 type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean }
+type PromptInput = { input: UserInput[]; id?: string } | { messages: readonly UserMessage[]; id?: string }
 export type { ApprovalInput } from "./approvals.js"
 
 function deferred<T>() {
@@ -68,9 +70,10 @@ interface Run {
   bufferedSize: number
   tools?: Set<string>
   toolNames?: Record<string, string>
+  usedAttachments?: boolean
   toolFlush?: ReturnType<typeof setTimeout>
   continuationTimer?: ReturnType<typeof setTimeout>
-  followUp?: { input: UserInput[]; id?: string }
+  followUp?: PromptInput
   cleanEnd?: boolean
   lateContinuation?: boolean
   readonly started: ReturnType<typeof deferred<boolean>>
@@ -131,23 +134,10 @@ function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, 
   }
 }
 
-function textInput(text: string): UserInput {
-  return { type: "text", text, text_elements: [] }
-}
-
-function latestInput(options: LanguageModelV3CallOptions): { input: UserInput[]; id?: string } {
+function latestInput(options: LanguageModelV3CallOptions): PromptInput {
   const user = options.prompt.findLast((message) => message.role === "user")
-  const input: UserInput[] = []
-  for (const part of user?.content ?? []) {
-    if (part.type === "text") input.push(textInput(part.text))
-    else if (part.type === "file" && part.mediaType.startsWith("image/")) {
-      const url = part.data instanceof URL ? part.data.href
-        : `data:${part.mediaType};base64,${typeof part.data === "string" ? part.data : Buffer.from(part.data).toString("base64")}`
-      input.push({ type: "image", url })
-    }
-  }
   const metadataId = user?.providerOptions?.codexMultiuser?.messageId
-  return { input, id: typeof metadataId === "string" ? metadataId : options.headers?.["x-opencode-user-message-id"] }
+  return { messages: user?.content.length ? [user] : [], id: typeof metadataId === "string" ? metadataId : options.headers?.["x-opencode-user-message-id"] }
 }
 
 function steerFallback(error: unknown): boolean {
@@ -168,6 +158,7 @@ function marker(profileId: string): SharedV3ProviderMetadata {
 
 export class CodexBridge {
   private readonly threads: ThreadStore
+  private readonly attachments: AttachmentStore
   private readonly active = new Map<string, Run>()
   private readonly continuations = new Map<string, Run>()
   private readonly handles = new Map<string, Handle>()
@@ -178,6 +169,7 @@ export class CodexBridge {
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
+    this.attachments = new AttachmentStore(options.paths)
     this.unsubscribe = servers.subscribe({
       notification: (_, client, method, params) => {
         const run = this.routes.get(client)?.get(params?.threadId)
@@ -322,7 +314,7 @@ export class CodexBridge {
         run.deliveredTools.clear()
         step = this.attach(run, controller, options)
         const late = run.cleanEnd ? this.followingInput(run, options, following) : []
-        if (late.length) run.followUp = this.mergeFollowUps(late)
+        if (late.length) run.followUp = { messages: late.map(({ message }) => message), id: late.at(-1)?.id }
         for (const part of run.buffered.splice(0)) {
           if (!run.followUp || part.type !== "finish") controller.enqueue(part)
         }
@@ -353,9 +345,10 @@ export class CodexBridge {
     following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
     const queued: { input: UserInput[]; id?: string }[] = []
-    for (const { input, id } of this.followingInput(run, options, following)) {
+    for (const { message, id } of this.followingInput(run, options, following)) {
       if (run.interrupted || run.finishing) break
-      if (!await this.steerRun(run, input, id)) queued.push({ input, id })
+      const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
+      if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
     }
     if (queued.length) run.followUp = this.mergeFollowUps(queued)
     for (const [id, call] of run.pendingTools) {
@@ -368,13 +361,13 @@ export class CodexBridge {
     run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
     return following.flatMap((message, index) => {
-      const { input, id } = latestInput({
+      const { id } = latestInput({
         ...options,
         headers: index === following.length - 1 ? options.headers : undefined,
         prompt: [message],
       })
-      if (!input.length || (id && (run.userMessageId === id || this.steeredMessages.get(run.key)?.has(id)))) return []
-      return [{ input, id }]
+      if (!message.content.length || (id && (run.userMessageId === id || this.steeredMessages.get(run.key)?.has(id)))) return []
+      return [{ message, id }]
     })
   }
 
@@ -382,7 +375,7 @@ export class CodexBridge {
     return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id }
   }
 
-  private forward(run: Run, followUp: { input: UserInput[]; id?: string }) {
+  private forward(run: Run, followUp: PromptInput) {
     const step = run.step
     if (!step) return
     const next = this.newRun(run.key, run.profile, run.modelId, run.sessionId, step.options)
@@ -482,17 +475,33 @@ export class CodexBridge {
     clearTimeout(run.continuationTimer)
   }
 
-  private async execute(run: Run, options: LanguageModelV3CallOptions, override?: { input: UserInput[]; id?: string }): Promise<void> {
+  private attachmentKey(run: Run): string {
+    return run.sessionId ?? run.key
+  }
+
+  private inputs(run: Run, prompt: PromptInput): UserInput[] | Promise<UserInput[]> {
+    if ("input" in prompt) return prompt.input
+    if (prompt.messages.some((message) => message.content.some((part) => part.type === "file"))) {
+      run.usedAttachments = true
+      return this.attachments.inputs(run.profile.id, this.attachmentKey(run), prompt.messages)
+    }
+    return prompt.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [textInput(part.text)] : []))
+  }
+
+  private async execute(run: Run, options: LanguageModelV3CallOptions, override?: PromptInput): Promise<void> {
     if (this.disposed) throw new Error("Codex bridge has stopped")
     const kind = options.headers?.["x-opencode-request-kind"]
-    const { input, id } = override ?? latestInput(options)
+    const prompt = override ?? latestInput(options)
+    const { id } = prompt
     run.userMessageId = id
     if (kind === "title" || kind === "compaction") {
-      const text = input.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+      const text = "messages" in prompt
+        ? prompt.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : [])).join("\n")
+        : prompt.input.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
       this.localText(run, kind === "title" ? chatTitle(text) : compactionDigest([text]))
       return this.finish(run)
     }
-    if (run.interrupted || !input.length) return this.finish(run)
+    if (run.interrupted || !("messages" in prompt ? prompt.messages.length : prompt.input.length)) return this.finish(run)
     if (id && this.steeredMessages.get(run.key)?.has(id)) {
       this.steeredMessages.get(run.key)?.delete(id)
       return this.finish(run)
@@ -506,7 +515,7 @@ export class CodexBridge {
         if (accepted || run.interrupted) return this.finish(run)
         continue
       }
-      if (!active.finishing && await this.steerRun(active, input, id, run)) {
+      if (!active.finishing && await this.steerRun(active, await this.inputs(run, prompt), id, run)) {
         await active.done.promise
         if (id) this.steeredMessages.get(run.key)?.delete(id)
         return this.finish(run)
@@ -517,7 +526,7 @@ export class CodexBridge {
     this.active.set(run.key, run)
     const prepared = async () => {
       try {
-        await this.prepare(run, run.modelId, options, input)
+        await this.prepare(run, run.modelId, options, prompt)
       } catch (error) {
         if (heldThread(error)) {
           this.localText(run, "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread.")
@@ -538,7 +547,7 @@ export class CodexBridge {
     }
   }
 
-  private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, input: UserInput[]) {
+  private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, prompt: PromptInput) {
     const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
@@ -550,6 +559,8 @@ export class CodexBridge {
     const { client } = run.lease
     if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
+    const input = await this.inputs(run, prompt)
+    if (!input.length || run.interrupted || this.disposed) return this.finish(run)
     const handle = await this.resolveThread(run, client, desired, settings.codeMode === true, options)
     run.handle = handle
     clearTimeout(handle.idle)
@@ -848,6 +859,9 @@ export class CodexBridge {
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
+      if (!run.sessionId && run.usedAttachments) {
+        await this.attachments.remove(run.profile.id, this.attachmentKey(run)).catch(this.options.onBackgroundError ?? (() => {}))
+      }
       run.lease?.release()
       if (!run.lateContinuation) {
         if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
@@ -963,6 +977,11 @@ export class CodexBridge {
     if (continuation) this.clearContinuation(continuation)
     if (!await this.threads.get(profileId, sessionId)) return
     await this.threads.claim(profileId, sessionId, () => this.threads.set(profileId, sessionId, undefined))
+  }
+
+  async deleteSession(profileId: string, sessionId: string) {
+    await this.forget(profileId, sessionId)
+    await this.attachments.remove(profileId, sessionId)
   }
 
   async dispose() {

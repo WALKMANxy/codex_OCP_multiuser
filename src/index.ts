@@ -377,7 +377,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         } else if (event.type === "session.deleted") {
           latestUser.delete(sessionID)
           for (const profile of profiles.values()) {
-            background(bridge.forget(profile.id, sessionID))
+            background(bridge.deleteSession(profile.id, sessionID))
             background(settings.forget(profile.id, sessionID))
           }
         } else if (event.type === "session.execution.succeeded") bridge.abandonToolStep(sessionID)

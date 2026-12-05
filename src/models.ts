@@ -167,7 +167,7 @@ export class ModelCatalog {
       modelID: Model.ID.make(model.model),
       name: model.displayName || model.id,
       package: PACKAGE_ID,
-      capabilities: { tools: true, input: [...(model.inputModalities ?? ["text"])], output: ["text"] },
+      capabilities: { tools: true, input: [...new Set([...(model.inputModalities ?? ["text"]), "pdf"])], output: ["text"] },
       variants: model.supportedReasoningEfforts.map(({ reasoningEffort, description }) => ({
         id: Model.VariantID.make(reasoningEffort),
         settings: { ...(description ? { description } : {}), codexReasoningEffort: reasoningEffort },
