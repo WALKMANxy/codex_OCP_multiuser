@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { AppServerClient, compareVersions, parseCodexVersion, samePath } from "../src/app-server-client.js"
-import { buildCodexSpawnEnv, resolveCodexBinary, spawnCodex } from "../src/codex-binary.js"
+import { buildCodexSpawnEnv, CodexNotFoundError, resolveCodexBinary, spawnCodex } from "../src/codex-binary.js"
 import { FAKE_BINARY, makeFake, waitFor } from "./helpers.js"
 
 async function expectReject(p: Promise<unknown>, match: string | RegExp): Promise<void> {
@@ -173,7 +173,23 @@ describe("codex-binary", () => {
     const r2 = resolveCodexBinary({ platform: "win32", env: { PATH: "C:\\tools", ComSpec: "C:\\Windows\\cmd.exe" }, homeDir: "C:\\Users\\alice", isFile: (p) => files.has(p) })
     expect(r2.kind).toBe("cmd-shell")
     expect(r2.command).toBe("C:\\Windows\\cmd.exe")
-    expect(resolveCodexBinary({ platform: "linux", env: { PATH: "" }, homeDir: "/home/alice", isFile: () => false }).kind).toBe("fallback")
+    expect(() => resolveCodexBinary({ platform: "linux", env: { PATH: "" }, homeDir: "/home/alice", isFile: () => false })).toThrow(CodexNotFoundError)
+  })
+
+  test("never resolves or spawns a bare or relative name that Windows would look up in the project", () => {
+    const anywhere = () => true
+    const windows = (PATH: string, codexPath?: string) => resolveCodexBinary({
+      platform: "win32", env: { PATH, LOCALAPPDATA: "relative\\local", APPDATA: "relative\\roaming" }, homeDir: "relative-home", isFile: anywhere, codexPath,
+    })
+    expect(() => windows(".;bin;node_modules\\.bin;\\rooted;C:relative")).toThrow(CodexNotFoundError)
+    expect(windows(".;C:\\tools").resolvedPath).toBe("C:\\tools\\codex.exe")
+    expect(() => windows("", "codex")).toThrow(CodexNotFoundError)
+    expect(() => resolveCodexBinary({ platform: "linux", env: { PATH: ".:bin" }, homeDir: "relative", isFile: (p) => !p.startsWith("/") })).toThrow(CodexNotFoundError)
+    const cmd = resolveCodexBinary({ platform: "win32", env: { PATH: "C:\\npm", ComSpec: "cmd.exe", SystemRoot: "C:\\Windows" }, homeDir: "C:\\Users\\alice", isFile: (p) => p.endsWith(".cmd") })
+    expect(cmd.command).toBe("C:\\Windows\\System32\\cmd.exe")
+    const spawnFn = (() => ({})) as any
+    expect(() => spawnCodex({ command: "codex", kind: "override", resolvedPath: null }, [], {}, spawnFn)).toThrow(CodexNotFoundError)
+    expect(() => spawnCodex({ command: "cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, [], {}, spawnFn)).toThrow(CodexNotFoundError)
   })
 
   test(".cmd wrappers go through cmd.exe verbatim and refuse expandable characters", () => {
@@ -182,7 +198,7 @@ describe("codex-binary", () => {
       calls.push({ cmd, args, opts })
       return {} as any
     }) as any
-    spawnCodex({ command: "cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, ["app-server", "--listen", "stdio://"], {}, spawnFn)
+    spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, ["app-server", "--listen", "stdio://"], {}, spawnFn)
     expect(calls[0].args).toEqual(["/d", "/s", "/c", '"C:\\npm\\codex.cmd app-server --listen stdio://"'])
     expect(calls[0].opts.windowsVerbatimArguments).toBe(true)
     expect(() => spawnCodex({ command: "cmd.exe", kind: "cmd-shell", resolvedPath: "x.cmd" }, ["%PATH%"], {}, spawnFn)).toThrow()

@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process"
 import { realpath } from "node:fs/promises"
 import { resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
-import { buildCodexSpawnEnv, spawnCodex, type ResolvedCodexBinary } from "./codex-binary.js"
+import { buildCodexSpawnEnv, CodexNotFoundError, spawnCodex, type ResolvedCodexBinary } from "./codex-binary.js"
 import { redactSecrets, type StreamDebugLog } from "./debug-stream.js"
 import {
   ALLOWED_CLIENT_METHODS,
@@ -32,12 +32,7 @@ export class AppServerError extends Error {
   }
 }
 
-export class CodexNotFoundError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "CodexNotFoundError"
-  }
-}
+export { CodexNotFoundError }
 
 export interface ClientInfo {
   readonly name: string
@@ -154,6 +149,7 @@ export class AppServerClient {
       )
     } catch (err) {
       this.exited = true
+      if (err instanceof CodexNotFoundError) throw err
       throw new CodexNotFoundError(`Could not start the Codex CLI: ${(err as Error).message}`)
     }
     this.proc = proc

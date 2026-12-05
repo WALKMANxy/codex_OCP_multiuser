@@ -5,7 +5,7 @@ import { join } from "node:path"
 import type { ResolvedCodexBinary } from "../src/codex-binary.js"
 
 export const FAKE_SERVER = join(import.meta.dir, "fake-app-server.mjs")
-export const FAKE_BINARY: ResolvedCodexBinary = { command: "codex", kind: "native", resolvedPath: "codex" }
+export const FAKE_BINARY: ResolvedCodexBinary = { command: "/fake/codex", kind: "native", resolvedPath: "/fake/codex" }
 
 export interface FakeEnv {
   readonly dir: string
