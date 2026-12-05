@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
+import { execFile } from "node:child_process"
 import { mkdtemp, mkdir, readdir, rm, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { promisify } from "node:util"
 import {
   DEFAULT_PROFILE_ID,
   addProfileToRegistry,
@@ -39,6 +41,17 @@ test("concurrent registry mutations preserve both profile additions", () => fixt
   expect(await readdir(join(homeDir, ".codex1"))).toEqual([])
   await removeProfileFromRegistry({ homeDir, id: "codex2", deleteHome: true })
   expect(await readdir(homeDir)).not.toContain(".codex2")
+}))
+
+test("registry mutations are serialized across processes", () => fixture(async (homeDir) => {
+  const file = new URL("../src/registry.ts", import.meta.url).href
+  const run = promisify(execFile)
+  await Promise.all(["work", "personal"].map((id) => run(process.execPath, ["-e", `
+    const { addProfileToRegistry } = await import(${JSON.stringify(file)})
+    await addProfileToRegistry({ homeDir: process.env.TEST_HOME, id: ${JSON.stringify(id)} })
+  `], { env: { ...process.env, TEST_HOME: homeDir } })))
+  const { profiles } = await resolveEffectiveProfiles({ homeDir })
+  expect(profiles.map((profile) => profile.id).sort()).toEqual([DEFAULT_PROFILE_ID, "personal", "work"])
 }))
 
 test("registry and profile guards protect the default home through aliases", () => fixture(async (homeDir) => {

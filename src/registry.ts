@@ -146,6 +146,7 @@ export async function resolvePluginDataDir(options: ResolveProfilesOptions, prof
   const path = join(dirname(registryPath), PLUGIN_DATA_DIRNAME, profileId)
   const data = await canonical(path, platform)
   const effective = await resolveEffectiveProfiles({ ...options, registryPath })
+  if (!effective.profiles.some((profile) => profile.id === profileId)) throw new Error("Unknown Codex profile")
   for (const home of [...protectedHomes(options), ...effective.profiles.map((profile) => profile.codexHome)]) {
     if (overlaps(data, await canonical(home, platform))) {
       throw new Error("Plugin data cannot overlap a Codex home")
@@ -177,7 +178,7 @@ function unsafeWindowsPath(path: string, platform: NodeJS.Platform): boolean {
 async function checkedRegistryPath(options: PathOptions): Promise<string> {
   const path = resolveRegistryPath(options)
   const platform = options.platform ?? process.platform
-  if (unsafeWindowsPath(path, platform)) throw new Error("Invalid registry path")
+  if (unsafeWindowsPath(path, platform) || basename(path).toLowerCase() === "auth.json") throw new Error("Invalid registry path")
   const folder = await deepestRealPath(dirname(path))
   const checked = join(folder, basename(path))
   for (const home of protectedHomes(options)) {
