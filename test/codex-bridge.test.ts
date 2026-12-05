@@ -396,3 +396,27 @@ test("an abandoned turn stops the server only when no other chat uses it", async
     await fixture.dispose()
   }
 }, 15_000)
+
+test("retrying the same user message after a failed or interrupted turn starts a new turn", async () => {
+  const fixture = await serverFixture({ turns: [
+    [{ complete: "failed", error: { message: "boom", codexErrorInfo: "other" } }],
+    [{ complete: "interrupted" }],
+    [delta("retry ok"), { complete: "completed" }],
+  ] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    const third = await drain((await model.doStream(call("hi", "u1"))).stream)
+    expect(third.some((part) => part.type === "text-delta" && part.delta === "retry ok")).toBe(true)
+    // Once completed, the same message is not sent again.
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    expect((await fixture.log()).filter((message) => message.method === "turn/start")).toHaveLength(3)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
