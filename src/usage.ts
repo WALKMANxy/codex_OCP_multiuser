@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises"
+import { redactSecrets } from "./debug-stream.js"
 import type { RateLimitSnapshot, RateLimitWindow } from "./protocol.js"
 import type { ProfileInfo } from "./registry.js"
 import type { ServerManager } from "./server-manager.js"
@@ -111,7 +112,7 @@ export class UsageTracker {
         entry.error = undefined
       } catch (error) {
         if (!current()) return this.peek(profile.id)
-        entry.error = (error as Error).message
+        entry.error = redactSecrets((error as Error).message)
       } finally {
         lease.release()
       }
@@ -123,7 +124,7 @@ export class UsageTracker {
     try {
       return await run
     } catch (error) {
-      if (current()) entry.error = (error as Error).message
+      if (current()) entry.error = redactSecrets((error as Error).message)
       return this.peek(profile.id)
     } finally {
       entry.inflight = undefined

@@ -91,6 +91,24 @@ test("a read that finishes after forget() is neither stored nor announced", asyn
   }
 })
 
+test("a failed read stores the error with secrets redacted", async () => {
+  const secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+  const fixture = await serverFixture({
+    handlers: { "account/rateLimits/read": { error: { code: -32000, message: `rejected key ${secret}` } } },
+  })
+  const usage = new UsageTracker(fixture.manager)
+  try {
+    await mkdir(fixture.profile.codexHome)
+    const summary = await usage.get(fixture.profile)
+    expect(summary.error).toContain("rejected key")
+    expect(summary.error).not.toContain(secret)
+    expect(usage.peek(fixture.profile.id).error).not.toContain(secret)
+  } finally {
+    usage.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a missing home is never created to read limits", async () => {
   const fixture = await serverFixture({})
   const usage = new UsageTracker(fixture.manager)
