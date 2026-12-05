@@ -106,6 +106,8 @@ interface Run {
    * subAgentActivity "started"); threads only named by wait, send input and the like are not.
    */
   readonly spawnedChildren: Set<string>
+  /** This chat's root turn ids (each turn is its own root): a subagent turn with one is the chat's. */
+  readonly chatRoots: Set<string>
   agent?: string
   title?: string
   userMessageId?: string
@@ -210,6 +212,22 @@ const HELD_EVENT_MS = 30_000
 const MAX_HELD_EVENTS = 200
 const HELD_METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed"])
 const MAX_HELD_TEXT = 2_000
+/** Entries kept per chat for each kind of subagent lineage (oldest dropped first). */
+const MAX_LINEAGE = 500
+
+/** A Set that forgets its oldest entries beyond a limit. */
+class BoundedSet<T> extends Set<T> {
+  constructor(private readonly limit: number) {
+    super()
+  }
+  override add(value: T): this {
+    if (this.has(value)) return this
+    super.add(value)
+    if (this.size > this.limit) this.delete(this.values().next().value as T)
+    return this
+  }
+}
+
 /** How long a request from a not-yet-adopted thread waits, and how many may wait per server. */
 const HELD_REQUEST_MS = 10_000
 const MAX_HELD_REQUESTS = 20
@@ -285,6 +303,7 @@ export class CodexBridge {
    */
   private readonly held = new Map<AppServerClient, { threadId: string; method: string; params: any; at: number }[]>()
   private heldSweep?: ReturnType<typeof setTimeout>
+  private readonly chatLineage = new Map<string, Pick<Run, "spawnedChildren" | "chatRoots" | "ownedChildTurns">>()
   /**
    * Approval and tool requests from a thread not (yet) known to be a turn's subagent: they wait a
    * little for the turn to adopt it (then take the normal checks), and are declined if it doesn't.
@@ -401,7 +420,7 @@ export class CodexBridge {
   private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
-      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ownedChildTurns: new Set(), spawnedChildren: new Set(),
+      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
@@ -821,6 +840,8 @@ export class CodexBridge {
     run.turnId = turn.id
     const rootTurnId = (turn as { rootTurnId?: unknown }).rootTurnId
     if (typeof rootTurnId === "string" && rootTurnId) run.rootTurnId = rootTurnId
+    run.chatRoots.add(turn.id)
+    if (run.rootTurnId) run.chatRoots.add(run.rootTurnId)
     run.started.resolve(true)
     const early = run.early.splice(0)
     for (const { method, params, id } of early) {
@@ -871,6 +892,22 @@ export class CodexBridge {
     }
     if (run.sessionId) this.handles.set(run.key, handle)
     return handle
+  }
+
+  /**
+   * A chat's subagent lineage, kept across its turns (a chat is one Codex thread, and its
+   * subagents can be reused in later messages): spawned threads, its root turns, and the subagent
+   * turns those roots own while they run. In memory only, bounded, dropped on reset and delete; a
+   * chat without a session gets its own throwaway sets.
+   */
+  private lineageOf(key: string, sessionId: string | undefined): Pick<Run, "spawnedChildren" | "chatRoots" | "ownedChildTurns"> {
+    const fresh = () => ({ spawnedChildren: new BoundedSet<string>(MAX_LINEAGE), chatRoots: new BoundedSet<string>(MAX_LINEAGE), ownedChildTurns: new BoundedSet<string>(MAX_LINEAGE) })
+    if (!sessionId) return fresh()
+    const known = this.chatLineage.get(key)
+    if (known) return known
+    const created = fresh()
+    this.chatLineage.set(key, created)
+    return created
   }
 
   private spawned(run: Run, threadId: string): boolean {
@@ -968,6 +1005,14 @@ export class CodexBridge {
     routes.set(threadId, run)
     run.children.set(threadId, undefined)
     this.replayEvents(run, client, threadId)
+    // A subagent of this chat already working in a turn it owns (e.g. reused from an earlier
+    // message): its waiting requests for that turn go ahead, after the replayed batch.
+    if (run.spawnedChildren.has(threadId)) {
+      const turns = new Set((this.heldRequests.get(client) ?? []).filter((r) => r.threadId === threadId).map((r) => r.turnId))
+      for (const turnId of turns) {
+        if (typeof turnId === "string" && run.ownedChildTurns.has(`${threadId}\0${turnId}`)) queueMicrotask(() => this.releaseRequests(run, threadId, turnId))
+      }
+    }
   }
 
   /** Removes and returns the held requests that match (their timers stopped). */
@@ -1072,7 +1117,7 @@ export class CodexBridge {
       for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
       const root = params.turn?.rootTurnId
       if (method === "turn/started" && params.turn?.status !== "completed" && typeof root === "string" && root &&
-          (root === run.turnId || root === run.rootTurnId) && typeof params.turn?.id === "string") {
+          run.chatRoots.has(root) && typeof params.turn?.id === "string") {
         const turnId = params.turn.id
         run.ownedChildTurns.add(`${threadId}\0${turnId}`)
         // After the rest of the batch (a replay or the early queue), so the items they refer to are known.
@@ -1416,6 +1461,7 @@ export class CodexBridge {
 
   async forget(profileId: string, sessionId: string) {
     const key = this.key(profileId, sessionId)
+    this.chatLineage.delete(key)
     const run = this.active.get(key)
     if (run) {
       this.interrupt(run)

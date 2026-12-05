@@ -173,6 +173,44 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
   }
 })
 
+test("a subagent spawned in one message and reused in a later one is still the chat's", async () => {
+  const child = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+  const fixture = await serverFixture({ turns: [
+    [
+      notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "/root/helper" } }),
+      child("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      child("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+      { complete: "completed" },
+    ],
+    [
+      // The next message sends it more work: Codex starts its turn with this turn's root.
+      notify("item/completed", { item: { type: "collabAgentToolCall", id: "si", tool: "sendInput", status: "completed", receiverThreadIds: ["kid"], agentsStates: {} } }),
+      child("turn/started", { turn: { id: "k2", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      child("item/started", { turnId: "k2", item: { type: "commandExecution", id: "c2", command: "dir", commandActions: [], cwd: "." } }),
+      { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "k2", itemId: "c2", command: "dir" }, background: true } },
+      { sleep: 100 },
+      child("turn/completed", { turn: { id: "k2", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+      { complete: "completed" },
+    ],
+  ] })
+  const seen: ApprovalInput[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => { seen.push(input) },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("spawn a helper", "u1", "reuse-chat"))).stream)
+    await drain((await model.doStream(call("ask the helper again", "u2", "reuse-chat"))).stream)
+    expect(seen.map((input) => input.resources)).toEqual([["dir"]])
+    expect((await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)).toEqual(["accept"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a failed first turn leaves the thread to be named by the retry", async () => {
   const fixture = await serverFixture({ turns: [[{ complete: "failed", error: { message: "boom" } }], [{ complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
