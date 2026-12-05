@@ -504,3 +504,24 @@ test("without a ready Windows sandbox, Ask and Plan approve every untrusted comm
     await fixture.dispose()
   }
 })
+
+test("a turn lost to a server crash is not reported as continued elsewhere on resume", async () => {
+  const fixture = await serverFixture({
+    turns: [[delta("partial"), { exit: 1 }]],
+    handlers: { "thread/resume": { result: { thread: { id: "$THREAD" }, initialTurnsPage: { data: [{ id: "turn-1" }] } } } },
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const crashed = await drain((await model.doStream(call("one", "u1"))).stream)
+    expect(crashed.some((part) => part.type === "error")).toBe(true)
+    const next = await drain((await model.doStream(call("two", "u2"))).stream)
+    expect(next.some((part) => part.type === "reasoning-delta" && part.delta.includes("Continued in Codex"))).toBe(false)
+    expect((await fixture.log()).filter((message) => message.method === "thread/resume")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

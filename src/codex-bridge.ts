@@ -913,19 +913,22 @@ export class CodexBridge {
       })
     }
     try {
-      if (run.sessionId && run.stored && turn?.id && handle) {
+      // The started turn ID also counts when no turn/completed came (crash, abandoned turn): it is
+      // now the thread's newest turn, so the next resume must not report it as made elsewhere.
+      const lastTurnId = turn?.id ?? run.turnId
+      if (run.sessionId && run.stored && lastTurnId && handle) {
         // Only a completed turn consumes the user message: a retry after a failed or interrupted
         // turn must start a new turn instead of being skipped as already sent.
-        const completed = turn.status === "completed"
+        const completed = turn?.status === "completed"
         await this.threads.set(run.profile.id, run.sessionId, {
-          ...run.stored, lastTurnId: turn.id,
+          ...run.stored, lastTurnId,
           ...(completed ? {
             lastUserMessageId: run.userMessageId,
             lastCoveredUserMessageId: run.lastCoveredUserId ?? run.userMessageId,
             handoffCheckpoint: run.handoffCheckpoint ?? run.stored.handoffCheckpoint,
           } : {}),
         })
-        if (!run.stored.lastTurnId && run.title && turn.status === "completed" && !handle.client.closed) {
+        if (!run.stored.lastTurnId && run.title && completed && !handle.client.closed) {
           await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
         }
       }
