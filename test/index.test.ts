@@ -69,6 +69,69 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
   expect(registrations.size).toBe(0)
 })
 
+test("a finished sign-in never reports over a newer one", async () => {
+  const fixture = await serverFixture({ handlers: { "account/login/start": { result: { type: "apiKey" } } } })
+  const registrations = new Map<string, any>()
+  const events: { name: string; data: any }[] = []
+  let onUsage: (() => void) | undefined
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: {
+      register: async (_: any, methods: any) => ({
+        ...(await register("rpc", methods)),
+        events: { emit: (name: string, data: unknown) => { events.push({ name, data }); if (name === "usageChanged") onUsage?.() } },
+      }),
+    },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const rpc = registrations.get("rpc")
+    const profileId = fixture.profile.id
+    let second: Promise<unknown> | undefined
+    let secondAt = -1
+    // The first sign-in succeeds (refreshAfterAuth announces usage); retry a new sign-in on every
+    // microtask until the first job is gone, which lands before the first job's done handler.
+    onUsage = () => {
+      onUsage = undefined
+      let tries = 0
+      const attempt = () => {
+        const pending = rpc.startLogin({ profileId, method: "chatgpt" })
+        pending.catch(() => {})
+        if (!/in progress/.test(String(Bun.peek(pending)))) {
+          second = pending
+          secondAt = events.length
+        } else if (++tries < 10_000) queueMicrotask(attempt)
+      }
+      queueMicrotask(attempt)
+    }
+    expect(await rpc.startLogin({ profileId, method: "apiKey", apiKey: "sk-test" })).toMatchObject({ phase: "succeeded" })
+    while (!second) await new Promise((resolve) => setTimeout(resolve, 5))
+    await second.catch(() => {})
+    const start = Date.now()
+    while (!events.slice(secondAt).some((event) => event.name === "loginChanged" && event.data.phase === "failed") && Date.now() - start < 3_000) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const after = events.slice(secondAt).filter((event) => event.name === "loginChanged").map((event) => event.data.phase)
+    expect(after).toEqual(["failed"])
+    expect(await rpc.loginState({ profileId })).toMatchObject({ phase: "failed" })
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})
+
 test("signing out drops the account's rate limits and announces the empty snapshot", async () => {
   const limits = { limitId: "codex", primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: 1_900_000_000 }, secondary: null }
   const fixture = await serverFixture({ handlers: { "account/rateLimits/read": { result: { rateLimits: limits } } } })

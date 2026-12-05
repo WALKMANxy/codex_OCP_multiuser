@@ -311,6 +311,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         // which the auth job waits on; the GUI hears about it through loginChanged instead of polling.
         background(job.ready.then((state) => { if (auth.loginJob(profileId) === job) emit("loginChanged", { profileId, ...state }) }))
         background(job.done.then((state) => {
+          // A newer sign-in may already have started: its state wins.
+          const current = auth.loginJob(profileId)
+          if (current && current !== job) return
           terminalLogins.set(profileId, state)
           emit("loginChanged", { profileId, ...state })
         }))
