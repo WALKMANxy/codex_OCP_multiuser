@@ -8,9 +8,14 @@ type SetupMode = "elevated" | "unelevated"
 const CACHE_MS = 60_000
 const SETUP_TIMEOUT_MS = 5 * 60_000
 
-export function modePolicy(mode: ApprovalMode): { sandbox: SandboxMode; approvalPolicy: AskForApproval } {
+/**
+ * `sandboxReady: false` (Windows sandbox not set up): Codex does not enforce read-only then (a
+ * write under a read-only policy succeeds), so every command not known to be safe must be
+ * approved: `untrusted` instead of `on-request`.
+ */
+export function modePolicy(mode: ApprovalMode, sandboxReady = true): { sandbox: SandboxMode; approvalPolicy: AskForApproval } {
   if (mode === "full-access") return { sandbox: "danger-full-access", approvalPolicy: "never" }
-  return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: "on-request" }
+  return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: sandboxReady ? "on-request" : "untrusted" }
 }
 
 export function turnSandbox(mode: ApprovalMode) {

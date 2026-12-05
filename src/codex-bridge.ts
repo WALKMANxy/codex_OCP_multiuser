@@ -24,9 +24,9 @@ const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 type Controller = ReadableStreamDefaultController<Part>
-type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode }
+type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean }
 type SessionDetails = { title?: string; cwd?: string }
-type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean }
+type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean; sandboxReady?: boolean }
 type PromptInput = { input: UserInput[]; id?: string } | { messages: readonly UserMessage[]; id?: string }
 export type { ApprovalInput } from "./approvals.js"
 
@@ -604,7 +604,9 @@ export class CodexBridge {
     const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
-    const desired: TurnSettings = { ...settings, mode: settings.mode ?? "ask", cwd: session?.cwd ?? this.options.cwd }
+    const desired: TurnSettings = {
+      ...settings, mode: settings.mode ?? "ask", sandboxReady: settings.sandboxReady !== false, cwd: session?.cwd ?? this.options.cwd,
+    }
     if (run.interrupted || this.disposed) return this.finish(run)
     if (this.options.profileActive && !this.options.profileActive(run.profile)) throw new Error("The Codex profile is no longer active")
     run.lease = await this.servers.acquire(run.profile)
@@ -645,8 +647,9 @@ export class CodexBridge {
       ...(desired.effort === previous.effort || !desired.effort ? {} : { effort: desired.effort }),
       ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
       ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : null }),
-      ...(desired.mode === previous.mode ? {} : {
-        sandboxPolicy: turnSandbox(desired.mode), approvalPolicy: modePolicy(desired.mode).approvalPolicy, approvalsReviewer: "user",
+      ...(desired.mode === previous.mode && desired.sandboxReady === previous.sandboxReady ? {} : {
+        sandboxPolicy: turnSandbox(desired.mode), approvalPolicy: modePolicy(desired.mode, desired.sandboxReady).approvalPolicy,
+        approvalsReviewer: "user",
       }),
       ...(updatePlan ? {
         collaborationMode: {
@@ -679,7 +682,7 @@ export class CodexBridge {
     run.toolNames = run.stored?.toolNames
     if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
     const settings = {
-      model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode),
+      model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode, desired.sandboxReady),
       // null clears the tier (standard speed); "priority" is Fast. Never a made-up tier id.
       serviceTier: desired.fast ? "priority" : null,
       config: { model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}) },

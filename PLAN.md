@@ -259,6 +259,7 @@ Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", mes
 ### Windows sandbox
 - `windowsSandbox/readiness` returned `ready` on the default home. A new `CODEX_HOME` may need `windowsSandbox/setupStart` (unknown, phase 5).
 - The popover shows "Sandbox not ready" with a Set up button; until then Auto falls back to Ask (fail closed, as A's mode sync, `session-bridge.ts:3609-3628`).
+- Verified live (codex-cli 0.174.0): with readiness `notConfigured`, a write under a `readOnly` policy succeeds; with `ready` it is denied. So while not ready, Ask and Plan also use `approvalPolicy: "untrusted"` (every command not known to be safe asks).
 
 ---
 

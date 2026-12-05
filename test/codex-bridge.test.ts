@@ -477,3 +477,30 @@ test("Fast off sends a null service tier (clear), never a made-up tier id", asyn
     await fixture.dispose()
   }
 })
+
+test("without a ready Windows sandbox, Ask and Plan approve every untrusted command; readiness changes are applied per turn", async () => {
+  const fixture = await serverFixture({})
+  let mode: ApprovalMode = "ask"
+  let sandboxReady = false
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, mode, sandboxReady }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("one", "u1"))).stream)
+    sandboxReady = true
+    await drain((await model.doStream(call("two", "u2"))).stream)
+    sandboxReady = false
+    mode = "plan"
+    await drain((await model.doStream(call("three", "u3"))).stream)
+    mode = "full-access"
+    await drain((await model.doStream(call("four", "u4"))).stream)
+    const log = await fixture.log()
+    expect(log.find((message) => message.method === "thread/start")?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "untrusted" })
+    expect(log.filter((message) => message.method === "turn/start").map((message) => message.params.approvalPolicy))
+      .toEqual([undefined, "on-request", "untrusted", "never"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
