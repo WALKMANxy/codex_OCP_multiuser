@@ -14,7 +14,7 @@ import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./regist
 import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, type StoredThread } from "./thread-store.js"
-import { availableTools, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
+import { availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
 import { TurnTranslator } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
@@ -121,6 +121,8 @@ interface PendingTool {
   cancel(message: string): unknown
   timer: ReturnType<typeof setTimeout>
   emitted?: boolean
+  /** Waiting for OpenCode's codex.tool permission; not shown to OpenCode as a tool call yet. */
+  awaiting?: { approvalId: string }
 }
 
 function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, reasoning = last?.reasoningOutputTokens): LanguageModelV3Usage {
@@ -428,9 +430,44 @@ export class CodexBridge {
       client.respond(id, toolFailure(TOOL_UNAVAILABLE))
       return
     }
-    this.enqueueTool(run, id, {
+    const call = {
       threadId, callId: params.callId, toolName: name, input: params.arguments ?? {},
       resolve: toolResponse, cancel: toolFailure,
+    }
+    if (relayNeedsGrant(run.handle?.settings.mode, name)) this.gateTool(run, id, call)
+    else this.enqueueTool(run, id, call)
+  }
+
+  /** Ask and Plan: a relayed tool that can change state runs only after a codex.tool grant. */
+  private gateTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer" | "awaiting">) {
+    const client = run.handle?.client
+    const { assertPermission } = this.options
+    if (!client || !run.sessionId || !assertPermission) {
+      client?.respond(id, toolFailure("OpenCode tools that change state need approval in this mode, and none is available."))
+      return
+    }
+    const approvalId = randomUUID()
+    const awaiting = { approvalId }
+    this.enqueueTool(run, id, { ...call, awaiting })
+    const current = () => run.pendingTools.get(id)?.awaiting === awaiting
+    const source = randomUUID()
+    void assertPermission({
+      sessionID: run.sessionId, agent: run.agent, action: "codex.tool", resources: [call.toolName], save: [call.toolName],
+      metadata: { tool: call.toolName, input: call.input, codexApprovalId: approvalId },
+      source: { type: "tool", messageID: `codex-approval-${source}`, id: source },
+    }).then(() => {
+      if (!current()) return
+      const pending = run.pendingTools.get(id)!
+      pending.awaiting = undefined
+      this.scheduleToolFlush(run)
+    }, (error: unknown) => {
+      if (!current()) return
+      const outcome = record(error)
+      const declined = outcome?._tag === "Tool.Error"
+      const reason = declined && typeof outcome?.message === "string" && outcome.message.trim() ? `: ${outcome.message}` : "."
+      run.pendingTools.get(id)!.awaiting = undefined
+      this.completeTool(run, id, toolFailure(`OpenCode declined the ${call.toolName} tool${reason}`))
+      if (!declined) this.interrupt(run)
     })
   }
 
@@ -448,6 +485,7 @@ export class CodexBridge {
     clearTimeout(call.timer)
     run.pendingTools.delete(id)
     if (respond) run.handle?.client.respond(id, reply)
+    if (call.awaiting && run.sessionId) void this.options.cancelPermission?.(run.sessionId, call.awaiting.approvalId).catch(() => {})
   }
 
   private scheduleToolFlush(run: Run) {
@@ -457,7 +495,7 @@ export class CodexBridge {
       if (!run.step || run.finishing || run.interrupted) return
       const toEmit: PendingTool[] = []
       for (const [id, call] of run.pendingTools) {
-        if (call.emitted) continue
+        if (call.emitted || call.awaiting) continue
         if (run.step.tools.has(call.toolName)) toEmit.push(call)
         else this.completeTool(run, id, call.cancel(TOOL_UNAVAILABLE))
       }

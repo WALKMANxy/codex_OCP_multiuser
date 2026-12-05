@@ -285,6 +285,7 @@ Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", mes
   3. OpenCode runs the tool with its own permissions, then calls `doStream` with the result.
   4. `extractToolResultsFromPrompt` (C `code-mode.ts:215-231`) matches `callId`; reply `{contentItems:[{type:"inputText",text}|{type:"inputImage",imageUrl}], success}`; attach the new stream and flush the buffer.
   - `toolChoice:"none"` (step limit) -> answer `success:false` at once.
+  - Ask and Plan: a relayed call to a tool that can change state or run things (anything but `question` and `skill`, so `task`, `execute` and MCP tools included) first goes to `ctx.permission.assert` with action `codex.tool` and the tool name as resource (covered by the default `codex.* -> ask` rule); a decline answers `success:false`. Auto and Full access relay at once.
   - Unknown: whether app-server times out a long pending `item/tool/call` (a subagent can run for minutes). Test in phase 6.
 - **Questions:** two paths, both end in OpenCode's `question` UI.
   - The model calls the `opencode.question` dynamic tool.

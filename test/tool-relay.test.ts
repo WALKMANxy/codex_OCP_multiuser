@@ -38,7 +38,7 @@ async function drain(stream: ReadableStream<LanguageModelV3StreamPart>) {
 test("dynamic tools use real OpenCode tool calls and continue a single Codex turn across several steps", async () => {
   const fixture = await serverFixture({ turns: [[request(), request("mcp_example", "tool-2"), delta("finished"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -131,7 +131,7 @@ test("Codex native questions use OpenCode's question tool even with dynamic disc
 test("a tool timeout settles the server request; a late continuation receives buffered final output", async () => {
   const fixture = await serverFixture({ turns: [[request(), delta("after timeout"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
     toolTimeoutMs: 120,
   })
   const ended = Promise.withResolvers<void>()
@@ -161,7 +161,7 @@ test("input admitted at a tool boundary falls back to one follow-up when Codex r
     turns: [[request(), delta("original"), { complete: "completed" }], [delta("follow-up"), { complete: "completed" }]],
   })
   const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
   })
   try {
     const initial = call("u1", "use tool")
@@ -206,7 +206,7 @@ test("interrupt between tool steps cancels the pending call and does not swallow
     [delta("next turn"), { complete: "completed" }],
   ] })
   const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -221,6 +221,60 @@ test("interrupt between tool steps cancels the pending call and does not swallow
     const log = await fixture.log()
     expect(log.filter((message) => message.method === "turn/start")).toHaveLength(2)
     expect(log.find((message) => message.result?.success === false)?.result.contentItems[0].text).toBe("The Codex turn was interrupted.")
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("in Ask and Plan, state-changing relayed tools wait for a codex.tool grant; read-only ones and Auto do not", async () => {
+  const fixture = await serverFixture({ turns: [
+    [request("question", "q-1"), request("execute", "tool-1"), delta("done"), { complete: "completed" }],
+    [request("execute", "tool-2"), delta("after deny"), { complete: "completed" }],
+  ] })
+  const asked: { action: string; resources: string[] }[] = []
+  const grant = Promise.withResolvers<void>()
+  let deny = false
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "plan" as const }),
+    assertPermission: async (input) => {
+      asked.push({ action: input.action, resources: input.resources })
+      if (deny) throw { _tag: "Tool.Error", message: "not now" }
+      return grant.promise
+    },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "Use tools")
+    // question is read-only: relayed at once, no grant asked.
+    const first = await drain((await model.doStream(initial)).stream)
+    expect(first.filter((part) => part.type === "tool-call").map((part) => part.type === "tool-call" && part.toolName)).toEqual(["question"])
+    expect(asked).toEqual([])
+    const afterQuestion = {
+      ...initial,
+      prompt: [...initial.prompt,
+        { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "q-1", toolName: "question", input: {} }] },
+        { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "q-1", toolName: "question", output: { type: "text" as const, value: "ok" } }] },
+      ],
+    }
+    const stream = (await model.doStream(afterQuestion)).stream
+    const parts: LanguageModelV3StreamPart[] = []
+    const reading = (async () => { for await (const part of stream) parts.push(part) })()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(asked).toEqual([{ action: "codex.tool", resources: ["execute"] }])
+    expect(parts.some((part) => part.type === "tool-call")).toBe(false)
+    grant.resolve()
+    await reading
+    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "execute", toolCallId: "tool-1" })
+    await drain((await model.doStream(resume(afterQuestion, "tool-1"))).stream)
+    // A declined grant answers Codex with a failure and never shows the call to OpenCode.
+    deny = true
+    const denied = await drain((await model.doStream(call("u2", "Again"))).stream)
+    expect(denied.some((part) => part.type === "tool-call")).toBe(false)
+    expect(denied.find((part) => part.type === "text-delta")).toMatchObject({ delta: "after deny" })
+    const failures = (await fixture.log()).filter((message) => message.result?.success === false).map((message) => message.result.contentItems[0].text)
+    expect(failures).toEqual(["OpenCode declined the execute tool: not now"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

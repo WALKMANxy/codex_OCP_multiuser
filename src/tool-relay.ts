@@ -9,6 +9,14 @@ const NATIVE_TOOLS = new Set([
   "ls", "list", "webfetch", "websearch", "todowrite", "todoread", "invalid",
 ])
 
+/** Relayed tools that only read or ask: they never need a codex.tool grant. */
+const READ_ONLY_RELAYED = new Set(["question", "skill"])
+
+/** In Ask and Plan, relayed tools that can change state or run things need a codex.tool grant. */
+export function relayNeedsGrant(mode: string | undefined, tool: string) {
+  return (mode === "ask" || mode === "plan") && !READ_ONLY_RELAYED.has(tool.toLowerCase())
+}
+
 export function isRelayedTool(name: string) {
   return !NATIVE_TOOLS.has(name.toLowerCase()) && !/session_move|^opencode_/i.test(name)
 }

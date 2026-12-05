@@ -4,7 +4,7 @@ export type ApprovalMethod = "item/commandExecution/requestApproval" | "item/fil
   "item/permissions/requestApproval" | "mcpServer/elicitation/request" | "item/tool/requestUserInput"
 export type Decision = "accept" | "decline" | "cancel"
 export type Action = "codex.execute" | "codex.stdin" | "codex.network" | "codex.edit" | "codex.permissions" |
-  "codex.mcp" | "codex.question"
+  "codex.mcp" | "codex.question" | "codex.tool"
 
 type Requirement = { action: Action; resources: string[]; save?: boolean }
 
