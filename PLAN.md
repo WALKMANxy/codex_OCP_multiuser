@@ -227,13 +227,22 @@ All parts carry `providerMetadata[profileId].codexMultiuser = true` (C marker pa
 ### Modes (popover grid, 4 cells: Ask, Auto, Full access, Plan)
 | OpenCode mode | `sandbox` | `approvalPolicy` | Notes |
 |---|---|---|---|
-| **Ask** | `read-only` | `on-request` | Every edit and every non-read command prompts (the probe confirmed `apply_patch` prompts here). |
+| **Ask** | `workspace-write` | `untrusted` | Every edit and every command not allowed by the user's Codex rules prompts, whatever the model requests (see "Why Ask is `untrusted`"). |
 | **Auto** (default) | `workspace-write` | `on-request` | Codex's own default agent mode: edits and commands inside the workspace run in the sandbox without prompts; anything beyond asks. |
 | **Full access** | `danger-full-access` | `never` | No prompts, no sandbox (parity with the siblings' `bypassPermissions`). Warning colour in the GUI. |
 | **Plan** | `read-only` | `on-request` | Plus `collaborationMode {mode:"plan", settings:{model, reasoning_effort, developer_instructions:null}}` (built-in plan instructions). |
 
 - OpenCode's `plan` agent forces Plan unless the user picked a mode (C `claude-bridge.ts:2402-2406`).
 - New chats take `chatDefaults` until the first primary turn (C `:1547-1575`).
+- Mode switches send `sandboxPolicy` + `approvalPolicy` on `turn/start` only when the mode or sandbox readiness changes (sticky overrides, cache parity). A switch to a `workspace-write` mode (Auto, Ask) reads the user's `sandbox_workspace_write` once (`config/read`), as `sandbox: "workspace-write"` does at thread start.
+
+#### Why Ask is `untrusted` (user decision, 2026-12-05)
+Ask used to be `read-only` + `on-request`. Live, a small model ran a write command without requesting escalation; the sandbox blocked it and no OpenCode prompt ever appeared, because under `on-request` the model decides when to ask. Ask now prompts before every edit and every command not known to be safe, whatever the model does, like Ask in the Claude and Antigravity plugins. From the codex-rs sources (`exec_policy.rs`, `safety.rs`, `tools/orchestrator.rs`, `tools/sandboxing.rs`) and live runs on codex-cli 0.174.0:
+- **Commands:** under `UnlessTrusted`, every command that no exec-policy rule allows needs approval. Codex 0.174 has no built-in safe-command list any more, so only the user's own Codex rules skip the prompt. Live, even `Get-ChildItem -Name` asked. OpenCode's saved "Always" rules still answer repeats without a prompt.
+- **Edits:** `assess_patch_safety` returns `AskUser` for `UnlessTrusted` before any writable-root check. Live, `apply_patch` sent `item/fileChange/requestApproval`.
+- **Sandbox:** an approved command still runs **in the sandbox** first (`sandbox_override_for_first_attempt` only bypasses it for an explicit escalation request). Codex retries outside the sandbox only when it recognises the failure as a sandbox denial. Live with `read-only` + `untrusted`, an approved `Set-Content hello.txt` failed with "Access is denied" and was not retried. So Ask uses `workspace-write`: approved edits and commands in the workspace succeed in the sandbox, and anything outside it stays sandboxed unless Codex detects the denial and retries.
+- **Live (gpt-6-luna, effort low, ephemeral thread, `workspace-write` + `untrusted`):** creating `hello.txt` sent `item/commandExecution/requestApproval`. With `accept` the file was created; with `decline` the item ended `declined` and no file existed.
+- **Sandbox not ready:** Ask keeps `read-only` + `untrusted` (below). Codex can't enforce the sandbox then, so an approved write succeeds anyway, and every command still asks.
 
 ### Approval requests -> `ctx.permission.assert`
 Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", messageID:"codex-approval-<id>", id}`, `metadata.codexApprovalId` for withdrawal, `save` only for concrete values without `*`/`?`.
@@ -259,7 +268,7 @@ Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", mes
 ### Windows sandbox
 - `windowsSandbox/readiness` returned `ready` on the default home. A new `CODEX_HOME` may need `windowsSandbox/setupStart` (unknown, phase 5).
 - The popover shows "Sandbox not ready" with a Set up button; until then Auto falls back to Ask (fail closed, as A's mode sync, `session-bridge.ts:3609-3628`).
-- Verified live (codex-cli 0.174.0): with readiness `notConfigured`, a write under a `readOnly` policy succeeds; with `ready` it is denied. So while not ready, Ask and Plan also use `approvalPolicy: "untrusted"` (every command not known to be safe asks).
+- Verified live (codex-cli 0.174.0): with readiness `notConfigured`, a write under a `readOnly` policy succeeds; with `ready` it is denied. So while not ready, Ask stays `read-only` + `untrusted` and Plan also uses `approvalPolicy: "untrusted"` (every command not known to be safe asks).
 
 ---
 

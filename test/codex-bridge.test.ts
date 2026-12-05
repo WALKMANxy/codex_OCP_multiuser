@@ -49,7 +49,9 @@ test("mode changes use sticky turn overrides and leaving Plan restores Default c
     expect(turns[3]).toMatchObject({
       collaborationMode: { mode: "default" }, sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never", approvalsReviewer: "user",
     })
-    expect(turns[4]).toMatchObject({ sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request" })
+    expect(turns[4]).toMatchObject({
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false }, approvalPolicy: "untrusted", approvalsReviewer: "user",
+    })
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -501,7 +503,42 @@ test("Fast off sends a null service tier (clear), never a made-up tier id", asyn
   }
 })
 
-test("without a ready Windows sandbox, Ask and Plan approve every untrusted command; readiness changes are applied per turn", async () => {
+test("Ask is workspace-write + untrusted on thread start, resume and every switch to it, and sends nothing while it stays", async () => {
+  const fixture = await serverFixture({})
+  let mode: ApprovalMode = "ask"
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, mode }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("one", "u1"))).stream)
+    await drain((await model.doStream(call("two", "u2"))).stream)
+    await fixture.manager.stop(fixture.profile.id)
+    await drain((await model.doStream(call("three", "u3"))).stream)
+    for (const [index, choice] of (["auto", "ask", "plan", "ask", "full-access", "ask"] as const).entries()) {
+      mode = choice
+      await drain((await model.doStream(call(choice, `m${index}`))).stream)
+    }
+    const log = await fixture.log()
+    const ask = { sandbox: "workspace-write", approvalPolicy: "untrusted", approvalsReviewer: "user" }
+    expect(log.find((message) => message.method === "thread/start")?.params).toMatchObject(ask)
+    expect(log.find((message) => message.method === "thread/resume")?.params).toMatchObject({ ...ask, threadId: "thread-1" })
+    const askTurn = { sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false }, approvalPolicy: "untrusted", approvalsReviewer: "user" }
+    const turns = log.filter((message) => message.method === "turn/start").map((message) => message.params)
+    expect(turns.slice(0, 3).map((turn) => [turn.sandboxPolicy, turn.approvalPolicy])).toEqual([[undefined, undefined], [undefined, undefined], [undefined, undefined]])
+    expect(turns[3]).toMatchObject({ sandboxPolicy: { type: "workspaceWrite" }, approvalPolicy: "on-request" })
+    expect(turns[4]).toMatchObject(askTurn)
+    expect(turns[5]).toMatchObject({ sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request" })
+    expect(turns[6]).toMatchObject(askTurn)
+    expect(turns[7]).toMatchObject({ sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never" })
+    expect(turns[8]).toMatchObject(askTurn)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("without a ready Windows sandbox, Ask stays read-only and Ask and Plan approve every untrusted command; readiness changes are applied per turn", async () => {
   const fixture = await serverFixture({})
   let mode: ApprovalMode = "ask"
   let sandboxReady = false
@@ -518,10 +555,13 @@ test("without a ready Windows sandbox, Ask and Plan approve every untrusted comm
     await drain((await model.doStream(call("three", "u3"))).stream)
     mode = "full-access"
     await drain((await model.doStream(call("four", "u4"))).stream)
+    mode = "ask"
+    await drain((await model.doStream(call("five", "u5"))).stream)
     const log = await fixture.log()
     expect(log.find((message) => message.method === "thread/start")?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "untrusted" })
-    expect(log.filter((message) => message.method === "turn/start").map((message) => message.params.approvalPolicy))
-      .toEqual([undefined, "on-request", "untrusted", "never"])
+    const turns = log.filter((message) => message.method === "turn/start").map((message) => message.params)
+    expect(turns.map((turn) => turn.approvalPolicy)).toEqual([undefined, "untrusted", "untrusted", "never", "untrusted"])
+    expect(turns.map((turn) => turn.sandboxPolicy?.type)).toEqual([undefined, "workspaceWrite", "readOnly", "dangerFullAccess", "readOnly"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

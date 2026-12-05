@@ -10,23 +10,30 @@ const CACHE_MS = 60_000
 const SETUP_TIMEOUT_MS = 5 * 60_000
 
 /**
+ * Ask is `untrusted`: Codex asks before every edit and every command its rules don't allow,
+ * whatever the model requests. It pairs with `workspace-write` because an approved command
+ * still runs in the sandbox first; under `read-only` an approved write would just fail.
+ *
  * `sandboxReady: false` (Windows sandbox not set up): Codex does not enforce read-only then (a
- * write under a read-only policy succeeds), so every command not known to be safe must be
- * approved: `untrusted` instead of `on-request`.
+ * write under a read-only policy succeeds), so every mode but Full access is `untrusted`, and
+ * Ask and Plan stay `read-only`.
  */
 export function modePolicy(mode: ApprovalMode, sandboxReady = true): { sandbox: SandboxMode; approvalPolicy: AskForApproval } {
   if (mode === "full-access") return { sandbox: "danger-full-access", approvalPolicy: "never" }
-  return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: sandboxReady ? "on-request" : "untrusted" }
+  if (!sandboxReady) return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: "untrusted" }
+  if (mode === "ask") return { sandbox: "workspace-write", approvalPolicy: "untrusted" }
+  return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: "on-request" }
 }
 
 /**
- * The sandbox policy for a mode switch mid-thread. Auto uses the user's own
+ * The sandbox policy for a mode switch mid-thread. Workspace-write uses the user's own
  * `sandbox_workspace_write` settings (from `config/read`), as `sandbox: "workspace-write"` does
- * at thread start, so switching back to Auto never drops their writable roots or network access.
+ * at thread start, so a switch never drops their writable roots or network access.
  */
-export function turnSandbox(mode: ApprovalMode, workspaceWrite?: unknown) {
-  if (mode === "full-access") return { type: "dangerFullAccess" }
-  if (mode !== "auto") return { type: "readOnly", networkAccess: false }
+export function turnSandbox(mode: ApprovalMode, sandboxReady = true, workspaceWrite?: unknown) {
+  const { sandbox } = modePolicy(mode, sandboxReady)
+  if (sandbox === "danger-full-access") return { type: "dangerFullAccess" }
+  if (sandbox === "read-only") return { type: "readOnly", networkAccess: false }
   const settings = workspaceWrite && typeof workspaceWrite === "object" ? workspaceWrite as Record<string, unknown> : {}
   const roots = Array.isArray(settings.writable_roots) ? settings.writable_roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : []
   return {

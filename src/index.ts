@@ -97,8 +97,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       await catalog.refresh(profile).catch(() => {})
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
       const selected = sessionID ? await settings.get(profile.id, sessionID, defaults, true, agent) : { ...defaults, mode: "ask" as const }
-      // Not ready (Windows sandbox not set up): Auto falls back to Ask, and Ask/Plan approve
-      // every untrusted command, since Codex can't enforce read-only without the sandbox.
+      // Not ready (Windows sandbox not set up): Auto falls back to Ask, which stays read-only, and
+      // Plan also approves every untrusted command, since Codex can't enforce read-only then.
       const sandboxReady = selected.mode === "full-access" || await sandbox.readiness(profile).catch(() => "unknown") === "ready"
       const mode = selected.mode === "auto" && !sandboxReady ? "ask" : selected.mode
       return { ...catalog.selection(profile, model, effort, selected.fast), mode, codeMode: selected.codeMode, sandboxReady }

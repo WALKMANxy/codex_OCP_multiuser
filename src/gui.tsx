@@ -62,7 +62,7 @@ interface Client {
 }
 
 const MODES: ReadonlyArray<{ readonly id: Mode; readonly label: string; readonly detail: string }> = [
-  { id: "ask", label: "Ask", detail: "Read-only; asks before edits and commands." },
+  { id: "ask", label: "Ask", detail: "Asks before every edit and every command not known to be safe." },
   { id: "auto", label: "Auto", detail: "Codex default: works in the project, asks to go outside it." },
   { id: "full-access", label: "Full access", detail: "No sandbox and no prompts. Use with care." },
   { id: "plan", label: "Plan", detail: "Plans first, read-only, then asks to carry it out." },

@@ -649,8 +649,9 @@ export class CodexBridge {
     const plan = desired.mode === "plan"
     const updatePlan = plan !== handle.plan || (plan && (desired.model !== previous.model || desired.effort !== previous.effort))
     const permissionsChanged = desired.mode !== previous.mode || desired.sandboxReady !== previous.sandboxReady
-    // Only on a switch to Auto: a local config read, no model call.
-    const workspaceWrite = permissionsChanged && desired.mode === "auto"
+    const policy = modePolicy(desired.mode, desired.sandboxReady)
+    // Only on a switch to a workspace-write mode: a local config read, no model call.
+    const workspaceWrite = permissionsChanged && policy.sandbox === "workspace-write"
       ? await client.request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false, cwd: desired.cwd }, { timeoutMs: 5_000 })
         .then((result) => result?.config?.sandbox_workspace_write, () => undefined)
       : undefined
@@ -664,7 +665,7 @@ export class CodexBridge {
       ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
       ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : null }),
       ...(!permissionsChanged ? {} : {
-        sandboxPolicy: turnSandbox(desired.mode, workspaceWrite), approvalPolicy: modePolicy(desired.mode, desired.sandboxReady).approvalPolicy,
+        sandboxPolicy: turnSandbox(desired.mode, desired.sandboxReady, workspaceWrite), approvalPolicy: policy.approvalPolicy,
         approvalsReviewer: "user",
       }),
       ...(updatePlan ? {

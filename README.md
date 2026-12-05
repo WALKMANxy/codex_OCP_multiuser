@@ -55,7 +55,7 @@ Pick a mode per chat in the popover. New chats use the default from Settings (Au
 
 | Mode | Codex sandbox | Codex approvals | What it means |
 |---|---|---|---|
-| **Ask** | `read-only` | `on-request` | Codex can read the workspace. Every edit, and every command that needs more than read access, asks first. No network. |
+| **Ask** | `workspace-write` | `untrusted` | Every edit and every command your Codex rules don't allow asks first, whatever the model decides. Codex has no built-in list of safe commands, so read commands like `ls` ask too, until you allow them with **Always**. An approved command runs in the sandbox, which can write the project. |
 | **Auto** (default) | `workspace-write` | `on-request` | Codex's own default. Edits and commands inside the project run in the sandbox without asking; writing outside it, network access or leaving the sandbox asks first. |
 | **Full access** | `danger-full-access` | `never` | No sandbox and no prompts. Codex can change anything your user can. Use with care. |
 | **Plan** | `read-only` | `on-request` | Codex's Plan collaboration mode: it reads, asks questions and writes a plan, then asks before carrying it out. OpenCode's `plan` agent uses Plan unless you picked a mode in that chat. |
@@ -67,7 +67,8 @@ On Windows, Codex enforces these modes with its own Windows sandbox, which has t
 Until it's ready, the plugin fails closed, because Codex can't enforce `read-only` or `workspace-write` without it:
 
 - **Auto** falls back to **Ask**.
-- **Ask** and **Plan** use approval policy `untrusted` instead of `on-request`, so every command Codex doesn't consider trusted (read-only commands like `ls` or `cat`) asks first.
+- **Ask** uses the `read-only` sandbox (still with `untrusted`).
+- **Plan** uses approval policy `untrusted` instead of `on-request`, so every command your Codex rules don't allow asks first.
 - **Full access** is unchanged: it uses no sandbox.
 
 To set it up, click **Set up** next to the sandbox notice in the popover. It runs Codex's own setup for that profile (`windowsSandbox/setupStart`, through the plugin's `setupSandbox` call) and waits for Codex to report the result (`windowsSandbox/setupCompleted`, up to 5 minutes). The `elevated` setup is the stronger one and Windows asks for administrator approval once; `unelevated` needs no admin rights but isolates less. When setup succeeds, the popover checks again and the next turn gets the normal policies.
