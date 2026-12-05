@@ -21,3 +21,32 @@ test("CLI lists and manages profiles with distinct usage and operation exit code
     await rm(homeDir, { recursive: true, force: true })
   }
 })
+
+test("status --usage prints the tracker's rate limits, free resets shown only", async () => {
+  const { mkdir } = await import("node:fs/promises")
+  const { serverFixture } = await import("./server-fixture.js")
+  const limits = {
+    primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null },
+    secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: null },
+    credits: null, planType: "plus", rateLimitReachedType: null,
+  }
+  const fixture = await serverFixture({
+    handlers: { "account/rateLimits/read": { result: { rateLimits: limits, rateLimitResetCredits: { availableCount: 2 } } } },
+  })
+  const output: string[] = []
+  try {
+    await mkdir(fixture.profile.codexHome)
+    const code = await runCli(["status", "--usage"], { out: (s) => output.push(s), err: (s) => output.push(`ERR ${s}`) },
+      { homeDir: fixture.dir, env: {} }, fixture.serverOptions)
+    expect(code).toBe(0)
+    expect(output).toEqual([
+      "Signed in (chatgpt)", "Plan: plus", "5 h: 12% used", "Weekly: 40% used",
+      "Free resets available: 2 (never used automatically)",
+    ])
+    const log = await fixture.log()
+    expect(log.filter((m) => m.method === "account/rateLimits/read")).toHaveLength(1)
+    expect(log.some((m) => String(m.method).includes("rateLimitResetCredit"))).toBe(false)
+  } finally {
+    await fixture.dispose()
+  }
+})

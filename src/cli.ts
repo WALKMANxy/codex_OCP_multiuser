@@ -3,7 +3,9 @@ import { parseArgs } from "node:util"
 import { AuthManager } from "./auth.js"
 import { CODEX_FOREIGN_AUTH_ENV_KEYS, resolveCodexBinary } from "./codex-binary.js"
 import { DEFAULT_PROFILE_ID, addProfileToRegistry, removeProfileFromRegistry, resolveEffectiveProfiles } from "./registry.js"
-import { ServerManager } from "./server-manager.js"
+import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
+import { UsageTracker } from "./usage.js"
+import { usageLines } from "./usage-format.js"
 
 const HELP = `Usage: codex-multiuser <command>
   list
@@ -19,6 +21,8 @@ export async function runCli(
   args: string[],
   io = { out: (s: string) => console.log(s), err: (s: string) => console.error(s) },
   paths = { homeDir: homedir(), env: process.env },
+  /** Test seam: overrides for the app-server manager. */
+  serverOverrides: Partial<ServerManagerOptions> = {},
 ): Promise<number> {
   const [command, ...rest] = args
   if (!command || command === "--help" || rest.includes("--help")) {
@@ -84,7 +88,7 @@ export async function runCli(
       }
       return 0
     }
-    const manager = new ServerManager({ ...paths, cwd: process.cwd(), codexPath: registry.codexPath })
+    const manager = new ServerManager({ ...paths, cwd: process.cwd(), codexPath: registry.codexPath, ...serverOverrides })
     const auth = new AuthManager(manager)
     try {
       if (command === "logout") {
@@ -98,14 +102,18 @@ export async function runCli(
         const { account, requiresOpenaiAuth } = await auth.status(profile)
         io.out(account ? `Signed in (${account.type})` : requiresOpenaiAuth ? "Sign in required" : "No sign-in required")
         if (flags.usage && account) {
-          const lease = await manager.acquire(profile)
+          const tracker = new UsageTracker(manager)
           try {
-            const { rateLimits } = await lease.client.request("account/rateLimits/read")
-            for (const [label, limit] of [["5 hour", rateLimits?.primary], ["Weekly", rateLimits?.secondary]]) {
-              if (limit) io.out(`${label}: ${limit.usedPercent}% used`)
+            const summary = await tracker.get(profile, true)
+            if (summary.error) io.err(`Rate limits: ${summary.error}`)
+            else if (!summary.fetchedAt) io.out("Rate limits: no data from Codex yet")
+            else {
+              if (summary.planType) io.out(`Plan: ${summary.planType}`)
+              for (const line of usageLines(summary)) io.out(line)
+              if (summary.limitReached) io.out(`Limit reached: ${summary.limitReached}`)
             }
           } finally {
-            lease.release()
+            tracker.dispose()
           }
         }
         return !account && requiresOpenaiAuth ? 1 : 0
