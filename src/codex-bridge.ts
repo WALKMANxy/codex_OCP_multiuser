@@ -9,7 +9,7 @@ import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, Turn
 import type { ProfileInfo, ResolveProfilesOptions } from "./registry.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, type StoredThread } from "./thread-store.js"
-import { TurnTranslator } from "./translator-stub.js"
+import { TurnTranslator } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
