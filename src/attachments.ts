@@ -114,11 +114,8 @@ export class AttachmentStore {
     const digest = createHash("sha256").update(bytes).digest("hex")
     const target = join(directory, `${digest}-${name}`)
     const existing = await statEntry(target)
-    if (existing) {
-      if (!existing.isFile() || existing.nlink > 1 || existing.size !== bytes.byteLength) {
-        throw new Error("The existing Codex attachment is not a matching regular file")
-      }
-      return target
+    if (existing && (!existing.isFile() || existing.nlink > 1)) {
+      throw new Error("The existing Codex attachment is not a private regular file")
     }
     const temporary = join(directory, `${randomUUID()}.tmp`)
     try {
@@ -160,7 +157,8 @@ export class AttachmentStore {
           const path = await folder
           if (!path) throw new Error("Attachment folder is unavailable")
           const saved = await this.save(path, name, bytes)
-          result.push(isImage ? { type: "localImage", path: saved } : textInput(`Attached file: ${JSON.stringify(saved)}`))
+          const reference = /[\x00-\x1f]/.test(saved) ? JSON.stringify(saved) : saved
+          result.push(isImage ? { type: "localImage", path: saved } : textInput(`Attached file: ${reference}`))
         } catch (error) {
           if (!isImage) throw new Error(`Could not save attachment ${name}: ${(error as Error).message}`)
           result.push({ type: "image", url: `data:${mediaType};base64,${Buffer.from(bytes).toString("base64")}` })

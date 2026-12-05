@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
-import { mkdir, readFile, readdir, symlink } from "node:fs/promises"
+import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { AttachmentStore } from "../src/attachments.js"
 import { CodexBridge } from "../src/codex-bridge.js"
@@ -32,12 +32,14 @@ test("turn inputs use local images and private stored paths for PDF and long tex
   }
   try {
     await exec("../../chat-a")
+    const staged = (await fixture.log()).find((message) => message.method === "turn/start").params.input[0].path
+    await writeFile(staged, Buffer.from("edit"))
     await exec("../../chat-a")
     await exec("chat-b")
     const dataDir = await resolvePluginDataDir(paths, fixture.profile.id)
     const turn = (await fixture.log()).find((message) => message.method === "turn/start")
     const [picture, report, smallNote, longNote, binary] = turn.params.input
-    const pdfPath = JSON.parse(report.text.slice("Attached file: ".length))
+    const pdfPath = report.text.slice("Attached file: ".length)
     expect(picture.type).toBe("localImage")
     expect(picture.path.endsWith("-color.png")).toBe(true)
     expect(dirname(dirname(picture.path))).toBe(join(dataDir, "attachments"))
@@ -45,8 +47,8 @@ test("turn inputs use local images and private stored paths for PDF and long tex
     expect(pdfPath.endsWith("-report.bin.pdf")).toBe(true)
     expect(await readFile(pdfPath)).toEqual(pdf)
     expect(smallNote.text).toBe("Attached text (note.txt):\nsmall note")
-    expect((await readFile(JSON.parse(longNote.text.slice("Attached file: ".length)))).length).toBe(32_001)
-    expect(await readFile(JSON.parse(binary.text.slice("Attached file: ".length)), "utf8")).toBe("binary")
+    expect((await readFile(longNote.text.slice("Attached file: ".length))).length).toBe(32_001)
+    expect(await readFile(binary.text.slice("Attached file: ".length), "utf8")).toBe("binary")
     expect(await readdir(dirname(picture.path))).toHaveLength(4)
     await bridge.deleteSession(fixture.profile.id, "../../chat-a")
     expect(await readdir(join(dataDir, "attachments"))).toHaveLength(1)
