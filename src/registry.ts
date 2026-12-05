@@ -138,24 +138,50 @@ export function resolveRegistryPath(options: PathOptions = {}): string {
   return join(home, ".config", "opencode", REGISTRY_FILENAME)
 }
 
-/** Plugin-owned data for one profile (chat map, settings, attachments): never in a Codex home. */
-export async function resolvePluginDataDir(options: ResolveProfilesOptions, profileId: string): Promise<string> {
+async function validatePluginDir(
+  options: ResolveProfilesOptions,
+  profileId: string,
+  path: string,
+  label: string,
+): Promise<string> {
   if (profileId !== DEFAULT_PROFILE_ID && !validateProfileSlug(profileId).ok) throw new Error("Invalid profile ID")
   const registryPath = await checkedRegistryPath(options)
   const platform = options.platform ?? process.platform
-  const path = join(dirname(registryPath), PLUGIN_DATA_DIRNAME, profileId)
+  if (unsafeWindowsPath(path, platform)) throw new Error(`Invalid ${label.toLowerCase()} path`)
   const data = await canonical(path, platform)
   const effective = await resolveEffectiveProfiles({ ...options, registryPath })
   if (!effective.profiles.some((profile) => profile.id === profileId)) throw new Error("Unknown Codex profile")
   for (const home of [...protectedHomes(options), ...effective.profiles.map((profile) => profile.codexHome)]) {
     if (overlaps(data, await canonical(home, platform))) {
-      throw new Error("Plugin data cannot overlap a Codex home")
+      throw new Error(`${label} cannot overlap a Codex home`)
     }
   }
   if (data !== keyPath(path, platform)) {
-    throw new Error("Plugin data cannot be redirected by a link")
+    throw new Error(`${label} cannot be redirected by a link`)
   }
   return path
+}
+
+/** Plugin-owned data for one profile (chat map, settings, models): never in a Codex home. */
+export async function resolvePluginDataDir(options: ResolveProfilesOptions, profileId: string): Promise<string> {
+  const registryPath = await checkedRegistryPath(options)
+  return validatePluginDir(options, profileId, join(dirname(registryPath), PLUGIN_DATA_DIRNAME, profileId), "Plugin data")
+}
+
+/**
+ * Per-profile attachment staging directory. On Windows this lives under
+ * `%LOCALAPPDATA%/opencode/codex-multiuser/<profileId>` (outside `%USERPROFILE%/.config`, which
+ * Codex's elevated Windows sandbox excludes from read roots); other platforms reuse the plugin
+ * data directory.
+ */
+export async function resolveAttachmentDataDir(options: ResolveProfilesOptions, profileId: string): Promise<string> {
+  const platform = options.platform ?? process.platform
+  if (platform !== "win32") return resolvePluginDataDir(options, profileId)
+  const home = options.homeDir ? resolve(options.homeDir) : homedir()
+  const env = options.env !== undefined ? options.env : options.homeDir !== undefined ? {} : process.env
+  const localAppData = getEnvCaseInsensitive(env, "LOCALAPPDATA")?.trim()
+  const base = localAppData && isAbsolute(localAppData) ? normalize(localAppData) : join(home, "AppData", "Local")
+  return validatePluginDir(options, profileId, join(base, "opencode", PLUGIN_DATA_DIRNAME, profileId), "Attachment folder")
 }
 
 /** The default Codex home: `CODEX_HOME` as the desktop app and CLI would see it, else `~/.codex`. */
@@ -641,6 +667,7 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
     if (!profile) throw new Error(`Profile "${input.id}" not found`)
     if (!profile.removable) throw new Error(`Profile "${input.id}" comes from the OpenCode config and can't be removed here`)
     const dataDir = await resolvePluginDataDir({ ...input, registryPath }, profile.id)
+    const attachmentDir = await resolveAttachmentDataDir({ ...input, registryPath }, profile.id)
     let deletedHome = false
     if (input.deleteHome) {
       const check = await validateProfileHome(profile.codexHome, {
@@ -659,6 +686,7 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
       deletedHome = true
     }
     await rm(dataDir, { recursive: true, force: true })
+    if (attachmentDir !== dataDir) await rm(attachmentDir, { recursive: true, force: true })
     const profiles = registry.profiles.filter((p) => p.id !== input.id)
     // A discovered ~/.codexN that stays on disk would come back: remember it as disabled.
     const disabledIds = !deletedHome ? [...new Set([...registry.disabledIds, input.id])] : registry.disabledIds

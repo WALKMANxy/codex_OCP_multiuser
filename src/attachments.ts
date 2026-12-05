@@ -8,7 +8,7 @@ import type { LanguageModelV3FilePart, LanguageModelV3Message } from "@ai-sdk/pr
 import { samePath } from "./app-server-client.js"
 import { windowsAccount } from "./private-fs.js"
 import type { UserInput } from "./protocol.js"
-import { resolvePluginDataDir, type ResolveProfilesOptions } from "./registry.js"
+import { resolveAttachmentDataDir, type ResolveProfilesOptions } from "./registry.js"
 
 export type UserMessage = Extract<LanguageModelV3Message, { role: "user" }>
 const MAX_INLINE_TEXT = 32_000
@@ -20,6 +20,11 @@ const runCommand = promisify(execFile)
 
 export function textInput(text: string): UserInput {
   return { type: "text", text, text_elements: [] }
+}
+
+function formatFileReference(path: string): string {
+  if (/[\x00-\x1f]/.test(path)) return JSON.stringify(path)
+  return /\s/.test(path) && !path.includes('"') ? `"${path}"` : path
 }
 
 function isMissing(error: unknown): boolean {
@@ -91,7 +96,7 @@ export class AttachmentStore {
   constructor(private readonly paths: ResolveProfilesOptions) {}
 
   private async directory(profileId: string, chatKey: string, create: boolean): Promise<string | undefined> {
-    const profileDir = await resolvePluginDataDir(this.paths, profileId)
+    const profileDir = await resolveAttachmentDataDir(this.paths, profileId)
     if (create) await mkdir(profileDir, { recursive: true, mode: 0o700 })
     if (!await checkDirectory(profileDir, false)) return
     const root = join(profileDir, "attachments")
@@ -157,8 +162,7 @@ export class AttachmentStore {
           const path = await folder
           if (!path) throw new Error("Attachment folder is unavailable")
           const saved = await this.save(path, name, bytes)
-          const reference = /[\x00-\x1f]/.test(saved) ? JSON.stringify(saved) : saved
-          result.push(isImage ? { type: "localImage", path: saved } : textInput(`Attached file: ${reference}`))
+          result.push(isImage ? { type: "localImage", path: saved } : textInput(`Attached file: ${formatFileReference(saved)}`))
         } catch (error) {
           if (!isImage) throw new Error(`Could not save attachment ${name}: ${(error as Error).message}`)
           result.push({ type: "image", url: `data:${mediaType};base64,${Buffer.from(bytes).toString("base64")}` })
