@@ -344,6 +344,12 @@ test("a subagent's request that arrives before the parent names it waits, then t
     { notify: { method: "item/started", params: { threadId: "other", turnId: "ot", item: { type: "commandExecution", id: "oc", command: "whoami", commandActions: [], cwd: "." } } } },
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "other", turnId: "ot", itemId: "oc", command: "whoami" }, background: true } },
     notify("item/completed", { item: { type: "collabAgentToolCall", id: "w", tool: "wait", status: "completed", receiverThreadIds: ["other"], agentsStates: {} } }),
+    // After that adoption, live requests: the foreign thread's is still refused; the subagent's own is asked.
+    { notify: { method: "item/started", params: { threadId: "other", turnId: "ot", item: { type: "commandExecution", id: "oc2", command: "whoami", commandActions: [], cwd: "." } } } },
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "other", turnId: "ot", itemId: "oc2", command: "whoami" }, background: true } },
+    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "cmd2", command: "dir", commandActions: [], cwd: "." } }),
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "kt", itemId: "cmd2", command: "dir" }, background: true } },
+    { sleep: 20 },
     // An unrelated thread's request is declined once its wait runs out.
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "stranger", turnId: "st", itemId: "x", command: "rm -rf /" }, background: true } },
     { sleep: 50 },
@@ -358,15 +364,15 @@ test("a subagent's request that arrives before the parent names it waits, then t
     paths: { homeDir: fixture.dir },
     selection: (_, model) => ({ model, fast: false }),
     assertPermission: async (input) => { seen.push(input) },
-    heldRequestMs: 150,
+    heldRequestMs: 250,
   })
   try {
     await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("list", "u1"))).stream)
-    expect(seen).toHaveLength(1)
-    expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat", resources: ["ls"] })
+    expect(seen.map((input) => input.resources)).toEqual([["ls"], ["dir"]])
+    expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat" })
     const decisions = (await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)
-    // The subagent's request was accepted; the foreign one and the stranger's were cancelled.
-    expect(decisions.sort()).toEqual(["accept", "cancel", "cancel"])
+    // The subagent's requests were accepted; the foreign ones (held and live) and the stranger's cancelled.
+    expect(decisions.sort()).toEqual(["accept", "accept", "cancel", "cancel", "cancel"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

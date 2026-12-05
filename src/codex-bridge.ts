@@ -96,6 +96,11 @@ interface Run {
   readonly createdAt: number
   /** Codex's root of this turn's chain of work: a subagent turn carrying it is this turn's work. */
   rootTurnId?: string
+  /**
+   * Subagent turns ("<thread>\0<turn>") Codex attributes to this turn (their rootTurnId is this
+   * turn's root), while they run. Only their approval and tool requests are this chat's to answer.
+   */
+  readonly ownedChildTurns: Set<string>
   agent?: string
   title?: string
   userMessageId?: string
@@ -391,7 +396,7 @@ export class CodexBridge {
   private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
-      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(),
+      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ownedChildTurns: new Set(),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
@@ -518,6 +523,17 @@ export class CodexBridge {
   }
 
   private handleRequest(run: Run, id: RequestId, method: string, raw: unknown) {
+    // A subagent's request is this chat's only if Codex ties its turn to this chat's turn; being
+    // named in an agent call (which a model can fill with any thread id) proves nothing.
+    const requester = (raw as { threadId?: unknown } | undefined)?.threadId
+    if (requester !== run.handle?.threadId) {
+      const turn = (raw as { turnId?: unknown } | undefined)?.turnId
+      if (typeof requester !== "string" || typeof turn !== "string" || !run.ownedChildTurns.has(`${requester}\0${turn}`)) {
+        const client = run.handle?.client
+        if (client) this.rejectRequest(client, id, method, raw)
+        return
+      }
+    }
     if (isApproval(method)) {
       this.approve(run, id, method, raw)
       return
@@ -964,6 +980,7 @@ export class CodexBridge {
   private releaseRequests(run: Run, threadId: string, turnId: unknown): void {
     const client = run.handle?.client
     if (!client || typeof turnId !== "string") return
+    if (!run.ownedChildTurns.has(`${threadId}\0${turnId}`)) return
     for (const request of this.takeRequests(client, (r) => r.threadId === threadId && r.turnId === turnId && r.at >= run.createdAt)) {
       if (run.interrupted || run.finishing) this.rejectRequest(client, request.id, request.method, request.params)
       else this.handleRequest(run, request.id, request.method, request.params)
@@ -995,6 +1012,8 @@ export class CodexBridge {
     const threadId = params.threadId as string
     const child = threadId !== root
     if (method === "serverRequest/resolved") {
+      const client = run.handle?.client
+      if (client) this.dropRequests(client, (r) => r.threadId === threadId && r.id === params.requestId, false)
       if (run.approvals.get(params.requestId)?.threadId === threadId) this.withdrawApproval(run, params.requestId, false)
       if (run.pendingTools.get(params.requestId)?.threadId === threadId) this.completeTool(run, params.requestId, undefined, false)
       return
@@ -1035,12 +1054,14 @@ export class CodexBridge {
       for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
       const root = params.turn?.rootTurnId
       if (method === "turn/started" && params.turn?.status !== "completed" && typeof root === "string" && root &&
-          (root === run.turnId || root === run.rootTurnId)) {
+          (root === run.turnId || root === run.rootTurnId) && typeof params.turn?.id === "string") {
+        const turnId = params.turn.id
+        run.ownedChildTurns.add(`${threadId}\0${turnId}`)
         // After the rest of the batch (a replay or the early queue), so the items they refer to are known.
-        const turnId = params.turn?.id
         queueMicrotask(() => this.releaseRequests(run, threadId, turnId))
       }
       if (method === "turn/completed") {
+        run.ownedChildTurns.delete(`${threadId}\0${params.turn?.id}`)
         const client = run.handle?.client
         if (client) this.dropRequests(client, (r) => r.threadId === threadId && r.turnId === params.turn?.id, true)
         for (const key of run.approvalItems.keys()) if (key.startsWith(`${threadId}\0${params.turn?.id}\0`)) run.approvalItems.delete(key)
