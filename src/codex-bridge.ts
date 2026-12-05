@@ -840,8 +840,9 @@ export class CodexBridge {
     run.turnId = turn.id
     const rootTurnId = (turn as { rootTurnId?: unknown }).rootTurnId
     if (typeof rootTurnId === "string" && rootTurnId) run.rootTurnId = rootTurnId
-    run.chatRoots.add(turn.id)
-    if (run.rootTurnId) run.chatRoots.add(run.rootTurnId)
+    // Only a turn that is its own root was started by this chat. A steer can return a running turn
+    // that another thread's send_input started (its root is that thread's): never trusted.
+    if (!run.rootTurnId || run.rootTurnId === turn.id) run.chatRoots.add(turn.id)
     run.started.resolve(true)
     const early = run.early.splice(0)
     for (const { method, params, id } of early) {
