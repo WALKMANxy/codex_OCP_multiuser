@@ -207,6 +207,9 @@ function slimEvent(params: any) {
       : undefined
     return {
       type: raw.type, id: raw.id, command: text(raw.command), server: text(raw.server), tool: text(raw.tool),
+      commandActions: Array.isArray(raw.commandActions)
+        ? raw.commandActions.slice(0, 2).map((action: any) => ({ type: action?.type, command: text(action?.command), name: text(action?.name), path: text(action?.path) }))
+        : undefined,
       text: raw.type === "agentMessage" ? text(raw.text) : undefined, content, changes,
       // Subagent fields (they also route grandchildren).
       status: raw.status, kind: raw.kind, model: text(raw.model), prompt: text(raw.prompt), agentPath: text(raw.agentPath),

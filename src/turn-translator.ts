@@ -29,6 +29,11 @@ function toolCount(n: number): string {
   return n ? ` · ${n} ${n === 1 ? "tool" : "tools"}` : ""
 }
 
+/** The last part of a path (no folders, hosts or shares). */
+function baseName(path: string | undefined): string | undefined {
+  return path?.split(/[\\/]/).filter(Boolean).pop() || undefined
+}
+
 /** A command's program name, without its path, quotes or arguments. */
 function programName(command: string | undefined): string {
   const first = (command ?? "").trim().match(/^"([^"]+)"|^'([^']+)'|^(\S+)/)
@@ -49,8 +54,8 @@ function childAction(item: RecordObj): string | undefined {
       // Only names and paths: arguments can carry secrets no pattern catches.
       const actions = Array.isArray(item.commandActions) ? item.commandActions.filter(isRecord) : []
       const action = actions[0]
-      if (actions.length === 1 && action.type === "read") return `Read: ${asString(action.name) ?? asString(action.path) ?? "file"}`
-      if (actions.length === 1 && action.type === "listFiles") return `List: ${asString(action.path) ?? "."}`
+      if (actions.length === 1 && action.type === "read") return `Read: ${baseName(asString(action.name) ?? asString(action.path)) ?? "file"}`
+      if (actions.length === 1 && action.type === "listFiles") return `List: ${baseName(asString(action.path)) ?? "."}`
       if (actions.length === 1 && action.type === "search") return "Search files"
       return `Bash: ${programName(asString(action?.command) ?? asString(item.command))}`
     }

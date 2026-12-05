@@ -839,7 +839,7 @@ describe("TurnTranslator", () => {
       }
       const wrapped = '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content x --token=abc"'
       expect(action({ command: wrapped, commandActions: [{ type: "read", command: "Get-Content x", name: "x", path: "x" }] })).toBe("Read: x")
-      expect(action({ command: wrapped, commandActions: [{ type: "listFiles", command: "ls src", path: "src" }] })).toBe("List: src")
+      expect(action({ command: wrapped, commandActions: [{ type: "listFiles", command: "ls src", path: "\\\\host\\share\\src" }] })).toBe("List: src")
       expect(action({ command: wrapped, commandActions: [{ type: "unknown", command: "git log --secret=1" }] })).toBe("Bash: git")
       expect(action({ command: wrapped, commandActions: [] })).toBe("Bash: powershell.exe")
       expect(tr.activity[0].label).toBe("count_src")
