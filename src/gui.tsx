@@ -49,6 +49,7 @@ interface Client {
   resetSession: Call<Session, { ok: boolean }>
   compactSession: Call<Session, { ok: boolean }>
   sandboxReadiness: Call<{ profileId: string }, { status: Sandbox }>
+  setupSandbox: Call<{ profileId: string; mode: "elevated" | "unelevated" }, { ok: boolean }>
   getUsage: Call<{ profileId: string; force?: boolean }, Usage>
   getChatDefaults: Call<Record<string, never>, ChatDefaults>
   setChatDefaults: Call<Partial<ChatDefaults>, ChatDefaults>
@@ -117,6 +118,7 @@ const css = `
 .cxm-note { margin: 0; font-size: 12px; color: var(--v2-state-fg-warning, #f59e0b); }
 .cxm-alert { display: flex; gap: 6px; padding: 6px 8px; border-radius: 6px; font-size: 12px;
   background: var(--v2-state-bg-danger, rgba(248,113,113,.1)); color: var(--v2-state-fg-danger, #f87171); }
+.cxm-alert-col { flex-direction: column; align-items: flex-start; }
 .cxm-alert[data-tone="warning"] { background: var(--v2-state-bg-warning, rgba(245,158,11,.1)); color: var(--v2-state-fg-warning, #f59e0b); }
 .cxm-card { display: flex; flex-direction: column; gap: 8px; padding: 8px 9px; border-radius: 7px;
   background: var(--v2-background-bg-base, #161616); border: 0.5px solid var(--v2-border-border-muted, rgba(255,255,255,.08)); }
@@ -440,6 +442,8 @@ export default Plugin.define({
       const mode = (): Mode => chat()?.mode ?? defaults()?.mode ?? "auto"
       const codeMode = () => chat()?.codeMode ?? defaults()?.codeMode ?? true
       const fast = () => chat()?.fast ?? defaults()?.fast ?? false
+      const loadSandbox = (pid: string, dir?: string) =>
+        rpc().sandboxReadiness({ profileId: pid }, opts(dir)).then(({ status }) => sandboxes.get(pid)[1](status), () => {})
 
       createEffect(() => {
         const pid = profileId()
@@ -450,9 +454,31 @@ export default Plugin.define({
           void loadChat(sid, pid, dir)
           void refreshAccount(pid, dir)
           void loadUsage(pid, dir)
-          void rpc().sandboxReadiness({ profileId: pid }, opts(dir)).then(({ status }) => sandboxes.get(pid)[1](status), () => {})
+          void loadSandbox(pid, dir)
         })
       })
+
+      const [sandboxSetup, setSandboxSetup] = createSignal<"elevated" | "unelevated" | null>(null)
+      const [sandboxFailed, setSandboxFailed] = createSignal(false)
+      /** Elevated is Codex's own default (one administrator prompt); unelevated is the fallback without admin rights. */
+      const setupSandbox = async (setupMode: "elevated" | "unelevated") => {
+        const pid = profileId()
+        const dir = directory()
+        if (!pid || sandboxSetup()) return
+        setSandboxSetup(setupMode)
+        setSandboxFailed(false)
+        try {
+          const { ok } = await rpc().setupSandbox({ profileId: pid, mode: setupMode }, opts(dir))
+          if (ok) ctx.toast.show({ title: "Windows sandbox set up", variant: "success" })
+          else setSandboxFailed(true)
+        } catch (err) {
+          setSandboxFailed(true)
+          toastError("Couldn't set up the Windows sandbox", err)
+        } finally {
+          setSandboxSetup(null)
+          await loadSandbox(pid, dir)
+        }
+      }
 
       const run = async (what: string, fn: () => Promise<unknown>) => {
         if (saving()) return
@@ -536,8 +562,24 @@ export default Plugin.define({
           <Show when={profileId()}>{(pid) => <UsageCard profileId={pid()} directory={directory()} />}</Show>
 
           <Show when={sandbox() === "notConfigured" || sandbox() === "updateRequired"}>
-            <div class="cxm-alert" data-tone="warning">
-              {sandbox() === "updateRequired" ? "The Windows sandbox needs an update." : "The Windows sandbox isn't set up yet."} Codex asks to set it up on the next run.
+            <div class="cxm-alert cxm-alert-col" data-tone="warning">
+              <span>
+                {sandbox() === "updateRequired" ? "The Windows sandbox needs an update." : "The Windows sandbox isn't set up yet."} Until then, Auto works like Ask and every command that isn't known to be safe asks first.
+              </span>
+              <Show when={sandboxSetup()}>
+                <span>{sandboxSetup() === "elevated" ? "Setting up... approve the administrator prompt if Windows shows one." : "Setting up without administrator rights..."}</span>
+              </Show>
+              <Show when={sandboxFailed() && !sandboxSetup()}>
+                <span>Setup didn't finish. You can retry, or set up a sandbox that doesn't need administrator rights.</span>
+              </Show>
+              <div class="cxm-actions">
+                <ctx.ui.Button size="small" variant="neutral" busy={sandboxSetup() === "elevated"} disabled={sandboxSetup() !== null}
+                  onClick={() => void setupSandbox("elevated")}>{sandboxFailed() ? "Retry" : "Set up"}</ctx.ui.Button>
+                <Show when={sandboxFailed() || sandboxSetup() === "unelevated"}>
+                  <ctx.ui.Button size="small" variant="neutral" busy={sandboxSetup() === "unelevated"} disabled={sandboxSetup() !== null}
+                    onClick={() => void setupSandbox("unelevated")}>Without admin</ctx.ui.Button>
+                </Show>
+              </div>
             </div>
           </Show>
 
