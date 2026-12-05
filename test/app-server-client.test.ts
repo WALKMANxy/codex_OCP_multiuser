@@ -57,6 +57,30 @@ describe("AppServerClient", () => {
     await client.dispose()
   })
 
+  test("the app-server's PATH steers Codex away from Store PowerShell on Windows only", async () => {
+    const apps = "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps"
+    const sys = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0"
+    const exists = (p: string) => p === `${apps}\\pwsh.exe` || p === `${sys}\\powershell.exe`
+    // The fake binary's path is native to the host, so only the host platform can spawn it.
+    for (const platform of [process.platform]) {
+      const fake = makeFake()
+      let seenPath: string | undefined
+      const client = makeClient(fake, {
+        platform,
+        fileExists: exists,
+        env: { ...fake.env, PATH: `${apps};${sys}` },
+        spawnFn: ((cmd: string, args: readonly string[], opts: any) => {
+          seenPath = opts.env.PATH
+          // The fake server itself runs with the real PATH.
+          return fake.spawnFn(cmd, args as any, { ...opts, env: { ...opts.env, PATH: process.env.PATH } })
+        }) as any,
+      })
+      await client.start()
+      expect(seenPath).toBe(platform === "win32" ? sys : `${apps};${sys}`)
+      await client.dispose()
+    }
+  })
+
   test("refuses a server whose home is not the profile's", async () => {
     const fake = makeFake({ codexHome: "/somewhere/else" })
     const client = makeClient(fake)

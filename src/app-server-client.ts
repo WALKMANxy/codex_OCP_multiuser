@@ -4,6 +4,7 @@ import { realpath } from "node:fs/promises"
 import { resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { buildCodexSpawnEnv, CodexNotFoundError, spawnCodex, type ResolvedCodexBinary } from "./codex-binary.js"
+import { withSandboxShell } from "./windows-shell.js"
 import { redactSecrets, type StreamDebugLog } from "./debug-stream.js"
 import {
   ALLOWED_CLIENT_METHODS,
@@ -55,6 +56,8 @@ export interface AppServerClientOptions {
   readonly platform?: NodeJS.Platform
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
+  /** File probe for picking the sandbox shell on Windows (tests). */
+  readonly fileExists?: (path: string) => boolean
   readonly onNotification?: (method: string, params: any) => void
   /** A request from the server. The handler must answer with respond()/respondError(). */
   readonly onServerRequest?: (id: RequestId, method: string, params: any) => void
@@ -141,7 +144,10 @@ export class AppServerClient {
         args,
         {
           cwd: this.options.cwd,
-          env: buildCodexSpawnEnv(this.options.codexHome, this.options.env ?? process.env),
+          env: withSandboxShell(buildCodexSpawnEnv(this.options.codexHome, this.options.env ?? process.env), {
+            platform: this.options.platform,
+            exists: this.options.fileExists,
+          }),
           stdio: ["pipe", "pipe", "pipe"],
           detached: (this.options.platform ?? process.platform) !== "win32",
         },
