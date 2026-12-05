@@ -101,12 +101,15 @@ export async function runCli(
       } else if (command === "status") {
         const { account, requiresOpenaiAuth } = await auth.status(profile)
         io.out(account ? `Signed in (${account.type})` : requiresOpenaiAuth ? "Sign in required" : "No sign-in required")
+        let usageFailed = false
         if (flags.usage && account) {
           const tracker = new UsageTracker(manager)
           try {
             const summary = await tracker.get(profile, true)
-            if (summary.error) io.err(`Rate limits: ${summary.error}`)
-            else if (!summary.fetchedAt) io.out("Rate limits: no data from Codex yet")
+            if (summary.error) {
+              io.err(`Rate limits: ${summary.error}`)
+              usageFailed = true
+            } else if (!summary.fetchedAt) io.out("Rate limits: no data from Codex yet")
             else {
               if (summary.planType) io.out(`Plan: ${summary.planType}`)
               for (const line of usageLines(summary)) io.out(line)
@@ -116,7 +119,7 @@ export async function runCli(
             tracker.dispose()
           }
         }
-        return !account && requiresOpenaiAuth ? 1 : 0
+        return (!account && requiresOpenaiAuth) || usageFailed ? 1 : 0
       } else if (command === "login") {
         const variable = flags["api-key-env"] as string | undefined
         const apiKey = variable ? paths.env[variable] : undefined

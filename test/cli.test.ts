@@ -50,3 +50,22 @@ test("status --usage prints the tracker's rate limits, free resets shown only", 
     await fixture.dispose()
   }
 })
+
+test("status --usage exits non-zero when the rate-limit read fails", async () => {
+  const { mkdir } = await import("node:fs/promises")
+  const { serverFixture } = await import("./server-fixture.js")
+  const fixture = await serverFixture({
+    handlers: { "account/rateLimits/read": { error: { code: -32000, message: "rate limits unavailable" } } },
+  })
+  const output: string[] = []
+  try {
+    await mkdir(fixture.profile.codexHome)
+    const code = await runCli(["status", "--usage"], { out: (s) => output.push(s), err: (s) => output.push(`ERR ${s}`) },
+      { homeDir: fixture.dir, env: {} }, fixture.serverOptions)
+    expect(code).toBe(1)
+    expect(output[0]).toBe("Signed in (chatgpt)")
+    expect(output[1]).toMatch(/^ERR Rate limits: .*unavailable/)
+  } finally {
+    await fixture.dispose()
+  }
+})
