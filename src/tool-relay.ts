@@ -24,7 +24,11 @@ export function isRelayedTool(name: string) {
 function description(name: string, value?: string): string {
   const base = value?.trim() || `OpenCode tool: ${name}`
   if (name === "subagent" || name === "task") {
-    return `${base}\n\nRuns a real OpenCode subagent. Optional model: "<provider>/<modelID>".`
+    return `${base}\n\nRuns a real OpenCode subagent (it shows in OpenCode's agent list). Optional model: "<provider>/<modelID>".` +
+      "\n\nAssistants and accounts the user names (a Claude, Codex or Antigravity profile such as \"claude1\" or \"work\", " +
+      "Gemini, Antigravity, ...) are OpenCode providers: delegate to them only through this tool, with the exact model reference " +
+      "(look it up with OpenCode's model search first). Never run their command-line tools (claude, codex, agy, ...) yourself: " +
+      "they would bypass OpenCode's sessions and approvals."
   }
   if (name === "question") return `${base}\n\nShows OpenCode's question prompt and returns the user's answer.`
   if (name === "execute") return `${base}\n\nOpenCode Code Mode JavaScript runtime. Use search({ query }) to discover tools.`

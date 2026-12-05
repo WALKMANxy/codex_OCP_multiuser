@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge } from "../src/codex-bridge.js"
 import { mcpQuestions } from "../src/question-bridge.js"
+import { snapshotTools } from "../src/tool-relay.js"
 import { serverFixture } from "./server-fixture.js"
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
@@ -279,4 +280,17 @@ test("in Ask and Plan, state-changing relayed tools wait for a codex.tool grant;
     await bridge.dispose()
     await fixture.dispose()
   }
+})
+
+test("the subagent tool tells Codex to delegate to named assistants through OpenCode, not their CLIs", () => {
+  const { spec, names } = snapshotTools([
+    { type: "function", name: "subagent", description: "Start a subagent.", inputSchema: { type: "object" } },
+    { type: "function", name: "bash", description: "Native shell.", inputSchema: { type: "object" } },
+  ] as any)
+  expect(Object.keys(names)).toEqual(["subagent"])
+  const description = spec?.tools[0]?.description ?? ""
+  expect(description.startsWith("Start a subagent.")).toBe(true)
+  expect(description).toContain("claude1")
+  expect(description).toContain("<provider>/<modelID>")
+  expect(description).toContain("Never run their command-line tools")
 })
