@@ -546,3 +546,32 @@ test("a Codex error notification is redacted and the failed turn does not add a 
     await fixture.dispose()
   }
 })
+
+test("switching to Auto keeps the user's workspace-write settings from their config", async () => {
+  const fixture = await serverFixture({ handlers: {
+    "config/read": { result: { config: { sandbox_workspace_write: {
+      writable_roots: ["C:/extra"], network_access: true, exclude_tmpdir_env_var: true, exclude_slash_tmp: false,
+    } } } },
+  } })
+  let mode: ApprovalMode = "ask"
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, mode }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("one", "u1"))).stream)
+    mode = "auto"
+    await drain((await model.doStream(call("two", "u2"))).stream)
+    await drain((await model.doStream(call("three", "u3"))).stream)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/start").map((message) => message.params.sandboxPolicy)).toEqual([
+      undefined,
+      { type: "workspaceWrite", writableRoots: ["C:/extra"], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: false },
+      undefined,
+    ])
+    expect(log.filter((message) => message.method === "config/read").map((message) => message.params)).toEqual([{ includeLayers: false, cwd: fixture.dir }])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

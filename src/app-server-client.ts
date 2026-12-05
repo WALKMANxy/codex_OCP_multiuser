@@ -373,7 +373,8 @@ export class AppServerClient {
     if (hasId && !msg.method) {
       const entry = this.settle(msg.id as RequestId)
       if (!entry) return
-      if (!entry.method.startsWith("account/")) this.options.debugLog?.line(line)
+      // Account data and the user's full config (MCP headers, env) never reach the debug log.
+      if (!entry.method.startsWith("account/") && entry.method !== "config/read") this.options.debugLog?.line(line)
       if (msg.error) entry.reject(new AppServerError(msg.error.message || `${entry.method} failed`, msg.error.code, msg.error.data))
       else entry.resolve(msg.result)
       return

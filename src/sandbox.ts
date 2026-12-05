@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path"
 import type { AppServerClient } from "./app-server-client.js"
 import type { AskForApproval, SandboxMode } from "./protocol.js"
 import type { ApprovalMode, ProfileInfo } from "./registry.js"
@@ -18,10 +19,20 @@ export function modePolicy(mode: ApprovalMode, sandboxReady = true): { sandbox: 
   return { sandbox: mode === "auto" ? "workspace-write" : "read-only", approvalPolicy: sandboxReady ? "on-request" : "untrusted" }
 }
 
-export function turnSandbox(mode: ApprovalMode) {
+/**
+ * The sandbox policy for a mode switch mid-thread. Auto uses the user's own
+ * `sandbox_workspace_write` settings (from `config/read`), as `sandbox: "workspace-write"` does
+ * at thread start, so switching back to Auto never drops their writable roots or network access.
+ */
+export function turnSandbox(mode: ApprovalMode, workspaceWrite?: unknown) {
   if (mode === "full-access") return { type: "dangerFullAccess" }
   if (mode !== "auto") return { type: "readOnly", networkAccess: false }
-  return { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  const settings = workspaceWrite && typeof workspaceWrite === "object" ? workspaceWrite as Record<string, unknown> : {}
+  const roots = Array.isArray(settings.writable_roots) ? settings.writable_roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : []
+  return {
+    type: "workspaceWrite", writableRoots: roots, networkAccess: settings.network_access === true,
+    excludeTmpdirEnvVar: settings.exclude_tmpdir_env_var === true, excludeSlashTmp: settings.exclude_slash_tmp === true,
+  }
 }
 
 export class WindowsSandbox {

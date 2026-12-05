@@ -641,6 +641,13 @@ export class CodexBridge {
     const previous = handle.settings
     const plan = desired.mode === "plan"
     const updatePlan = plan !== handle.plan || (plan && (desired.model !== previous.model || desired.effort !== previous.effort))
+    const permissionsChanged = desired.mode !== previous.mode || desired.sandboxReady !== previous.sandboxReady
+    // Only on a switch to Auto: a local config read, no model call.
+    const workspaceWrite = permissionsChanged && desired.mode === "auto"
+      ? await client.request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false, cwd: desired.cwd }, { timeoutMs: 5_000 })
+        .then((result) => result?.config?.sandbox_workspace_write, () => undefined)
+      : undefined
+    if (run.interrupted || this.disposed) return this.finish(run)
     const { turn } = await client.request<{ turn: TurnInfo }>("turn/start", {
       threadId: handle.threadId,
       input,
@@ -649,8 +656,8 @@ export class CodexBridge {
       ...(desired.effort === previous.effort || !desired.effort ? {} : { effort: desired.effort }),
       ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
       ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : null }),
-      ...(desired.mode === previous.mode && desired.sandboxReady === previous.sandboxReady ? {} : {
-        sandboxPolicy: turnSandbox(desired.mode), approvalPolicy: modePolicy(desired.mode, desired.sandboxReady).approvalPolicy,
+      ...(!permissionsChanged ? {} : {
+        sandboxPolicy: turnSandbox(desired.mode, workspaceWrite), approvalPolicy: modePolicy(desired.mode, desired.sandboxReady).approvalPolicy,
         approvalsReviewer: "user",
       }),
       ...(updatePlan ? {
