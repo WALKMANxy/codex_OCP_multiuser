@@ -1,0 +1,60 @@
+import { expect, test } from "bun:test"
+import { mkdtemp, mkdir, readdir, rm, symlink } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  DEFAULT_PROFILE_ID,
+  addProfileToRegistry,
+  removeProfileFromRegistry,
+  resolveEffectiveProfiles,
+  resolvePluginDataDir,
+  updateChatDefaults,
+} from "../src/registry.js"
+
+async function fixture(fn: (homeDir: string) => Promise<void>) {
+  const homeDir = await mkdtemp(join(tmpdir(), "codex-registry-"))
+  try {
+    await fn(homeDir)
+  } finally {
+    await rm(homeDir, { recursive: true, force: true })
+  }
+}
+
+test("the built-in onboarding profile is first and does not create its home", () => fixture(async (homeDir) => {
+  await mkdir(join(homeDir, ".codex2"))
+  const { profiles } = await resolveEffectiveProfiles({ homeDir })
+  expect(profiles.map((profile) => profile.id)).toEqual([DEFAULT_PROFILE_ID, "codex2"])
+  expect(await readdir(homeDir)).toEqual([".codex2"])
+  const override = join(homeDir, "shared")
+  expect((await resolveEffectiveProfiles({ homeDir, env: { CODEX_HOME: override } })).profiles[0].codexHome).toBe(override)
+}))
+
+test("concurrent registry mutations preserve both profile additions", () => fixture(async (homeDir) => {
+  await Promise.all([addProfileToRegistry({ homeDir }), addProfileToRegistry({ homeDir })])
+  const { registry, profiles } = await resolveEffectiveProfiles({ homeDir })
+  expect(profiles.map((p) => p.id)).toEqual([DEFAULT_PROFILE_ID, "codex1", "codex2"])
+  expect(registry.profiles.map((p) => p.codexHome)).toEqual(["~/.codex1", "~/.codex2"])
+  await removeProfileFromRegistry({ homeDir, id: "codex1" })
+  expect((await resolveEffectiveProfiles({ homeDir })).profiles.map((p) => p.id)).toEqual([DEFAULT_PROFILE_ID, "codex2"])
+  expect(await readdir(join(homeDir, ".codex1"))).toEqual([])
+  await removeProfileFromRegistry({ homeDir, id: "codex2", deleteHome: true })
+  expect(await readdir(homeDir)).not.toContain(".codex2")
+}))
+
+test("registry and profile guards protect the default home through aliases", () => fixture(async (homeDir) => {
+  const codexHome = join(homeDir, ".codex")
+  const alias = join(homeDir, "alias")
+  await mkdir(codexHome)
+  await symlink(codexHome, alias, "junction")
+  await expect(addProfileToRegistry({ homeDir, id: "work", codexHome: join(alias, "child") })).rejects.toThrow("default Codex home")
+  await expect(addProfileToRegistry({ homeDir, id: "../bad" })).rejects.toThrow("Profile ID")
+  await expect(addProfileToRegistry({ homeDir, id: "codex-default" })).rejects.toThrow("reserved")
+  await expect(removeProfileFromRegistry({ homeDir, id: DEFAULT_PROFILE_ID, deleteHome: true })).rejects.toThrow("can't be removed")
+  await expect(updateChatDefaults({ homeDir, registryPath: join(alias, "registry.json") }, { fast: true })).rejects.toThrow("default Codex home")
+  const registry = await resolveEffectiveProfiles({ homeDir })
+  const data = await resolvePluginDataDir({ homeDir }, DEFAULT_PROFILE_ID)
+  expect(data).toBe(join(registry.registryPath, "..", "codex-multiuser", DEFAULT_PROFILE_ID))
+  await symlink(codexHome, join(data, ".."), "junction")
+  await expect(resolvePluginDataDir({ homeDir }, DEFAULT_PROFILE_ID)).rejects.toThrow("Codex home")
+  expect(await readdir(codexHome)).toEqual([])
+}))

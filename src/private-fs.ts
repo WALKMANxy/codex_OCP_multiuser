@@ -78,7 +78,7 @@ function isInside(parent: string, child: string): boolean {
   return rel === "" || (!!rel && !rel.startsWith("..") && !isAbsolute(rel))
 }
 
-function windowsAccount(): string | null {
+export function windowsAccount(): string | null {
   try {
     // icacls runs without a shell (execFile), so spaces and non-ASCII letters are fine; only
     // characters that can't be in an account name, or would change the grant syntax, are refused.
