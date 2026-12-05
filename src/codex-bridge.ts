@@ -1,27 +1,30 @@
 import { randomUUID } from "node:crypto"
 import type {
   LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3StreamPart,
-  LanguageModelV3Usage, SharedV3ProviderMetadata,
+  LanguageModelV3Usage, LanguageModelV3ToolResultOutput, SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { redactSecrets } from "./debug-stream.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
+import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
 import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, type StoredThread } from "./thread-store.js"
+import { availableTools, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
 import { TurnTranslator } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
+const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 type Controller = ReadableStreamDefaultController<Part>
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode }
 type SessionDetails = { title?: string; cwd?: string }
-type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode }
+type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean }
 export type { ApprovalInput } from "./approvals.js"
 
 function deferred<T>() {
@@ -41,6 +44,7 @@ interface BridgeOptions {
   assertPermission?(input: ApprovalInput): Promise<void>
   cancelPermission?(sessionId: string, approvalId: string): Promise<void>
   onBackgroundError?(error: unknown): void
+  toolTimeoutMs?: number
 }
 
 interface Handle {
@@ -56,7 +60,19 @@ interface Run {
   readonly key: string
   readonly profile: ProfileInfo
   readonly sessionId?: string
-  readonly controller: Controller
+  readonly modelId: string
+  step?: Step
+  readonly pendingTools: Map<RequestId, PendingTool>
+  readonly deliveredTools: Set<string>
+  readonly buffered: Part[]
+  bufferedSize: number
+  tools?: Set<string>
+  toolNames?: Record<string, string>
+  toolFlush?: ReturnType<typeof setTimeout>
+  continuationTimer?: ReturnType<typeof setTimeout>
+  followUp?: { input: UserInput[]; id?: string }
+  cleanEnd?: boolean
+  lateContinuation?: boolean
   readonly started: ReturnType<typeof deferred<boolean>>
   readonly done: ReturnType<typeof deferred<void>>
   readonly steered: Map<string, Promise<boolean>>
@@ -78,8 +94,25 @@ interface Run {
   finishing?: boolean
   interrupted?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
-  cleanupAbort?: () => void
-  cancelled?: boolean
+}
+
+interface Step {
+  owner: Run
+  controller: Controller
+  options: LanguageModelV3CallOptions
+  tools: Set<string>
+  cleanupAbort: () => void
+}
+
+interface PendingTool {
+  threadId: string
+  callId: string
+  toolName: string
+  input: unknown
+  resolve(output: LanguageModelV3ToolResultOutput | undefined): unknown
+  cancel(message: string): unknown
+  timer: ReturnType<typeof setTimeout>
+  emitted?: boolean
 }
 
 function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, reasoning = last?.reasoningOutputTokens): LanguageModelV3Usage {
@@ -114,7 +147,7 @@ function latestInput(options: LanguageModelV3CallOptions): { input: UserInput[];
     }
   }
   const metadataId = user?.providerOptions?.codexMultiuser?.messageId
-  return { input, id: options.headers?.["x-opencode-user-message-id"] ?? (typeof metadataId === "string" ? metadataId : undefined) }
+  return { input, id: typeof metadataId === "string" ? metadataId : options.headers?.["x-opencode-user-message-id"] }
 }
 
 function steerFallback(error: unknown): boolean {
@@ -136,6 +169,7 @@ function marker(profileId: string): SharedV3ProviderMetadata {
 export class CodexBridge {
   private readonly threads: ThreadStore
   private readonly active = new Map<string, Run>()
+  private readonly continuations = new Map<string, Run>()
   private readonly handles = new Map<string, Handle>()
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
   private readonly steeredMessages = new Map<string, Set<string>>()
@@ -156,11 +190,11 @@ export class CodexBridge {
           client.respond(id, { decision: { denied: { rejection: "Use a Codex v2 thread for OpenCode approvals." } } })
           return true
         }
-        if (!isApproval(method)) return false
+        if (!isApproval(method) && method !== "item/tool/call") return false
         const run = this.routes.get(client)?.get(params?.threadId)
-        if (!run || run.interrupted || run.finishing) client.respond(id, approvalReply(method, record(params) ?? {}, "cancel"))
+        if (!run || run.interrupted || run.finishing) this.rejectRequest(client, id, method, params)
         else if (!run.turnId) run.early.push({ method, params, id })
-        else this.approve(run, id, method, params)
+        else this.handleRequest(run, id, method, params)
         return true
       },
       exit: (_, client) => {
@@ -220,33 +254,238 @@ export class CodexBridge {
     const kind = options.headers?.["x-opencode-request-kind"]
     const sessionId = !generate && kind !== "generate" ? options.headers?.["x-opencode-session-id"] : undefined
     const key = this.key(profile.id, sessionId || randomUUID())
-    let run: Run
+    const waiting = this.continuations.get(key)
+    if (waiting && !waiting.step) {
+      const { results, following } = resultFromPrompt(options.prompt, waiting.deliveredTools)
+      const continuation = results.size || options.prompt.some((message) => message.role === "assistant" &&
+        message.content.some((part) => part.type === "tool-call" && waiting.deliveredTools.has(part.toolCallId)))
+      if (continuation) return this.continueToolStep(waiting, options, results, following)
+    }
+    let step: Step
     const stream = new ReadableStream<Part>({
       start: (controller) => {
-        run = {
-          key, profile, sessionId, controller, started: deferred<boolean>(), done: deferred<void>(),
-          early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(),
-          agent: options.headers?.["x-opencode-agent"] || undefined,
-        }
-        const onAbort = () => this.interrupt(run)
-        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
-        run.cleanupAbort = () => options.abortSignal?.removeEventListener("abort", onAbort)
+        const run = this.newRun(key, profile, modelId, sessionId, options)
+        step = this.attach(run, controller, options)
         run.interrupted = options.abortSignal?.aborted
-        controller.enqueue({ type: "stream-start", warnings: [] })
-        void this.execute(run, modelId, options).catch((error) => this.finish(run, undefined, error))
+        void this.execute(run, options).catch((error) => this.finish(run, undefined, error))
       },
-      cancel: () => {
-        run.cancelled = true
-        this.interrupt(run)
-      },
+      cancel: () => this.cancelStep(step),
     })
     return { stream }
   }
 
-  private async execute(run: Run, modelId: string, options: LanguageModelV3CallOptions): Promise<void> {
+  private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
+    return {
+      key, profile, modelId, sessionId, started: deferred<boolean>(), done: deferred<void>(),
+      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(),
+      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
+      agent: options.headers?.["x-opencode-agent"] || undefined,
+    }
+  }
+
+  private attach(run: Run, controller: Controller, options: LanguageModelV3CallOptions): Step {
+    const tools = availableTools(options)
+    const stop = () => this.interrupt(step.owner)
+    const step: Step = { owner: run, controller, options, tools, cleanupAbort: () => options.abortSignal?.removeEventListener("abort", stop) }
+    options.abortSignal?.addEventListener("abort", stop, { once: true })
+    run.step = step
+    run.tools = tools
+    controller.enqueue({ type: "stream-start", warnings: [] })
+    return step
+  }
+
+  private closeStep(run: Run) {
+    const step = run.step
+    if (!step) return
+    step.cleanupAbort()
+    run.step = undefined
+    step.controller.close()
+  }
+
+  private cancelStep(step: Step) {
+    const run = step.owner
+    if (run.step !== step) return
+    step.cleanupAbort()
+    run.step = undefined
+    this.interrupt(run)
+  }
+
+  private continueToolStep(
+    run: Run, options: LanguageModelV3CallOptions, results: Map<string, LanguageModelV3ToolResultOutput>,
+    following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
+  ) {
+    let step: Step
+    const stream = new ReadableStream<Part>({
+      start: (controller) => {
+        this.clearContinuation(run)
+        const delivered = new Set(run.deliveredTools)
+        run.deliveredTools.clear()
+        step = this.attach(run, controller, options)
+        const late = run.cleanEnd ? this.followingInput(run, options, following) : []
+        if (late.length) run.followUp = this.mergeFollowUps(late)
+        for (const part of run.buffered.splice(0)) {
+          if (!run.followUp || part.type !== "finish") controller.enqueue(part)
+        }
+        run.bufferedSize = 0
+        if (run.finishing) {
+          run.lateContinuation = true
+          void run.done.promise.then(() => {
+            if (run.step && run.followUp && !options.abortSignal?.aborted) this.forward(run, run.followUp)
+            else this.closeStep(run)
+          })
+          return
+        }
+        if (options.abortSignal?.aborted) this.interrupt(run)
+        void this.returnToolResults(run, options, delivered, results, following).catch((error) => {
+          this.options.onBackgroundError?.(error)
+          this.emit(run, { type: "error", error })
+          this.interrupt(run)
+        })
+      },
+      cancel: () => this.cancelStep(step),
+    })
+    return { stream }
+  }
+
+  private async returnToolResults(
+    run: Run, options: LanguageModelV3CallOptions, delivered: ReadonlySet<string>,
+    results: ReadonlyMap<string, LanguageModelV3ToolResultOutput>,
+    following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
+  ) {
+    const queued: { input: UserInput[]; id?: string }[] = []
+    for (const { input, id } of this.followingInput(run, options, following)) {
+      if (run.interrupted || run.finishing) break
+      if (!await this.steerRun(run, input, id)) queued.push({ input, id })
+    }
+    if (queued.length) run.followUp = this.mergeFollowUps(queued)
+    for (const [id, call] of run.pendingTools) {
+      if (delivered.has(call.callId)) this.completeTool(run, id, call.resolve(results.get(call.callId)))
+    }
+    this.scheduleToolFlush(run)
+  }
+
+  private followingInput(
+    run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
+  ) {
+    return following.flatMap((message, index) => {
+      const { input, id } = latestInput({
+        ...options,
+        headers: index === following.length - 1 ? options.headers : undefined,
+        prompt: [message],
+      })
+      if (!input.length || (id && (run.userMessageId === id || this.steeredMessages.get(run.key)?.has(id)))) return []
+      return [{ input, id }]
+    })
+  }
+
+  private mergeFollowUps(messages: { input: UserInput[]; id?: string }[]) {
+    return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id }
+  }
+
+  private forward(run: Run, followUp: { input: UserInput[]; id?: string }) {
+    const step = run.step
+    if (!step) return
+    const next = this.newRun(run.key, run.profile, run.modelId, run.sessionId, step.options)
+    run.step = undefined
+    step.owner = next
+    next.step = step
+    next.tools = step.tools
+    next.usage = run.usage
+    next.outputTokens = run.outputTokens
+    next.reasoningTokens = run.reasoningTokens
+    next.interrupted = step.options.abortSignal?.aborted
+    void this.execute(next, step.options, followUp).catch((error) => this.finish(next, undefined, error))
+  }
+
+  private rejectRequest(client: AppServerClient, id: RequestId, method: string, params: unknown) {
+    if (isApproval(method)) client.respond(id, approvalReply(method, record(params) ?? {}, "cancel"))
+    else client.respond(id, toolFailure(TOOL_UNAVAILABLE))
+  }
+
+  private handleRequest(run: Run, id: RequestId, method: string, raw: unknown) {
+    if (isApproval(method)) {
+      this.approve(run, id, method, raw)
+      return
+    }
+    const params = record(raw)
+    const client = run.handle?.client
+    if (!client || !params || run.pendingTools.has(id)) return
+    const name = typeof params.tool === "string" && run.toolNames && Object.hasOwn(run.toolNames, params.tool)
+      ? run.toolNames[params.tool] : undefined
+    const threadId = typeof params.threadId === "string" ? params.threadId : ""
+    const expected = threadId === run.handle?.threadId ? run.turnId : run.children.get(threadId)
+    if (params.namespace !== TOOL_NAMESPACE || !expected || params.turnId !== expected || !name ||
+        typeof params.callId !== "string" || !params.callId || !run.tools?.has(name) || !run.sessionId ||
+        run.deliveredTools.has(params.callId) || [...run.pendingTools.values()].some((call) => call.callId === params.callId)) {
+      client.respond(id, toolFailure(TOOL_UNAVAILABLE))
+      return
+    }
+    this.enqueueTool(run, id, {
+      threadId, callId: params.callId, toolName: name, input: params.arguments ?? {},
+      resolve: toolResponse, cancel: toolFailure,
+    })
+  }
+
+  private enqueueTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer">) {
+    const timer = setTimeout(() => this.completeTool(run, id, call.cancel("The OpenCode tool timed out.")),
+      this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
+    timer.unref?.()
+    run.pendingTools.set(id, { ...call, timer })
+    this.scheduleToolFlush(run)
+  }
+
+  private completeTool(run: Run, id: RequestId, reply: unknown, respond = true) {
+    const call = run.pendingTools.get(id)
+    if (!call) return
+    clearTimeout(call.timer)
+    run.pendingTools.delete(id)
+    if (respond) run.handle?.client.respond(id, reply)
+  }
+
+  private scheduleToolFlush(run: Run) {
+    if (run.toolFlush || !run.step || run.finishing || run.interrupted || !run.pendingTools.size) return
+    run.toolFlush = setTimeout(() => {
+      run.toolFlush = undefined
+      if (!run.step || run.finishing || run.interrupted) return
+      const toEmit: PendingTool[] = []
+      for (const [id, call] of run.pendingTools) {
+        if (call.emitted) continue
+        if (run.step.tools.has(call.toolName)) toEmit.push(call)
+        else this.completeTool(run, id, call.cancel(TOOL_UNAVAILABLE))
+      }
+      if (!toEmit.length) return
+      for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+      for (const call of toEmit) {
+        call.emitted = true
+        run.deliveredTools.add(call.callId)
+        const input = JSON.stringify(call.input)
+        this.emit(run, { type: "tool-input-start", id: call.callId, toolName: call.toolName })
+        this.emit(run, { type: "tool-input-delta", id: call.callId, delta: input })
+        this.emit(run, { type: "tool-input-end", id: call.callId })
+        this.emit(run, { type: "tool-call", toolCallId: call.callId, toolName: call.toolName, input })
+      }
+      this.emit(run, {
+        type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
+        usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+      })
+      run.usage = undefined
+      run.outputTokens = undefined
+      run.reasoningTokens = undefined
+      this.continuations.set(run.key, run)
+      this.closeStep(run)
+    }, 20)
+    run.toolFlush.unref?.()
+  }
+
+  private clearContinuation(run: Run) {
+    if (this.continuations.get(run.key) === run) this.continuations.delete(run.key)
+    clearTimeout(run.continuationTimer)
+  }
+
+  private async execute(run: Run, options: LanguageModelV3CallOptions, override?: { input: UserInput[]; id?: string }): Promise<void> {
     if (this.disposed) throw new Error("Codex bridge has stopped")
     const kind = options.headers?.["x-opencode-request-kind"]
-    const { input, id } = latestInput(options)
+    const { input, id } = override ?? latestInput(options)
     run.userMessageId = id
     if (kind === "title" || kind === "compaction") {
       const text = input.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
@@ -278,7 +517,7 @@ export class CodexBridge {
     this.active.set(run.key, run)
     const prepared = async () => {
       try {
-        await this.prepare(run, modelId, options, input)
+        await this.prepare(run, run.modelId, options, input)
       } catch (error) {
         if (heldThread(error)) {
           this.localText(run, "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread.")
@@ -311,7 +550,7 @@ export class CodexBridge {
     const { client } = run.lease
     if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
-    const handle = await this.resolveThread(run, client, desired)
+    const handle = await this.resolveThread(run, client, desired, settings.codeMode === true, options)
     run.handle = handle
     clearTimeout(handle.idle)
     if (run.interrupted || this.disposed) return this.finish(run)
@@ -349,17 +588,18 @@ export class CodexBridge {
     run.started.resolve(true)
     const early = run.early.splice(0)
     for (const { method, params, id } of early) {
-      if (id !== undefined && isApproval(method)) {
-        if (run.finishing || run.interrupted) client.respond(id, approvalReply(method, record(params) ?? {}, "cancel"))
-        else this.approve(run, id, method, params)
+      if (id !== undefined) {
+        if (run.finishing || run.interrupted) this.rejectRequest(client, id, method, params)
+        else this.handleRequest(run, id, method, params)
       } else if (!run.finishing) this.notification(run, method, params)
     }
     if (!run.finishing && turn.status !== "inProgress") void this.finish(run, turn)
     if (run.interrupted && !run.finishing) this.sendInterrupt(run)
   }
 
-  private async resolveThread(run: Run, client: AppServerClient, desired: TurnSettings): Promise<Handle> {
+  private async resolveThread(run: Run, client: AppServerClient, desired: TurnSettings, codeMode: boolean, options: LanguageModelV3CallOptions): Promise<Handle> {
     const existing = this.handles.get(run.key)
+    run.toolNames = run.stored?.toolNames
     if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
     const settings = {
       model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode),
@@ -378,10 +618,14 @@ export class CodexBridge {
         this.localText(run, "Continued in Codex since your last message; Codex has that context.", "reasoning")
       }
     } else {
-      response = await client.request("thread/start", { ...settings, ephemeral: !run.sessionId })
+      const tools = run.sessionId && codeMode ? snapshotTools(options.tools) : undefined
+      response = await client.request("thread/start", {
+        ...settings, ephemeral: !run.sessionId, ...(tools?.spec ? { dynamicTools: [tools.spec] } : {}),
+      })
       if (!response.thread?.id) throw new Error("Codex did not return a thread ID")
       if (run.sessionId) {
-        run.stored = { threadId: response.thread.id }
+        run.toolNames = tools?.names
+        run.stored = { threadId: response.thread.id, codeMode, ...(tools ? { toolNames: tools.names } : {}) }
         await this.threads.set(run.profile.id, run.sessionId, run.stored)
       }
     }
@@ -398,6 +642,7 @@ export class CodexBridge {
     const child = threadId !== root
     if (method === "serverRequest/resolved") {
       if (run.approvals.get(params.requestId)?.threadId === threadId) this.withdrawApproval(run, params.requestId, false)
+      if (run.pendingTools.get(params.requestId)?.threadId === threadId) this.completeTool(run, params.requestId, undefined, false)
       return
     }
     const turnId = params.turnId ?? params.turn?.id
@@ -423,6 +668,7 @@ export class CodexBridge {
     if (child) {
       if (method === "turn/completed") {
         for (const [id, pending] of run.approvals) if (pending.threadId === threadId) this.withdrawApproval(run, id, true)
+        for (const [id, pending] of run.pendingTools) if (pending.threadId === threadId) this.completeTool(run, id, pending.cancel("The Codex child turn ended."))
       }
       return
     }
@@ -436,7 +682,7 @@ export class CodexBridge {
       if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
-    } else {
+    } else if (params.item?.type !== "dynamicToolCall" || params.item.namespace !== TOOL_NAMESPACE) {
       for (const part of run.translator?.handle(method, params) ?? []) this.emit(run, part)
     }
   }
@@ -459,10 +705,10 @@ export class CodexBridge {
     const approvalId = randomUUID()
     const pending = { approvalId, threadId, method, params }
     run.approvals.set(id, pending)
-    const answer = (decision: Decision) => {
+    const answer = (decision: Decision, reply: unknown = approvalReply(method, params, decision)) => {
       if (run.approvals.get(id) !== pending) return
       run.approvals.delete(id)
-      client.respond(id, approvalReply(method, params, decision))
+      client.respond(id, reply)
     }
     void (async () => {
       for (const { action, resources, save: canSave } of approval.requirements) {
@@ -475,6 +721,26 @@ export class CodexBridge {
           metadata: { ...approval.metadata, codexApprovalId: approvalId },
           source: { type: "tool", messageID: `codex-approval-${source}`, id: source },
         })
+      }
+      if (run.approvals.get(id) !== pending) return
+      if (method === "item/tool/requestUserInput" || method === "mcpServer/elicitation/request") {
+        const question = method === "item/tool/requestUserInput" ? nativeQuestions(params.questions)
+          : params.mode === "form" || params.mode === "openai/form" || params.mode === "openaiForm" ? mcpQuestions(params.requestedSchema)
+          : undefined
+        if (question && run.tools?.has("question")) {
+          run.approvals.delete(id)
+          this.enqueueTool(run, id, {
+            threadId, callId: `codex-question-${randomUUID()}`, toolName: "question", input: { questions: question.questions },
+            resolve: question.reply, cancel: () => approvalReply(method, params, "cancel"),
+          })
+          return
+        }
+        if (method === "mcpServer/elicitation/request") {
+          if (params.mode !== "url" || typeof params.url !== "string" || !/^https:\/\//i.test(params.url)) {
+            answer("decline")
+            return
+          }
+        }
       }
       answer("accept")
     })().catch((error: unknown) => {
@@ -500,12 +766,26 @@ export class CodexBridge {
   }
 
   private emit(run: Run, part: Part) {
-    if (run.cancelled) return
+    const push = (value: Part) => {
+      if (run.step) {
+        run.step.controller.enqueue(value)
+      } else if (run.deliveredTools.size > 0) {
+        const terminal = value.type === "finish" || value.type === "error"
+        const size = JSON.stringify(value).length
+        if (terminal || run.bufferedSize + size <= MAX_BUFFERED_TOOL_STEP) {
+          run.buffered.push(value)
+          run.bufferedSize += size
+        } else if (!run.interrupted && !run.finishing) {
+          run.buffered.push({ type: "error", error: new Error("Buffered Codex output exceeded the tool-step limit") })
+          this.interrupt(run)
+        }
+      }
+    }
     if ("providerMetadata" in part || !["error", "raw", "response-metadata", "stream-start"].includes(part.type)) {
       const metadata = "providerMetadata" in part ? part.providerMetadata : undefined
       const own = metadata?.[run.profile.id]
-      run.controller.enqueue({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, codexMultiuser: true } } } as Part)
-    } else run.controller.enqueue(part)
+      push({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, codexMultiuser: true } } } as Part)
+    } else push(part)
   }
 
   private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
@@ -518,19 +798,20 @@ export class CodexBridge {
   private async finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     if (run.finishing) return
     run.finishing = true
+    run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
+    const next = run.cleanEnd && run.followUp
     run.started.resolve(false)
-    run.cleanupAbort?.()
     clearTimeout(run.interruptTimer)
+    clearTimeout(run.toolFlush)
     const handle = run.handle
     if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
     if (handle) for (const id of run.children.keys()) this.routes.get(handle.client)?.delete(id)
     for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     for (const request of run.early.splice(0)) {
-      if (request.id !== undefined && isApproval(request.method)) {
-        handle?.client.respond(request.id, approvalReply(request.method, record(request.params) ?? {}, "cancel"))
-      }
+      if (request.id !== undefined && handle) this.rejectRequest(handle.client, request.id, request.method, request.params)
     }
-    if (!run.cancelled) {
+    for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn ended."))
+    if (run.step || run.deliveredTools.size) {
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       const info = turn?.error?.codexErrorInfo
       if (info === "unauthorized") this.options.unauthorized?.(run.profile)
@@ -538,7 +819,7 @@ export class CodexBridge {
         const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
         this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
       }
-      this.emit(run, {
+      if (!next) this.emit(run, {
         type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
         finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
       })
@@ -546,7 +827,7 @@ export class CodexBridge {
     try {
       if (run.sessionId && run.stored && turn?.id && handle) {
         await this.threads.set(run.profile.id, run.sessionId, {
-          threadId: run.stored.threadId, lastTurnId: turn.id, lastUserMessageId: run.userMessageId,
+          ...run.stored, lastTurnId: turn.id, lastUserMessageId: run.userMessageId,
         })
         if (!run.stored.lastTurnId && run.title && turn.status === "completed" && !handle.client.closed) {
           await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
@@ -568,7 +849,14 @@ export class CodexBridge {
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
       run.lease?.release()
-      if (!run.cancelled) run.controller.close()
+      if (!run.lateContinuation) {
+        if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
+        else if (run.step) this.closeStep(run)
+      }
+      if (this.continuations.get(run.key) === run) {
+        run.continuationTimer = setTimeout(() => this.clearContinuation(run), this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
+        run.continuationTimer.unref?.()
+      }
       run.done.resolve()
     }
   }
@@ -611,6 +899,7 @@ export class CodexBridge {
   private interrupt(run: Run) {
     if (run.interrupted || run.finishing) return
     run.interrupted = true
+    for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn was interrupted."))
     for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     if (run.turnId) this.sendInterrupt(run)
   }
@@ -627,6 +916,20 @@ export class CodexBridge {
 
   interruptSession(sessionId: string) {
     for (const run of this.active.values()) if (run.sessionId === sessionId) this.interrupt(run)
+  }
+
+  abandonToolStep(sessionId: string) {
+    for (const run of this.continuations.values()) {
+      if (run.sessionId !== sessionId || run.step) continue
+      this.clearContinuation(run)
+      run.deliveredTools.clear()
+      this.interrupt(run)
+    }
+  }
+
+  async threadCodeMode(profileId: string, sessionId: string): Promise<boolean | undefined> {
+    const stored = await this.threads.get(profileId, sessionId)
+    return stored && !!stored.codeMode
   }
 
   async settleProfile(profileId: string): Promise<void> {
@@ -649,6 +952,8 @@ export class CodexBridge {
       await this.unsubscribeThread(handle)
     }
     this.steeredMessages.delete(key)
+    const continuation = this.continuations.get(key)
+    if (continuation) this.clearContinuation(continuation)
     if (!await this.threads.get(profileId, sessionId)) return
     await this.threads.claim(profileId, sessionId, () => this.threads.set(profileId, sessionId, undefined))
   }
@@ -657,6 +962,7 @@ export class CodexBridge {
     this.disposed = true
     for (const handle of this.handles.values()) clearTimeout(handle.idle)
     this.handles.clear()
+    for (const run of this.continuations.values()) this.clearContinuation(run)
     for (const run of this.active.values()) this.interrupt(run)
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))

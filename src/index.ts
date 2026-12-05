@@ -16,6 +16,7 @@ import {
 import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
+import { isRelayedTool } from "./tool-relay.js"
 
 type ProfileInput = { profileId: string }
 type SessionInput = ProfileInput & { sessionID: string }
@@ -79,7 +80,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
       const selected = sessionID ? await settings.get(profile.id, sessionID, defaults, true, agent) : { ...defaults, mode: "ask" as const }
       const mode = selected.mode === "auto" && await sandbox.readiness(profile).catch(() => "unknown") !== "ready" ? "ask" : selected.mode
-      return { ...catalog.selection(profile, model, effort, selected.fast), mode }
+      return { ...catalog.selection(profile, model, effort, selected.fast), mode, codeMode: selected.codeMode }
     },
     session: async (sessionID) => {
       const session = await ctx.session.get({ sessionID })
@@ -107,6 +108,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const warmCatalog = (profile: ProfileInfo) => background(stat(profile.codexHome).then(async (info) => {
     if (info.isDirectory() && !stopping && available(profile.id)?.codexHome === profile.codexHome) await catalog.refresh(profile)
   }))
+  const chatState = async (profileId: string, sessionID: string, agent?: string) => {
+    const chosen = await settings.get(profileId, sessionID, defaults, false, agent)
+    const activeCodeMode = await bridge.threadCodeMode(profileId, sessionID)
+    return { ...chosen, ...(activeCodeMode === undefined ? {} : { activeCodeMode, resetRequired: activeCodeMode !== chosen.codeMode }) }
+  }
   const refreshProfiles = () => {
     const pending = reconcile.then(async () => {
       if (stopping) return
@@ -206,7 +212,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         }
       } else latestUser.delete(input.sessionID)
       input.system = []
-      input.tools = {}
+      input.tools = Object.fromEntries(Object.entries(input.tools ?? {}).filter(([name]) => isRelayedTool(name)))
     }))
     registrations.push(await ctx.session.hook("model.request", (input) => {
       if (!available(input.model.providerID)) return
@@ -296,7 +302,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       chatState: async (input) => {
         const { profileId, sessionID } = input as SessionInput
         profileFor(profileId)
-        return settings.get(profileId, sessionID, defaults, false, (await ctx.session.get({ sessionID })).agent)
+        return chatState(profileId, sessionID, (await ctx.session.get({ sessionID })).agent)
       },
       setMode: async (input) => {
         const { profileId, sessionID, mode } = input as SessionInput & { mode: ApprovalMode }
@@ -304,7 +310,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         const session = await ctx.session.get({ sessionID })
         await settings.set(profileId, sessionID, { modeOverride: mode })
         defaults = await updateChatDefaults(paths, { mode }, { onlyIfRemember: true })
-        return settings.get(profileId, sessionID, defaults, false, session.agent)
+        return chatState(profileId, sessionID, session.agent)
+      },
+      setCodeMode: async (input) => {
+        const { profileId, sessionID, codeMode } = input as SessionInput & { codeMode: boolean }
+        profileFor(profileId)
+        const session = await ctx.session.get({ sessionID })
+        await settings.set(profileId, sessionID, { codeMode })
+        defaults = await updateChatDefaults(paths, { codeMode }, { onlyIfRemember: true })
+        return chatState(profileId, sessionID, session.agent)
       },
       sandboxReadiness: async (input) => {
         const { profileId } = input as ProfileInput
@@ -336,7 +350,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       for await (const event of ctx.event.subscribe({
         types: [
           "session.inbox.enqueued", "session.inbox.cancelled", "session.inbox.delivery.changed",
-          "session.execution.interrupted", "session.execution.failed", "session.deleted", "permission.asked",
+          "session.execution.interrupted", "session.execution.failed", "session.execution.succeeded", "session.deleted", "permission.asked",
         ],
         signal: controller.signal,
       })) {
@@ -366,7 +380,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
             background(bridge.forget(profile.id, sessionID))
             background(settings.forget(profile.id, sessionID))
           }
-        } else bridge.interruptSession(sessionID)
+        } else if (event.type === "session.execution.succeeded") bridge.abandonToolStep(sessionID)
+        else bridge.interruptSession(sessionID)
       }
     })())
     return cleanup

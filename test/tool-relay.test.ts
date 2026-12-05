@@ -1,0 +1,181 @@
+import { expect, test } from "bun:test"
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { CodexBridge } from "../src/codex-bridge.js"
+import { serverFixture } from "./server-fixture.js"
+
+const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
+  type: "function", name, inputSchema: { type: "object" },
+}))
+const call = (id: string, text: string): LanguageModelV3CallOptions => ({
+  headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id },
+  prompt: [{ role: "user", content: [{ type: "text", text }] }],
+  tools,
+})
+const request = (tool = "execute", callId = "tool-1", background = false) => ({
+  request: { method: "item/tool/call", background, params: { threadId: "$THREAD", turnId: "$TURN", callId, namespace: "opencode", tool, arguments: { code: "return 1" } } },
+})
+const delta = (text: string) => ({
+  notify: { method: "item/agentMessage/delta", params: { threadId: "$THREAD", turnId: "$TURN", itemId: "reply", delta: text } },
+})
+const resume = (initial: LanguageModelV3CallOptions, id: string, text = "tool output", error = false): LanguageModelV3CallOptions => ({
+  ...initial,
+  prompt: [
+    ...initial.prompt,
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "execute", input: {} }] },
+    { role: "tool", content: [
+      { type: "tool-result", toolCallId: id, toolName: "execute", output: { type: error ? "error-text" : "text", value: text } },
+    ] },
+  ],
+})
+
+async function drain(stream: ReadableStream<LanguageModelV3StreamPart>) {
+  const parts: LanguageModelV3StreamPart[] = []
+  for await (const part of stream) parts.push(part)
+  return parts
+}
+
+test("dynamic tools use real OpenCode tool calls and continue a single Codex turn across several steps", async () => {
+  const fixture = await serverFixture({ turns: [[request(), request("mcp_example", "tool-2"), delta("finished"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "Run a tool")
+    const first = await drain((await model.doStream(initial)).stream)
+    expect(first.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "execute", toolCallId: "tool-1", input: '{"code":"return 1"}' })
+    expect(first.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+    const secondOptions = resume(initial, "tool-1", "first result")
+    const second = await drain((await model.doStream(secondOptions)).stream)
+    expect(second.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "mcp.example", toolCallId: "tool-2" })
+    const third = await drain((await model.doStream(resume(secondOptions, "tool-2", "denied", true))).stream)
+    expect(third.find((part) => part.type === "text-delta")).toMatchObject({ delta: "finished" })
+    const log = await fixture.log()
+    const dynamic = log.find((message) => message.method === "thread/start")?.params.dynamicTools
+    expect(dynamic[0].name).toBe("opencode")
+    expect(dynamic[0].tools.map((tool: { name: string }) => tool.name)).toEqual(["execute", "mcp_example", "question"])
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+    expect(log.filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([
+      { success: true, contentItems: [{ type: "inputText", text: "first result" }] },
+      { success: false, contentItems: [{ type: "inputText", text: "denied" }] },
+    ])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("mode toggle preserves the thread's registered tools until reset; step limit rejects calls without dispatch", async () => {
+  const fixture = await serverFixture({ turns: [
+    [request(), { complete: "completed" }],
+    [request(), { complete: "completed" }],
+    [request(), { complete: "completed" }],
+  ] })
+  let codeMode = true
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const first = call("u1", "one")
+    await drain((await model.doStream(first)).stream)
+    await drain((await model.doStream(resume(first, "tool-1"))).stream)
+    codeMode = false
+    expect(await bridge.threadCodeMode(fixture.profile.id, "chat")).toBe(true)
+    const second = { ...call("u2", "two"), toolChoice: { type: "none" as const } }
+    expect((await drain((await model.doStream(second)).stream)).some((part) => part.type === "tool-call")).toBe(false)
+    await bridge.forget(fixture.profile.id, "chat")
+    const third = await drain((await model.doStream(call("u3", "three"))).stream)
+    expect(third.some((part) => part.type === "tool-call")).toBe(false)
+    expect(await bridge.threadCodeMode(fixture.profile.id, "chat")).toBe(false)
+    const setups = (await fixture.log()).filter((message) => message.method === "thread/start")
+    expect(setups[0].params.dynamicTools).toBeDefined()
+    expect(setups[1].params.dynamicTools).toBeUndefined()
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("Codex native questions use OpenCode's question tool even with dynamic discovery off", async () => {
+  const fixture = await serverFixture({ turns: [[
+    { request: { method: "item/tool/requestUserInput", params: {
+      threadId: "$THREAD", turnId: "$TURN", itemId: "questions",
+      questions: [{ id: "color", header: "Color", question: "Pick a color", isOther: false, isSecret: false, options: [{ label: "Blue", description: "" }] }],
+    } } },
+    delta("thank you"), { complete: "completed" },
+  ]] })
+  const actions: string[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => { actions.push(input.action) },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "Ask a question")
+    const first = await drain((await model.doStream(initial)).stream)
+    const tool = first.find((part) => part.type === "tool-call")
+    if (!tool || tool.type !== "tool-call") throw new Error("Missing question tool call")
+    expect(tool.toolName).toBe("question")
+    await drain((await model.doStream(resume(initial, tool.toolCallId,
+      'User has answered your questions: "Pick a color"="Blue". You can now continue with the user\'s answers in mind.'))).stream)
+    expect(actions).toEqual(["codex.question"])
+    expect((await fixture.log()).find((message) => message.result?.answers)?.result.answers).toEqual({ color: { answers: ["Blue"] } })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a tool timeout settles the server request; a late continuation receives buffered final output", async () => {
+  const fixture = await serverFixture({ turns: [[request(), delta("after timeout"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+    toolTimeoutMs: 120,
+  })
+  const ended = Promise.withResolvers<void>()
+  fixture.manager.subscribe({
+    notification: (_, __, method) => { if (method === "turn/completed") ended.resolve() },
+  })
+  try {
+    const initial = call("u1", "use tool")
+    const model = bridge.model(fixture.profile, "gpt-test")
+    expect((await drain((await model.doStream(initial)).stream)).at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+    await ended.promise
+    const final = await drain((await model.doStream(resume(initial, "tool-1"))).stream)
+    expect(final.find((part) => part.type === "text-delta")).toMatchObject({ delta: "after timeout" })
+    const responses = (await fixture.log()).filter((message) => message.result?.contentItems)
+    expect(responses.map((message) => message.result)).toEqual([
+      { success: false, contentItems: [{ type: "inputText", text: "The OpenCode tool timed out." }] },
+    ])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("input admitted at a tool boundary falls back to one follow-up when Codex refuses steering", async () => {
+  const fixture = await serverFixture({
+    handlers: { "turn/steer": { error: { code: -32600, message: "Invalid request", data: { activeTurnNotSteerable: {} } } } },
+    turns: [[request(), delta("original"), { complete: "completed" }], [delta("follow-up"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+  })
+  try {
+    const initial = call("u1", "use tool")
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(initial)).stream)
+    const next = resume(initial, "tool-1")
+    next.headers = { ...next.headers, "x-opencode-user-message-id": "u2" }
+    next.prompt.push({ role: "user", content: [{ type: "text", text: "follow up" }] })
+    const final = await drain((await model.doStream(next)).stream)
+    expect(final.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["original", "follow-up"])
+    expect(final.filter((part) => part.type === "finish")).toHaveLength(1)
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+    expect(turns.map((message) => [message.params.threadId, message.params.clientUserMessageId])).toEqual([["thread-1", "u1"], ["thread-1", "u2"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

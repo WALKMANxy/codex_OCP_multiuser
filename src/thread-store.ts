@@ -7,6 +7,8 @@ export interface StoredThread {
   threadId: string
   lastTurnId?: string
   lastUserMessageId?: string
+  codeMode?: boolean
+  toolNames?: Record<string, string>
 }
 
 export async function readPrivateJson(path: string): Promise<unknown> {

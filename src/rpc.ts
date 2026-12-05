@@ -35,7 +35,7 @@ const ok = { type: "object", properties: { ok: bool }, required: ["ok"], additio
 const fast = { type: "object", properties: { fast: bool }, required: ["fast"], additionalProperties: false } as const
 const mode = { type: "string", enum: ["ask", "auto", "full-access", "plan"] } as const
 const chat = {
-  type: "object", properties: { fast: bool, mode, codeMode: bool },
+  type: "object", properties: { fast: bool, mode, codeMode: bool, activeCodeMode: bool, resetRequired: bool },
   required: ["fast", "mode", "codeMode"], additionalProperties: false,
 } as const
 const login = {
@@ -86,6 +86,10 @@ export const CodexMultiuserRpc = Rpc.define({
     chatState: { input: sessionInput, output: chat },
     setMode: {
       input: { ...sessionInput, properties: { ...sessionInput.properties, mode }, required: ["profileId", "sessionID", "mode"] },
+      output: chat,
+    },
+    setCodeMode: {
+      input: { ...sessionInput, properties: { ...sessionInput.properties, codeMode: bool }, required: ["profileId", "sessionID", "codeMode"] },
       output: chat,
     },
     sandboxReadiness: {

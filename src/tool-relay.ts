@@ -1,0 +1,96 @@
+import type { LanguageModelV3CallOptions, LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
+import type { DynamicToolFunctionSpec, DynamicToolNamespaceSpec, DynamicToolOutputItem } from "./protocol.js"
+
+export const TOOL_NAMESPACE = "opencode"
+export const TOOL_TIMEOUT_MS = 15 * 60_000
+export const TOOL_UNAVAILABLE = "This OpenCode tool is unavailable in the current step. Continue without it."
+const NATIVE_TOOLS = new Set([
+  "read", "write", "edit", "multiedit", "apply_patch", "patch", "bash", "shell", "grep", "glob",
+  "ls", "list", "webfetch", "websearch", "todowrite", "todoread", "invalid",
+])
+
+export function isRelayedTool(name: string) {
+  return !NATIVE_TOOLS.has(name.toLowerCase()) && !/session_move|^opencode_/i.test(name)
+}
+
+function description(name: string, value?: string): string {
+  const base = value?.trim() || `OpenCode tool: ${name}`
+  if (name === "subagent" || name === "task") {
+    return `${base}\n\nRuns a real OpenCode subagent. Optional model: "<provider>/<modelID>".`
+  }
+  if (name === "question") return `${base}\n\nShows OpenCode's question prompt and returns the user's answer.`
+  if (name === "execute") return `${base}\n\nOpenCode Code Mode JavaScript runtime. Use search({ query }) to discover tools.`
+  return base
+}
+
+export function snapshotTools(tools: LanguageModelV3CallOptions["tools"]): {
+  spec?: DynamicToolNamespaceSpec; names: Record<string, string>
+} {
+  const functions: DynamicToolFunctionSpec[] = []
+  const names = new Map<string, string>()
+  for (const tool of [...tools ?? []].sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1)) {
+    if (tool.type !== "function" || !isRelayedTool(tool.name)) continue
+    const base = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "tool"
+    let safe = base
+    for (let n = 2; names.has(safe); n++) safe = `${base}_${n}`
+    names.set(safe, tool.name)
+    functions.push({
+      type: "function", name: safe, description: description(tool.name, tool.description),
+      inputSchema: tool.inputSchema,
+    })
+  }
+  const spec = functions.length ? {
+    type: "namespace" as const, name: TOOL_NAMESPACE, description: "Tools executed by OpenCode.", tools: functions,
+  } : undefined
+  return { spec, names: Object.fromEntries(names) }
+}
+
+export function availableTools(options: LanguageModelV3CallOptions): Set<string> {
+  if (options.toolChoice?.type === "none") return new Set()
+  const forced = options.toolChoice?.type === "tool" ? options.toolChoice.toolName : undefined
+  return new Set(options.tools?.filter((tool) => tool.type === "function" && isRelayedTool(tool.name) && (!forced || forced === tool.name)).map((tool) => tool.name))
+}
+
+export function resultFromPrompt(prompt: LanguageModelV3Prompt, expected: ReadonlySet<string>) {
+  const results = new Map<string, LanguageModelV3ToolResultOutput>()
+  let latest = -1
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message.role !== "tool" && message.role !== "assistant") continue
+    for (const part of message.content) {
+      if (part.type !== "tool-result" || !expected.has(part.toolCallId) || results.has(part.toolCallId)) continue
+      latest = Math.max(latest, index)
+      results.set(part.toolCallId, part.output)
+    }
+    if (results.size === expected.size) break
+  }
+  return { results, following: latest < 0 ? [] : prompt.slice(latest + 1).filter((message) => message.role === "user") }
+}
+
+export function toolFailure(text: string) {
+  return { success: false, contentItems: [{ type: "inputText", text }] }
+}
+
+export function toolResponse(output: LanguageModelV3ToolResultOutput | undefined): {
+  success: boolean; contentItems: DynamicToolOutputItem[]
+} {
+  if (!output) return { success: false, contentItems: [{ type: "inputText", text: "OpenCode returned no tool result." }] }
+  if (output.type === "content") {
+    const contentItems = output.value.map((part): DynamicToolOutputItem => {
+      if (part.type === "text") return { type: "inputText", text: part.text }
+      if (part.type === "image-url") return { type: "inputImage", imageUrl: part.url }
+      if (part.type === "image-data" || (part.type === "file-data" && part.mediaType.startsWith("image/"))) {
+        return { type: "inputImage", imageUrl: `data:${part.mediaType};base64,${part.data}` }
+      }
+      return { type: "inputText", text: part.type === "file-url" ? `[Attachment: ${part.url}]` : "[Attachment]" }
+    })
+    return { success: true, contentItems }
+  }
+  if (output.type === "execution-denied") {
+    return { success: false, contentItems: [{ type: "inputText", text: output.reason || "Tool execution denied." }] }
+  }
+  return {
+    success: output.type === "json" || output.type === "text",
+    contentItems: [{ type: "inputText", text: typeof output.value === "string" ? output.value : JSON.stringify(output.value) }],
+  }
+}
