@@ -1,0 +1,516 @@
+import { randomUUID } from "node:crypto"
+import type {
+  LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3StreamPart,
+  LanguageModelV3Usage, SharedV3ProviderMetadata,
+} from "@ai-sdk/provider"
+import { AppServerError, type AppServerClient } from "./app-server-client.js"
+import { redactSecrets } from "./debug-stream.js"
+import type { ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
+import type { ProfileInfo, ResolveProfilesOptions } from "./registry.js"
+import type { ServerLease, ServerManager } from "./server-manager.js"
+import { ThreadStore, type StoredThread } from "./thread-store.js"
+import { TurnTranslator } from "./translator-stub.js"
+
+const THREAD_IDLE_MS = 30 * 60_000
+const INTERRUPT_TIMEOUT_MS = 10_000
+
+type Part = LanguageModelV3StreamPart
+type Finish = Extract<Part, { type: "finish" }>
+type Controller = ReadableStreamDefaultController<Part>
+type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean }
+type SessionDetails = { title?: string; cwd?: string }
+type Selection = { model: string; effort?: string; fast: boolean }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((settle) => { resolve = settle })
+  return { promise, resolve }
+}
+
+interface BridgeOptions {
+  paths: ResolveProfilesOptions
+  cwd: string
+  selection(profile: ProfileInfo, modelId: string, variant?: string): Selection
+  session?(sessionId: string): Promise<SessionDetails>
+  modelContext?(profile: ProfileInfo, model: string, window: number): void
+  unauthorized?(profile: ProfileInfo): void
+  onBackgroundError?(error: unknown): void
+}
+
+interface Handle {
+  readonly client: AppServerClient
+  readonly threadId: string
+  readonly ephemeral: boolean
+  settings: TurnSettings
+  idle?: ReturnType<typeof setTimeout>
+}
+
+interface Run {
+  readonly key: string
+  readonly profile: ProfileInfo
+  readonly sessionId?: string
+  readonly controller: Controller
+  readonly started: ReturnType<typeof deferred<boolean>>
+  readonly done: ReturnType<typeof deferred<void>>
+  readonly steered: Map<string, Promise<boolean>>
+  readonly early: [string, any][]
+  title?: string
+  userMessageId?: string
+  stored?: StoredThread
+  handle?: Handle
+  lease?: ServerLease
+  turnId?: string
+  translator?: TurnTranslator
+  usage?: ThreadTokenUsage["last"]
+  finishing?: boolean
+  interrupted?: boolean
+  interruptTimer?: ReturnType<typeof setTimeout>
+  cleanupAbort?: () => void
+  cancelled?: boolean
+}
+
+function usageFor(last?: ThreadTokenUsage["last"]): LanguageModelV3Usage {
+  return {
+    inputTokens: {
+      total: last?.inputTokens,
+      noCache: last && Math.max(0, last.inputTokens - last.cachedInputTokens),
+      cacheRead: last?.cachedInputTokens,
+      cacheWrite: last?.cacheWriteInputTokens,
+    },
+    outputTokens: {
+      total: last?.outputTokens,
+      text: last && Math.max(0, last.outputTokens - last.reasoningOutputTokens),
+      reasoning: last?.reasoningOutputTokens,
+    },
+  }
+}
+
+function textInput(text: string): UserInput {
+  return { type: "text", text, text_elements: [] }
+}
+
+function latestInput(options: LanguageModelV3CallOptions): { input: UserInput[]; id?: string } {
+  const user = options.prompt.findLast((message) => message.role === "user")
+  const input: UserInput[] = []
+  for (const part of user?.content ?? []) {
+    if (part.type === "text") input.push(textInput(part.text))
+    else if (part.type === "file" && part.mediaType.startsWith("image/")) {
+      const url = part.data instanceof URL ? part.data.href
+        : `data:${part.mediaType};base64,${typeof part.data === "string" ? part.data : Buffer.from(part.data).toString("base64")}`
+      input.push({ type: "image", url })
+    }
+  }
+  const metadataId = user?.providerOptions?.codexMultiuser?.messageId
+  return { input, id: options.headers?.["x-opencode-user-message-id"] ?? (typeof metadataId === "string" ? metadataId : undefined) }
+}
+
+function steerFallback(error: unknown): boolean {
+  if (!(error instanceof AppServerError)) return false
+  const detail = typeof error.data === "object" && error.data ? JSON.stringify(error.data) : ""
+  return /activeTurnNotSteerable|no active turn|turn id mismatch|expected (?:active )?turn/i.test(`${error.message} ${detail}`)
+}
+
+function heldThread(error: unknown): boolean {
+  if (!(error instanceof AppServerError)) return false
+  const detail = typeof error.data === "object" && error.data ? JSON.stringify(error.data) : ""
+  return /writer.?lock|already (?:locked|held|loaded|in use)|(?:lock|held) by another/i.test(`${error.message} ${detail}`)
+}
+
+function marker(profileId: string): SharedV3ProviderMetadata {
+  return { [profileId]: { codexMultiuser: true } }
+}
+
+export class CodexBridge {
+  private readonly threads: ThreadStore
+  private readonly active = new Map<string, Run>()
+  private readonly handles = new Map<string, Handle>()
+  private readonly routes = new Map<AppServerClient, Map<string, Run>>()
+  private readonly steeredMessages = new Map<string, Set<string>>()
+  private readonly unsubscribe: () => void
+  private disposed = false
+
+  constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
+    this.threads = new ThreadStore(options.paths)
+    this.unsubscribe = servers.subscribe({
+      notification: (_, client, method, params) => {
+        const run = this.routes.get(client)?.get(params?.threadId)
+        if (!run || run.finishing) return
+        if (!run.turnId) run.early.push([method, params])
+        else this.notification(run, method, params)
+      },
+      exit: (_, client) => {
+        for (const [key, handle] of this.handles) {
+          if (handle.client !== client) continue
+          clearTimeout(handle.idle)
+          this.handles.delete(key)
+        }
+        for (const run of this.routes.get(client)?.values() ?? []) {
+          void this.finish(run, undefined, new Error("Codex app-server exited during the turn"))
+        }
+        this.routes.delete(client)
+      },
+    })
+  }
+
+  private key(profileId: string, sessionId: string): string {
+    return `${profileId}:${sessionId}`
+  }
+
+  model(profile: ProfileInfo, modelId: string): LanguageModelV3 {
+    return {
+      specificationVersion: "v3",
+      provider: profile.id,
+      modelId,
+      supportedUrls: { "image/*": [/^https?:\/\//i] },
+      doStream: async (options) => this.stream(profile, modelId, options),
+      doGenerate: async (options) => {
+        const { stream } = this.stream(profile, modelId, options, true)
+        const reader = stream.getReader()
+        const parts = new Map<string, Extract<LanguageModelV3Content, { type: "text" | "reasoning" }>>()
+        let finish: Finish | undefined
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value.type === "error") throw value.error
+            if (value.type === "finish") finish = value
+            if (value.type === "text-delta" || value.type === "reasoning-delta") {
+              const prior = parts.get(value.id)
+              parts.set(value.id, { type: value.type === "text-delta" ? "text" : "reasoning", text: (prior?.text ?? "") + value.delta })
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {})
+        }
+        return {
+          content: [...parts.values()], warnings: [], usage: finish?.usage ?? usageFor(),
+          finishReason: finish?.finishReason ?? { unified: "stop", raw: undefined },
+          providerMetadata: marker(profile.id),
+        }
+      },
+    }
+  }
+
+  private stream(profile: ProfileInfo, modelId: string, options: LanguageModelV3CallOptions, generate = false) {
+    const kind = options.headers?.["x-opencode-request-kind"]
+    const sessionId = !generate && kind !== "generate" ? options.headers?.["x-opencode-session-id"] : undefined
+    const key = this.key(profile.id, sessionId || randomUUID())
+    let run: Run
+    const stream = new ReadableStream<Part>({
+      start: (controller) => {
+        run = {
+          key, profile, sessionId, controller, started: deferred<boolean>(), done: deferred<void>(),
+          early: [], steered: new Map(),
+        }
+        const onAbort = () => this.interrupt(run)
+        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
+        run.cleanupAbort = () => options.abortSignal?.removeEventListener("abort", onAbort)
+        run.interrupted = options.abortSignal?.aborted
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        void this.execute(run, modelId, options).catch((error) => this.finish(run, undefined, error))
+      },
+      cancel: () => {
+        run.cancelled = true
+        this.interrupt(run)
+      },
+    })
+    return { stream }
+  }
+
+  private async execute(run: Run, modelId: string, options: LanguageModelV3CallOptions): Promise<void> {
+    if (this.disposed) throw new Error("Codex bridge has stopped")
+    const kind = options.headers?.["x-opencode-request-kind"]
+    const { input, id } = latestInput(options)
+    run.userMessageId = id
+    if (kind === "title" || kind === "compaction") {
+      const text = input.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+      this.localText(run, kind === "title" ? chatTitle(text) : compactionDigest([text]))
+      return this.finish(run)
+    }
+    if (run.interrupted || !input.length) return this.finish(run)
+    if (id && this.steeredMessages.get(run.key)?.has(id)) {
+      this.steeredMessages.get(run.key)?.delete(id)
+      return this.finish(run)
+    }
+    while (true) {
+      const active = this.active.get(run.key)
+      if (!active) break
+      if (!active.finishing && await this.steerRun(active, input, id, run)) {
+        await active.done.promise
+        if (id) this.steeredMessages.get(run.key)?.delete(id)
+        return this.finish(run)
+      }
+      await active.done.promise
+      if (run.interrupted) return this.finish(run)
+    }
+    this.active.set(run.key, run)
+    const prepared = async () => {
+      try {
+        await this.prepare(run, modelId, options, input)
+      } catch (error) {
+        if (heldThread(error)) {
+          this.localText(run, "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread.")
+          await this.finish(run)
+        } else await this.finish(run, undefined, error)
+      }
+      await run.done.promise
+    }
+    try {
+      if (run.sessionId) await this.threads.claim(run.profile.id, run.sessionId, prepared)
+      else await prepared()
+    } catch (error) {
+      if (error instanceof Error && /^Timed out waiting for lock: .*session-[a-f0-9]{64}\.lock$/i.test(error.message)) {
+        this.localText(run, "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread.")
+        return this.finish(run)
+      }
+      throw error
+    }
+  }
+
+  private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, input: UserInput[]) {
+    const settings = this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"])
+    const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
+    run.title = session?.title
+    const desired = { ...settings, cwd: session?.cwd ?? this.options.cwd }
+    if (run.interrupted || this.disposed) return this.finish(run)
+    run.lease = await this.servers.acquire(run.profile)
+    if (run.interrupted || this.disposed) return this.finish(run)
+    const { client } = run.lease
+    if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
+    if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
+    const handle = await this.resolveThread(run, client, desired)
+    run.handle = handle
+    clearTimeout(handle.idle)
+    if (run.interrupted || this.disposed) return this.finish(run)
+    let routes = this.routes.get(client)
+    if (!routes) this.routes.set(client, routes = new Map())
+    routes.set(handle.threadId, run)
+    const previous = handle.settings
+    const { turn } = await client.request<{ turn: TurnInfo }>("turn/start", {
+      threadId: handle.threadId,
+      input,
+      ...(run.userMessageId ? { clientUserMessageId: run.userMessageId } : {}),
+      ...(desired.model === previous.model ? {} : { model: desired.model }),
+      ...(desired.effort === previous.effort || !desired.effort ? {} : { effort: desired.effort }),
+      ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
+      ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : "default" }),
+      ...(options.responseFormat?.type === "json" ? { outputSchema: options.responseFormat.schema } : {}),
+    })
+    if (run.finishing) return
+    if (!turn?.id) throw new Error("Codex did not return a turn ID")
+    handle.settings = desired
+    run.translator = new TurnTranslator({ threadId: handle.threadId, turnId: turn.id })
+    run.turnId = turn.id
+    run.started.resolve(true)
+    const early = run.early.splice(0)
+    for (const [method, params] of early) {
+      if (run.finishing) break
+      this.notification(run, method, params)
+    }
+    if (!run.finishing && turn.status !== "inProgress") void this.finish(run, turn)
+    if (run.interrupted && !run.finishing) this.sendInterrupt(run)
+  }
+
+  private async resolveThread(run: Run, client: AppServerClient, desired: TurnSettings): Promise<Handle> {
+    const existing = this.handles.get(run.key)
+    if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
+    const settings = {
+      model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", sandbox: "read-only", approvalPolicy: "on-request",
+      serviceTier: desired.fast ? "priority" : "default",
+      config: { model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}) },
+    }
+    let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null }
+    if (run.stored) {
+      response = await client.request("thread/resume", {
+        ...settings, threadId: run.stored.threadId, excludeTurns: true,
+        initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
+      })
+      if (response.thread?.id !== run.stored.threadId) throw new Error("Codex resumed a different thread ID")
+      const latest = response.initialTurnsPage?.data?.[0]
+      if (latest && latest.id !== run.stored.lastTurnId) {
+        this.localText(run, "Continued in Codex since your last message; Codex has that context.", "reasoning")
+      }
+    } else {
+      response = await client.request("thread/start", { ...settings, ephemeral: !run.sessionId })
+      if (!response.thread?.id) throw new Error("Codex did not return a thread ID")
+      if (run.sessionId) {
+        run.stored = { threadId: response.thread.id }
+        await this.threads.set(run.profile.id, run.sessionId, run.stored)
+      }
+    }
+    const handle: Handle = { client, threadId: response.thread.id, settings: desired, ephemeral: !run.sessionId }
+    if (run.sessionId) this.handles.set(run.key, handle)
+    return handle
+  }
+
+  private notification(run: Run, method: string, params: any) {
+    if ((params.turnId ?? params.turn?.id) !== run.turnId && method !== "thread/settings/updated") return
+    if (method === "thread/tokenUsage/updated") {
+      const usage = params.tokenUsage as ThreadTokenUsage | undefined
+      if (usage?.last) run.usage = usage.last
+      if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
+    } else if (method === "turn/completed") {
+      void this.finish(run, params.turn)
+    } else {
+      for (const part of run.translator?.handle(method, params) ?? []) this.emit(run, part)
+    }
+  }
+
+  private emit(run: Run, part: Part) {
+    if (run.cancelled) return
+    if ("providerMetadata" in part || !["error", "raw", "response-metadata", "stream-start"].includes(part.type)) {
+      const metadata = "providerMetadata" in part ? part.providerMetadata : undefined
+      const own = metadata?.[run.profile.id]
+      run.controller.enqueue({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, codexMultiuser: true } } } as Part)
+    } else run.controller.enqueue(part)
+  }
+
+  private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
+    const id = randomUUID()
+    this.emit(run, { type: `${type}-start`, id })
+    this.emit(run, { type: `${type}-delta`, id, delta: text })
+    this.emit(run, { type: `${type}-end`, id })
+  }
+
+  private async finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
+    if (run.finishing) return
+    run.finishing = true
+    run.started.resolve(false)
+    run.cleanupAbort?.()
+    clearTimeout(run.interruptTimer)
+    const handle = run.handle
+    if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
+    if (!run.cancelled) {
+      for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+      const info = turn?.error?.codexErrorInfo
+      if (info === "unauthorized") this.options.unauthorized?.(run.profile)
+      if (error || turn?.status === "failed") {
+        const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
+        this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
+      }
+      this.emit(run, {
+        type: "finish", usage: usageFor(run.usage),
+        finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
+      })
+    }
+    try {
+      if (run.sessionId && run.stored && turn?.id && handle) {
+        await this.threads.set(run.profile.id, run.sessionId, {
+          threadId: run.stored.threadId, lastTurnId: turn.id, lastUserMessageId: run.userMessageId,
+        })
+        if (!run.stored.lastTurnId && run.title && turn.status === "completed" && !handle.client.closed) {
+          await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
+        }
+      }
+    } catch (error) {
+      this.options.onBackgroundError?.(error)
+    } finally {
+      if (handle && !handle.client.closed) {
+        if (handle.ephemeral) await this.unsubscribeThread(handle)
+        else if (this.handles.get(run.key) === handle) {
+          handle.idle = setTimeout(() => {
+            if (this.active.has(run.key) || this.handles.get(run.key) !== handle) return
+            this.handles.delete(run.key)
+            void this.unsubscribeThread(handle)
+          }, THREAD_IDLE_MS)
+          handle.idle.unref?.()
+        }
+      }
+      if (this.active.get(run.key) === run) this.active.delete(run.key)
+      run.lease?.release()
+      if (!run.cancelled) run.controller.close()
+      run.done.resolve()
+    }
+  }
+
+  private unsubscribeThread(handle: Handle) {
+    return handle.client.request("thread/unsubscribe", { threadId: handle.threadId }, { timeoutMs: 5_000 }).catch(() => {})
+  }
+
+  private async steerRun(run: Run, input: UserInput[], id?: string, caller?: Run): Promise<boolean> {
+    const sent = id ? run.steered.get(id) : undefined
+    if (sent) return sent
+    const send = async () => {
+      if (!await run.started.promise || run.finishing || run.interrupted || caller?.interrupted || !run.handle || !run.turnId) return false
+      const { client, threadId } = run.handle
+      try {
+        await client.request("turn/steer", { threadId, expectedTurnId: run.turnId, input, ...(id ? { clientUserMessageId: id } : {}) })
+      } catch (error) {
+        if (steerFallback(error)) return false
+        throw error
+      }
+      if (id) {
+        let delivered = this.steeredMessages.get(run.key)
+        if (!delivered) this.steeredMessages.set(run.key, delivered = new Set())
+        delivered.add(id)
+        if (delivered.size > 64) delivered.delete(delivered.keys().next().value!)
+      }
+      return true
+    }
+    const pending = send()
+    if (id) run.steered.set(id, pending)
+    return pending
+  }
+
+  steerSession(sessionId: string, id: string, text: string): Promise<boolean> {
+    const active = [...this.active.values()].filter((candidate) => candidate.sessionId === sessionId && !candidate.finishing)
+    const run = active.length === 1 ? active[0] : undefined
+    return run && run.userMessageId !== id && text.trim() ? this.steerRun(run, [textInput(text)], id) : Promise.resolve(false)
+  }
+
+  private interrupt(run: Run) {
+    if (run.interrupted || run.finishing) return
+    run.interrupted = true
+    if (run.turnId) this.sendInterrupt(run)
+  }
+
+  private sendInterrupt(run: Run) {
+    if (!run.handle || !run.turnId || run.interruptTimer) return
+    const { client, threadId } = run.handle
+    run.interruptTimer = setTimeout(() => {
+      if (!run.finishing) void this.servers.stop(run.profile.id).catch(this.options.onBackgroundError ?? (() => {}))
+    }, INTERRUPT_TIMEOUT_MS)
+    run.interruptTimer.unref?.()
+    void client.request("turn/interrupt", { threadId, turnId: run.turnId }).catch(() => {})
+  }
+
+  interruptSession(sessionId: string) {
+    for (const run of this.active.values()) if (run.sessionId === sessionId) this.interrupt(run)
+  }
+
+  async forget(profileId: string, sessionId: string) {
+    const key = this.key(profileId, sessionId)
+    const run = this.active.get(key)
+    if (run) {
+      this.interrupt(run)
+      await run.done.promise
+    }
+    const handle = this.handles.get(key)
+    if (handle) {
+      clearTimeout(handle.idle)
+      this.handles.delete(key)
+      await this.unsubscribeThread(handle)
+    }
+    this.steeredMessages.delete(key)
+    await this.threads.claim(profileId, sessionId, () => this.threads.set(profileId, sessionId, undefined))
+  }
+
+  async dispose() {
+    this.disposed = true
+    for (const handle of this.handles.values()) clearTimeout(handle.idle)
+    this.handles.clear()
+    for (const run of this.active.values()) this.interrupt(run)
+    await this.servers.dispose()
+    await Promise.all([...this.active.values()].map((run) => run.done.promise))
+    this.unsubscribe()
+  }
+}
+
+export function chatTitle(text: string): string {
+  return text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "Codex chat"
+}
+
+export function compactionDigest(messages: readonly string[]): string {
+  const recent = messages.filter((message) => message.trim()).slice(-8).map((text) => text.trim().slice(0, 1_000))
+  return ["## Recent conversation", ...recent, "## Context", "Codex retains the full conversation in its thread."].join("\n\n")
+}

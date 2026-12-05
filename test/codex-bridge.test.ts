@@ -1,0 +1,113 @@
+import { expect, test } from "bun:test"
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { CodexBridge } from "../src/codex-bridge.js"
+import { serverFixture } from "./server-fixture.js"
+
+const notify = (method: string, params: Record<string, unknown> = {}) => ({
+  notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } },
+})
+const delta = (text: string) => notify("item/agentMessage/delta", { itemId: "reply", delta: text })
+const usage = (inputTokens: number, outputTokens: number) => notify("thread/tokenUsage/updated", {
+  tokenUsage: { last: { inputTokens, cachedInputTokens: 10, outputTokens, reasoningOutputTokens: 2 }, modelContextWindow: 123 },
+})
+const call = (text: string, id: string, sessionId = "chat"): LanguageModelV3CallOptions => ({
+  headers: { "x-opencode-session-id": sessionId, "x-opencode-user-message-id": id, "x-opencode-variant": "low" },
+  prompt: [
+    { role: "user", content: [{ type: "text", text: "Old context" }] },
+    { role: "assistant", content: [{ type: "text", text: "Old reply" }] },
+    { role: "user", content: [{ type: "text", text }] },
+  ],
+})
+
+async function drain(stream: ReadableStream<LanguageModelV3StreamPart>) {
+  const reader = stream.getReader()
+  const parts: LanguageModelV3StreamPart[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) return parts
+    parts.push(value)
+  }
+}
+
+test("turns send only new user input, resume after process replacement and report last-call usage", async () => {
+  const fixture = await serverFixture({ turns: [[usage(20, 7), delta("pong"), usage(30, 5), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir,
+    paths: { homeDir: fixture.dir },
+    selection: (_, model, effort) => ({ model, effort, fast: false }),
+    session: async () => ({ title: "Short conversation" }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  try {
+    const first = await drain((await model.doStream(call("ping", "u1"))).stream)
+    expect(first.find((part) => part.type === "text-delta")).toMatchObject({ delta: "pong" })
+    expect(first.find((part) => part.type === "finish")).toMatchObject({
+      usage: { inputTokens: { total: 30, noCache: 20, cacheRead: 10 }, outputTokens: { total: 5, text: 3, reasoning: 2 } },
+    })
+    await fixture.manager.stop(fixture.profile.id)
+    await drain((await model.doStream(call("again", "u2"))).stream)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "thread/start")).toHaveLength(1)
+    expect(log.find((message) => message.method === "thread/resume")?.params).toMatchObject({
+      threadId: "thread-1", excludeTurns: true, config: { model_reasoning_effort: "low", model_reasoning_summary: "auto" },
+    })
+    expect(log.find((message) => message.method === "thread/name/set")?.params).toEqual({ threadId: "thread-1", name: "Short conversation" })
+    expect(log.filter((message) => message.method === "turn/start").map((message) => message.params)).toEqual([
+      { threadId: "thread-1", clientUserMessageId: "u1", input: [{ type: "text", text: "ping", text_elements: [] }] },
+      { threadId: "thread-1", clientUserMessageId: "u2", input: [{ type: "text", text: "again", text_elements: [] }] },
+    ])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("an admitted follow-up steers the active turn and is not resubmitted", async () => {
+  const fixture = await serverFixture({
+    turns: [[delta("partial"), { sleep: 200 }, { complete: "completed" }]],
+    steers: [[delta(" follow-up")]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  try {
+    const first = drain((await model.doStream(call("start", "u1"))).stream)
+    expect(await bridge.steerSession("chat", "u2", "continue")).toBe(true)
+    expect((await first).some((part) => part.type === "text-delta" && part.delta === " follow-up")).toBe(true)
+    await drain((await model.doStream(call("continue", "u2"))).stream)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+    expect(log.find((message) => message.method === "turn/steer")?.params).toMatchObject({
+      threadId: "thread-1", expectedTurnId: "turn-1", clientUserMessageId: "u2",
+    })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("abort interrupts only the active turn and finishes as stop", async () => {
+  const fixture = await serverFixture({ turns: [[delta("working"), { waitInterrupt: true }, { complete: "interrupted" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const abort = new AbortController()
+    const { stream } = await bridge.model(fixture.profile, "gpt-test").doStream({ ...call("start", "u1"), abortSignal: abort.signal })
+    const reader = stream.getReader()
+    while ((await reader.read()).value?.type !== "text-delta") {}
+    abort.abort()
+    let finish
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value.type === "finish") finish = value
+    }
+    expect(finish?.finishReason).toEqual({ unified: "stop", raw: "interrupted" })
+    expect((await fixture.log()).find((message) => message.method === "turn/interrupt")?.params).toEqual({ threadId: "thread-1", turnId: "turn-1" })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
