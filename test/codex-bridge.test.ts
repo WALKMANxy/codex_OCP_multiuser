@@ -335,9 +335,15 @@ test("native file approval requires a matching started item and honors OpenCode'
 test("a subagent's request that arrives before the parent names it waits, then takes the normal checks", async () => {
   const child = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
   const fixture = await serverFixture({ turns: [[
-    child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
+    // Codex's root turn ties this subagent turn to the chat's turn.
+    child("turn/started", { turn: { id: "kt", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
     child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "cmd", command: "ls", commandActions: [], cwd: "." } }),
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "kt", itemId: "cmd", command: "ls" }, background: true } },
+    // Named by a collab item, but its turn's root is another chain of work: not this chat's.
+    { notify: { method: "turn/started", params: { threadId: "other", turn: { id: "ot", rootTurnId: "elsewhere", status: "inProgress", items: [] } } } },
+    { notify: { method: "item/started", params: { threadId: "other", turnId: "ot", item: { type: "commandExecution", id: "oc", command: "whoami", commandActions: [], cwd: "." } } } },
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "other", turnId: "ot", itemId: "oc", command: "whoami" }, background: true } },
+    notify("item/completed", { item: { type: "collabAgentToolCall", id: "w", tool: "wait", status: "completed", receiverThreadIds: ["other"], agentsStates: {} } }),
     // An unrelated thread's request is declined once its wait runs out.
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "stranger", turnId: "st", itemId: "x", command: "rm -rf /" }, background: true } },
     { sleep: 50 },
@@ -357,10 +363,10 @@ test("a subagent's request that arrives before the parent names it waits, then t
   try {
     await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("list", "u1"))).stream)
     expect(seen).toHaveLength(1)
-    expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat" })
+    expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat", resources: ["ls"] })
     const decisions = (await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)
-    // The subagent's request was accepted; the stranger's was cancelled (as any unroutable request).
-    expect(decisions.sort()).toEqual(["accept", "cancel"])
+    // The subagent's request was accepted; the foreign one and the stranger's were cancelled.
+    expect(decisions.sort()).toEqual(["accept", "cancel", "cancel"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

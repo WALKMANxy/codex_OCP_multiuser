@@ -94,6 +94,8 @@ interface Run {
   activityOwner?: object
   /** When this run began: held child events older than that belong to an earlier turn. */
   readonly createdAt: number
+  /** Codex's root of this turn's chain of work: a subagent turn carrying it is this turn's work. */
+  rootTurnId?: string
   agent?: string
   title?: string
   userMessageId?: string
@@ -183,6 +185,16 @@ function marker(profileId: string): SharedV3ProviderMetadata {
   return { [profileId]: { codexMultiuser: true } }
 }
 
+interface HeldRequest {
+  readonly threadId: string
+  readonly turnId: unknown
+  readonly id: RequestId
+  readonly method: string
+  readonly params: any
+  readonly at: number
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
 /** Unrouted thread events kept per server for a possible subagent adoption: how long, how many. */
 const HELD_EVENT_MS = 30_000
 const MAX_HELD_EVENTS = 200
@@ -234,7 +246,7 @@ function slimEvent(params: any) {
     ...(params.item ? { item: item(params.item) } : {}),
     ...(turn ? {
       turn: {
-        id: turn.id, status: turn.status, durationMs: turn.durationMs,
+        id: turn.id, rootTurnId: turn.rootTurnId, status: turn.status, durationMs: turn.durationMs,
         error: turn.error ? { message: text(turn.error.message) } : null,
         items: Array.isArray(turn.items) ? turn.items.filter((i: any) => i?.type === "agentMessage").slice(-1).map(item) : [],
       },
@@ -267,7 +279,7 @@ export class CodexBridge {
    * Approval and tool requests from a thread not (yet) known to be a turn's subagent: they wait a
    * little for the turn to adopt it (then take the normal checks), and are declined if it doesn't.
    */
-  private readonly heldRequests = new Map<AppServerClient, { threadId: string; id: RequestId; method: string; params: any; timer: ReturnType<typeof setTimeout> }[]>()
+  private readonly heldRequests = new Map<AppServerClient, HeldRequest[]>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -280,7 +292,9 @@ export class CodexBridge {
           return
         }
         const run = routes?.get(params?.threadId)
-        if (!run) this.hold(client, method, params)
+        if (!run && method === "serverRequest/resolved") {
+          this.dropRequests(client, (r) => r.threadId === params?.threadId && r.id === params?.requestId, false)
+        } else if (!run) this.hold(client, method, params)
         else if (!run.finishing) this.dispatch(run, method, params)
       },
       request: (_, client, id, method, params) => {
@@ -783,6 +797,8 @@ export class CodexBridge {
     }
     run.translator = translator
     run.turnId = turn.id
+    const rootTurnId = (turn as { rootTurnId?: unknown }).rootTurnId
+    if (typeof rootTurnId === "string" && rootTurnId) run.rootTurnId = rootTurnId
     run.started.resolve(true)
     const early = run.early.splice(0)
     for (const { method, params, id } of early) {
@@ -863,6 +879,7 @@ export class CodexBridge {
     const threadId = params?.threadId
     if (typeof threadId !== "string" || !threadId || this.active.size === 0) return
     if (method !== "thread/started" && !HELD_METHODS.has(method)) return
+    if (method === "turn/completed") this.dropRequests(client, (r) => r.threadId === threadId && r.turnId === params.turn?.id, true)
     const now = Date.now()
     const held = (this.held.get(client) ?? []).filter((event) => now - event.at < HELD_EVENT_MS)
     let kept = method === "thread/started" ? params : slimEvent(params)
@@ -906,14 +923,10 @@ export class CodexBridge {
     if (typeof threadId !== "string" || !threadId || this.active.size === 0 || this.disposed || held.length >= MAX_HELD_REQUESTS) {
       return this.rejectRequest(client, id, method, params)
     }
-    const request = {
-      threadId, id, method, params,
+    const request: HeldRequest = {
+      threadId, turnId: params.turnId, id, method, params, at: Date.now(),
       timer: setTimeout(() => {
-        const list = this.heldRequests.get(client)
-        if (!list?.includes(request)) return
-        list.splice(list.indexOf(request), 1)
-        if (!list.length) this.heldRequests.delete(client)
-        this.rejectRequest(client, id, method, params)
+        if (this.takeRequests(client, (r) => r === request).length) this.rejectRequest(client, id, method, params)
       }, this.options.heldRequestMs ?? HELD_REQUEST_MS),
     }
     request.timer.unref?.()
@@ -928,16 +941,39 @@ export class CodexBridge {
     routes.set(threadId, run)
     run.children.set(threadId, undefined)
     this.replayEvents(run, client, threadId)
-    // Its waiting requests go after its events, so they meet its known turn (approve() checks it).
-    const requests = this.heldRequests.get(client)
-    const mine = requests?.filter((request) => request.threadId === threadId) ?? []
-    if (!mine.length) return
-    const rest = requests!.filter((request) => request.threadId !== threadId)
+  }
+
+  /** Removes and returns the held requests that match (their timers stopped). */
+  private takeRequests(client: AppServerClient, match: (request: HeldRequest) => boolean): HeldRequest[] {
+    const list = this.heldRequests.get(client)
+    if (!list) return []
+    const taken = list.filter(match)
+    if (!taken.length) return []
+    const rest = list.filter((request) => !match(request))
     if (rest.length) this.heldRequests.set(client, rest)
     else this.heldRequests.delete(client)
-    for (const request of mine) {
-      clearTimeout(request.timer)
-      this.routeRequest(run, client, request.id, request.method, request.params)
+    for (const request of taken) clearTimeout(request.timer)
+    return taken
+  }
+
+  /**
+   * A subagent turn whose root is this run's turn started: its held requests (for that turn, made
+   * during this run) take the normal checks. Being named in a collab item doesn't prove ownership;
+   * Codex's root turn does.
+   */
+  private releaseRequests(run: Run, threadId: string, turnId: unknown): void {
+    const client = run.handle?.client
+    if (!client || typeof turnId !== "string") return
+    for (const request of this.takeRequests(client, (r) => r.threadId === threadId && r.turnId === turnId && r.at >= run.createdAt)) {
+      if (run.interrupted || run.finishing) this.rejectRequest(client, request.id, request.method, request.params)
+      else this.handleRequest(run, request.id, request.method, request.params)
+    }
+  }
+
+  /** A held request's turn ended, or Codex resolved it: it can't be answered any more. */
+  private dropRequests(client: AppServerClient, match: (request: HeldRequest) => boolean, answer: boolean): void {
+    for (const request of this.takeRequests(client, match)) {
+      if (answer) this.rejectRequest(client, request.id, request.method, request.params)
     }
   }
 
@@ -992,12 +1028,22 @@ export class CodexBridge {
     // A held (projected) event's approval context is only its exact item, kept apart.
     const approvalItem = params.held ? params.approvalItem : params.item
     if (method === "item/started" && (approvalItem?.type === "commandExecution" || approvalItem?.type === "fileChange")) {
-      run.approvalItems.set(`${threadId}\0${approvalItem.id}`, approvalItem)
-    } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.item?.id}`)
+      run.approvalItems.set(`${threadId}\0${params.turnId}\0${approvalItem.id}`, approvalItem)
+    } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.turnId}\0${params.item?.id}`)
     if (child) {
       // A subagent's own turns and items: its start/finish lines and live status only.
       for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
+      const root = params.turn?.rootTurnId
+      if (method === "turn/started" && params.turn?.status !== "completed" && typeof root === "string" && root &&
+          (root === run.turnId || root === run.rootTurnId)) {
+        // After the rest of the batch (a replay or the early queue), so the items they refer to are known.
+        const turnId = params.turn?.id
+        queueMicrotask(() => this.releaseRequests(run, threadId, turnId))
+      }
       if (method === "turn/completed") {
+        const client = run.handle?.client
+        if (client) this.dropRequests(client, (r) => r.threadId === threadId && r.turnId === params.turn?.id, true)
+        for (const key of run.approvalItems.keys()) if (key.startsWith(`${threadId}\0${params.turn?.id}\0`)) run.approvalItems.delete(key)
         for (const [id, pending] of run.approvals) if (pending.threadId === threadId) this.withdrawApproval(run, id, true)
         for (const [id, pending] of run.pendingTools) if (pending.threadId === threadId) this.completeTool(run, id, pending.cancel("The Codex child turn ended."))
       }
@@ -1029,7 +1075,7 @@ export class CodexBridge {
     const { assertPermission } = this.options
     const threadId = typeof params.threadId === "string" ? params.threadId : ""
     const ownerTurn = threadId === run.handle?.threadId ? run.turnId : run.children.get(threadId)
-    const item = typeof params.itemId === "string" ? run.approvalItems.get(`${threadId}\0${params.itemId}`) : undefined
+    const item = typeof params.itemId === "string" ? run.approvalItems.get(`${threadId}\0${params.turnId}\0${params.itemId}`) : undefined
     const approval = ownerTurn && (params.turnId === ownerTurn ||
       (method === "mcpServer/elicitation/request" && params.turnId == null)) ? approvalFor(method, params, item) : undefined
     if (!sessionId || !assertPermission || !approval || (method === "item/permissions/requestApproval" && typeof params.itemId !== "string")) {
