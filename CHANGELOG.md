@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 (2026-12-05)
+
+### Fixed
+- **Delegating to other assistants goes through OpenCode.** Asked to hand work to an assistant or account by name (e.g. "claude1", "Antigravity"), Codex could run that assistant's own command-line tool instead: no OpenCode session in the agent list, approval prompts for leaving the sandbox, and the other account used outside OpenCode's permissions. The OpenCode subagent tool now tells Codex that such names are OpenCode providers, how to look up the exact model, and not to delegate through their CLIs. Applies to new chats and after Reset.
+
 ## 0.1.0 (2026-12-05)
 
 ### Added
