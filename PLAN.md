@@ -15,8 +15,8 @@ Status: phase 1 (research + design). Nothing is implemented yet.
 | # | Decision | Why |
 |---|---|---|
 | D1 | One long-lived `codex app-server` (stdio) per profile, multiplexing threads | Codex hosts many threads per process; ~0.6-0.9 s startup paid once, not per chat. |
-| D2 | Never use or start the daemon (`app-server daemon`, `proxy`) | The daemon belongs to the desktop app and to the shared `~/.codex`. |
-| D3 | `CODEX_HOME=<profile dir>` per profile, verified against `initialize.result.codexHome` | Native account isolation; the check catches env leaks. |
+| D2 | Never use or start the daemon (`app-server daemon`, `proxy`) | It belongs to the desktop app; attaching would replay our approvals to it and tie our turns to its restarts. |
+| D3 | The default Codex home is the built-in first profile; extra accounts get their own `CODEX_HOME`; every server is checked against `initialize.result.codexHome` | User decision; native account isolation; the check catches env leaks. |
 | D4 | Login through app-server `account/login/start` (`chatgpt`, `chatgptDeviceCode`, `apiKey`) | No TTY scraping (unlike C's `auth.ts`); the plugin never touches `auth.json`. |
 | D5 | One persistent Codex thread per (profile, OpenCode session), resumed by id | Cost parity: only the new user message is sent per turn. |
 | D6 | Thread settings are fixed at `thread/start`; per-turn overrides only when the user changes something | Avoids cache misses; `turn/start` overrides are sticky anyway. |
@@ -27,7 +27,9 @@ Status: phase 1 (research + design). Nothing is implemented yet.
 | D11 | Models and efforts from `model/list` per profile; context window learned from `thread/tokenUsage/updated` | The catalog is account-dependent and changes often; no context window in `model/list`. |
 | D12 | Usage reported per step from the **last** model request; rate limits from `account/rateLimits/updated` pushes | Same rule as C (avoid compaction storms); no polling needed. |
 | D13 | Title and compaction answered locally; no hidden turns | AGENTS.md cost rule; C does the same (`src/index.ts:513-576`). |
-| D14 | The default `~/.codex` is **not** a profile in v1 (open question Q1) | Shared with the desktop app; app-server writes sessions and state into its home. |
+| D14 | Plugin code never writes into the default home; only `codex` does. Plugin data lives in its own folder; a method allowlist blocks config-writing RPCs | AGENTS.md rule; the home is shared with the desktop app and CLI. |
+| D15 | Coexist with the desktop app and CLI as one more independent Codex process; rely on Codex's own cross-process locking; never take over a thread another process holds | That is how Codex's own TUI, `exec` and the desktop daemon already share one home. |
+| D16 | Plugin threads stay visible in the desktop history, named after the OpenCode chat | Hiding them would need ephemeral threads, which cannot be resumed (cost parity). |
 
 ---
 
@@ -36,7 +38,7 @@ Status: phase 1 (research + design). Nothing is implemented yet.
 | Module (new) | Source | Verdict | Note |
 |---|---|---|---|
 | `src/app-server-client.ts` | A `src/acp-client.ts:536-1078` (transport part) | Copy, then adapt | NDJSON framing, pending map, timeouts/abort, stderr ring + `redactSecrets`, `taskkill /T /F`, `dispose`. Fix: async write-failure detection (A ignores it), generic `onNotification(method, params)` (A drops all but `session/update`, `:762-765`), no `jsonrpc` field, server ids start at `0`. |
-| `src/registry.ts` | C `src/registry.ts` | Copy, then adapt | Lock (`:699-777`), atomic write (`:779-835`), 3-tier merge (`:910-1049`), path guards (`:414-554`), `chatDefaults` (`:89-103`, `:635-655`). Change: file name, reserved ids, `~/.codex` guard, `CLAUDE_CONFIG_DIR` -> `CODEX_HOME`. |
+| `src/registry.ts` | C `src/registry.ts` | Copy, then adapt | Lock (`:699-777`), atomic write (`:779-835`), 3-tier merge (`:910-1049`), path guards (`:414-554`), `chatDefaults` (`:89-103`, `:635-655`). Change: file name, reserved ids, built-in default profile, default-home guards, `CLAUDE_CONFIG_DIR` -> `CODEX_HOME`. |
 | `src/private-fs.ts`, `src/debug-stream.ts` | C | Copy verbatim | Owner-only atomic writes; secret/email/home-path redaction (`debug-stream.ts:36-43`). |
 | `src/codex-binary.ts` | C `src/claude-binary.ts` | Adapt | PATH search, `.cmd` unwrap and quoting guards (`:614-638`), foreign-env scrub list (`:76-97`). |
 | `src/index.ts` | C `src/index.ts` | Adapt | `Plugin.define` (`:262`), provider transform (`:405-431`), `aisdk` `sdk`/`language` hooks (`:482-503`), `model.request` headers (`:504-512`), `context`/`title`/`compaction` hooks (`:513-576`), event subscription (`:1134-1164`), RPC (`:873-1132`), registry `fs.watch` (`:824-871`), generation token in model settings (`:99-100`, `:382-402`). |
@@ -63,22 +65,33 @@ Not carried over: C's Chrome indicator and `use_browser`, C's `approve` relay to
   - Opt out of noise: `turn/moderationMetadata`, `remoteControl/status/changed`, `thread/realtime/*`, `fuzzyFileSearch/*`, `fs/changed`, `rawResponse*`.
   - Do not declare `requiredHumanApproval`, `requestAttestation` or `explicitGatewayOauth`.
 - **Why not per chat:** startup is ~0.6-0.9 s (probe) plus ~0.7 s `thread/start` and ~1 s MCP startup; per-chat processes also multiply MCP servers and memory.
-- **Why not the daemon:** it is shared with the desktop app and bound to `~/.codex`; attaching would mix accounts and could disturb running desktop work. The probe confirmed plain `app-server` runs in-process (`thread/loaded/list` was empty while the desktop app ran).
+- **Why not the daemon:** see §3b. The probe confirmed plain `app-server` runs in-process (`thread/loaded/list` was empty).
 - **Idle shutdown:** dispose the process after 10 min with no active turn, no pending server request, no pending dynamic tool call and no login job. The next use respawns and resumes threads lazily.
 - **Threads stay subscribed** while the OpenCode session is open; `thread/unsubscribe` on `session.deleted` or after 30 min idle, so the server can unload (default `thread_unload_delay_secs` = 60 s after the last subscriber).
 - **Crash handling:** fail in-flight turns with an error part, mark all thread handles "needs resume", respawn on next use. Backoff after 3 crashes in 60 s.
-- **Several OpenCode plugin instances** (one per location) can each start a server for the same profile. Different threads are fine. The same thread in two servers is not: take a per-thread lease file (`O_EXCL` + pid + stale check, like C's registry lock) before `thread/resume`; if held, show "this chat is open in another OpenCode window".
+- **Several OpenCode plugin instances** (one per location) can each start a server for the same profile. Different threads are fine. The same thread in two processes is handled like the desktop case (§3b): Codex's per-thread writer lock decides, and the loser shows a local status instead of retrying. If phase 3 shows Codex does not lock, add a per-thread lease file in the plugin data folder (`O_EXCL` + pid + stale check, like C's registry lock).
 
 ---
 
 ## 3. Profiles and accounts
 
-- **Folder:** `CODEX_HOME` per profile. Default slug `codex1` -> `~/.codex1`, `codex2` -> `~/.codex2`; custom names -> `~/.codex-<slug>` (mirrors C `deriveDefaultConfigDir`, `registry.ts:353`). Stored in portable `~/` form.
+### 3a. Profiles
+- **Built-in default profile** (id `codex-default`, shown as "Codex" plus the account email), always first:
+  - Home = the `CODEX_HOME` OpenCode inherited (if the user set one for Codex), else `~/.codex`. The server is started with that value set explicitly and checked against `initialize.result.codexHome`.
+  - Not stored in the registry's `profiles` list; it cannot be removed or disabled. `removeProfile` rejects its id and the GUI shows no Remove button.
+  - Uses the user's own Codex config as is (plugins, MCP servers, memories, web search, project trust): same behaviour and cost as their Codex CLI.
+- **Onboarding** when the default home is missing, or `account/read` returns `account:null`:
+  - The provider is still listed, in a "Sign in" state; the pill opens an onboarding card, plus a one-time toast.
+  - Sign-in runs through an app-server started with that home, so `codex` creates the folder and writes the login itself; plugin code never creates it.
+  - Phase 2 checks, with a temporary `HOME`, that app-server creates a missing home. If it does not, fall back to `codex login`, which also creates it itself.
+- **Extra profiles:** one `CODEX_HOME` per account. Default slug `codex1` -> `~/.codex1`, `codex2` -> `~/.codex2`; custom names -> `~/.codex-<slug>` (mirrors C `deriveDefaultConfigDir`, `registry.ts:353`). Stored in portable `~/` form. The plugin creates these folders (`0700`) and never writes `config.toml` in them (settings travel in RPC params).
 - **Registry:** `codex-multiuser.json` in the OpenCode config dir (C `resolveRegistryPath`, `registry.ts:258-283`), format v1: `{version, profiles:[{id,name,codexHome,createdAt,updatedAt}], disabledIds, codexPath?, chatDefaults?}`.
-- **Discovery:** `~/.codexN` folders (N >= 1) are auto-discovered like C's `~/.claudeN`. `~/.codex` itself never is.
-- **Reserved ids:** C's list (`registry.ts:30-44`) plus `codex`, `codex-cli`, `chatgpt`. Slug regex and length as C.
-- **Path guards** (C `validateProfileConfigDir`, `registry.ts:414-507`): reject roots, home and its ancestors, temp, the OpenCode config dir, other profiles, and anything overlapping `~/.codex` (realpath of deepest existing ancestor, case-insensitive on win32/darwin).
-- **Add:** create the folder `0700`; do not write `config.toml` (settings travel in RPC params, see §4).
+- **Discovery:** `~/.codexN` folders (N >= 1) are auto-discovered like C's `~/.claudeN`.
+- **Reserved ids:** C's list (`registry.ts:30-44`) plus `codex`, `codex-default`, `codex-cli`, `chatgpt`. Slug regex and length as C.
+- **Path guards** for extra homes (C `validateProfileConfigDir`, `registry.ts:414-507`): reject roots, home and its ancestors, temp, the OpenCode config dir, other profiles, and anything overlapping the default home (realpath of deepest existing ancestor, case-insensitive on win32/darwin). The default home is never a target of create, move or delete.
+- **Plugin data** lives in `<OpenCode config dir>/codex-multiuser/<profileId>/` for every profile, default or not: chat -> thread map, per-chat settings, attachments, model and context-window cache, debug logs.
+
+### Login, status, logout
 - **Login** (GUI or CLI), through the profile's app-server:
   - `account/login/start {type:"chatgpt"}` -> `{loginId, authUrl}`; the GUI shows an "Open sign-in page" link (the server hosts the localhost callback). Wait for `account/login/completed {loginId, success, error}`; timeout 5 min -> `account/login/cancel`.
   - Headless: `{type:"chatgptDeviceCode"}` -> `{verificationUrl, userCode}`.
@@ -86,18 +99,42 @@ Not carried over: C's Chrome indicator and `use_browser`, C's `approve` relay to
   - On success: invalidate usage, refresh `model/list`, bump the provider generation, `ctx.provider.reload()` (C `index.ts:696-707`).
   - The `authUrl` contains PKCE state: never log it.
 - **Status:** `account/read {refreshToken:false}` -> `{account:{type,email,planType}, requiresOpenaiAuth}` (~2 s, network). Cache 30 s. The email is shown only in the GUI.
-- **Logout:** `account/logout`. **Remove:** dispose the server, revoke state, delete the folder only if the user opts in (C `assertSafeToDeleteConfigDir`, `registry.ts:513-554`).
+- **Logout:** `account/logout`. For the default profile the GUI first warns that this also signs out the Codex desktop app and CLI.
+- **Remove** (extra profiles only): dispose the server, drop the plugin data, delete the home only if the user opts in (C `assertSafeToDeleteConfigDir`, `registry.ts:513-554`).
 
-### Q1 (open): the default `~/.codex` as a profile
-Risks if it is used:
-- app-server writes into its home: rollouts (`sessions/`), sqlite state, logs, thread metadata. AGENTS.md says `~/.codex` may only be **read** through `codex`.
-- Non-ephemeral threads get `source:"vscode"` and appear in the desktop app's history and `codex resume`.
-- Concurrent writers: the desktop daemon and our server on the same sqlite/rollout store.
-- Login/logout from the plugin would sign the desktop app out.
-- The desktop config loads many plugins and MCP servers: the probe saw a ~20.7k-token baseline for "pong".
-- Shared rate limits (expected, but confusing next to separate profiles).
+### 3b. Coexistence with the Codex desktop app and CLI (default home)
+Who shares the default home:
+- the desktop app, through its daemon (`app-server daemon`, control socket `<home>/app-server-control/app-server-control.sock`; not running during the probe);
+- the `codex` TUI (originator `codex-tui`, source `cli`), `codex exec`, IDE extensions;
+- our server.
 
-**Recommendation:** leave it out of v1. If wanted later, add an explicit opt-in "Shared: default Codex" profile that is not removable, never calls login/logout or config writes, and is labelled as sharing history with the desktop app. Its turns still write rollouts, so it needs your explicit OK as an exception to the rule.
+State seen in the home (file names only, never contents):
+- SQLite databases in WAL mode (`state_5`, `thread_history_1`, `queue_1`, `logs_2`, `memories_*`, `goals_1`, `sqlite/codex.db`);
+- rollouts (`sessions/`, `archived_sessions/`), `session_index.jsonl` + `.lock`;
+- lock folders and files: `thread-writer-locks/` (empty while no thread was loaded), `project-metadata-locks/`, `.sqlite-maintenance.lock`;
+- desktop state (`.codex-global-state.*`), `config.toml`, `models_cache.json`.
+
+Design:
+- **Concurrent processes:** every Codex TUI and `exec` run is already its own process on this home, next to the desktop daemon; cross-process safety (WAL, lock files) is Codex's job. Our server is one more such process. Plugin code never touches these files and never runs maintenance (`migrate-rollouts`, `migrate-nfs-db`, `rollout/compress`).
+- **Daemon:** never connect (`proxy`), never start it (`--disable daemon_auto_start` on our spawn), never run `daemon *` commands. Reasons:
+  - its lifecycle belongs to the desktop app (`daemon update` / `restart` would kill our turns);
+  - pending approvals are replayed to other capable clients, so the desktop app could show or answer OpenCode's approvals;
+  - several features are connection-scoped.
+  - Cost: no live sync with the desktop app. Accepted.
+- **Same thread in two processes:** `thread-writer-locks/` points to one writer per thread, enforced by Codex.
+  - The plugin only resumes threads it created (its own map).
+  - If `thread/resume` or `turn/start` fails because another process holds the thread (for example the user opened the OpenCode chat in the desktop app), show a local status: "This chat is open in Codex desktop or CLI. Close it there, or Reset to continue in a new thread." Never kill, steal or retry in a loop.
+  - The exact error shape is checked in phase 3 with two of our own servers on a temporary extra-profile home (no turns on the default home needed).
+- **Visibility (verified):** `thread/list` defaults to interactive sources. The desktop app's own threads are `source:"vscode"`, originator `Codex Desktop`; ours get `source:"vscode"` with our originator, and the local server rejects originator filters. So plugin threads appear in the desktop sidebar and in `codex resume`.
+  - After the first turn, name them with `thread/name/set` (the OpenCode title) so they are recognisable. Codex writes the name.
+  - Optional setting, off by default: group them in an "OpenCode" desktop section (`threadSection/create`, `thread/section/move`).
+  - No ephemeral threads for chats: they cannot be resumed.
+- **Continued elsewhere:** before a turn on a resumed thread, compare the newest turn id (`thread/turns/list`, newest first, limit 1) with the one we recorded. If it changed, add a progress line "Continued in Codex since your last message; Codex has that context." OpenCode's transcript will not show those turns.
+- **Deleting an OpenCode chat** only forgets the mapping; the Codex thread stays. A setting, off by default, archives it with `thread/archive`.
+- **Config:** read only through `config/read`. The client's method allowlist (§11) blocks every config-writing RPC. Per-process overrides are in-memory only; keep them to `--disable daemon_auto_start`.
+- **Account changes by the desktop app or CLI** (sign-out, switch): on `account/updated` or an `unauthorized` turn error, re-read `account/read`; if the account changed, bump the provider generation and show it in the popover. The plugin never refreshes tokens itself (`refreshToken:false`).
+- **Shared limits:** the popover shows account-wide rate limits, including desktop usage.
+- **Background work from the user's config** (for example memory consolidation) is Codex's own behaviour, the same as in their CLI. The plugin does not override it; the README says so.
 
 ---
 
@@ -106,11 +143,11 @@ Risks if it is used:
 - **Catalog:** `model/list {includeHidden:false}` per profile (13 ms, local) after the first spawn; cached in plugin storage for 6 h and refreshed after login. Before any spawn, use the last cached list, else a tiny static fallback (`gpt-6.2-sol`).
   - Observed (Plus account): `gpt-6.2-sol` (default), `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.
 - **Variants = `supportedReasoningEfforts`** per model (`low, medium, high, xhigh, max`, plus `ultra` on most). Default variant = `defaultReasoningEffort`. Sent as `effort` on `thread/start`, and on `turn/start` only when it changes.
-  - `ultra` = "maximum reasoning with automatic task delegation" (spawns Codex subagents, more usage): see Q6.
+  - `ultra` = "maximum reasoning with automatic task delegation" (spawns Codex subagents, more usage): see Q5.
 - **Capabilities:** `input` from `inputModalities` (`text`, `image`), plus `pdf` handled as a file path (see §10). `tools:true`.
 - **Context limit:** `model/list` has none. Use `modelContextWindow` from the first `thread/tokenUsage/updated` (gpt-6-luna: 258400), stored per model; seed 258400 until learned. Output limit: 128k placeholder (not used for billing).
 - **Cost:** `cost: []` (subscription), as C.
-- **Fast mode:** `serviceTiers:[{id:"priority",name:"Fast"}]` ("2x speed, increased usage"). Per-chat toggle in the popover, sent as `serviceTier` (Q5). Off by default.
+- **Fast mode:** `serviceTiers:[{id:"priority",name:"Fast"}]` ("2x speed, increased usage"). Per-chat toggle in the popover, sent as `serviceTier` (Q4). Off by default.
 - **Reasoning summaries:** send `summary:"auto"` on `thread/start`. The probed config had `model_reasoning_summary:"none"`, which shows no reasoning at all.
 
 ---
@@ -166,7 +203,7 @@ All parts carry `providerMetadata[profileId].codexMultiuser = true` (C marker pa
 
 ## 6. Cost parity
 
-- **Thread per chat:** the map `OpenCode sessionID -> threadId` lives in `<CODEX_HOME>/opencode-sessions.json` with read-merge-write (C `claude-bridge.ts:650-692`). Threads are persistent so they survive restarts; `generate` uses `ephemeral:true`.
+- **Thread per chat:** the map `OpenCode sessionID -> {threadId, lastTurnId}` lives in the plugin data folder (`<OpenCode config dir>/codex-multiuser/<profileId>/sessions.json`, never in a Codex home) with read-merge-write (C `claude-bridge.ts:650-692`). Threads are persistent so they survive restarts; `generate` uses `ephemeral:true`.
 - **Only the new user message is sent.** Full history goes in only on a handoff: the first Codex turn of a chat that already has turns from another model (C `hasUnseenForeignAssistantHistory`, `claude-bridge.ts:901-925`, text handoff capped at 16k, `:965-1013`).
   - Later option: `thread/inject_items` to seed foreign history as items instead of text.
 - **Fixed at `thread/start`** (one cache prefix per chat): `model`, `effort`, `summary`, `cwd`, `sandbox`, `approvalPolicy`, `approvalsReviewer:"user"`, `dynamicTools`, `serviceTier`, `developerInstructions` (only a short, constant orchestrator note when OpenCode tools are on), no `baseInstructions`.
@@ -197,7 +234,7 @@ All parts carry `providerMetadata[profileId].codexMultiuser = true` (C marker pa
 
 - OpenCode's `plan` agent forces Plan unless the user picked a mode (C `claude-bridge.ts:2402-2406`).
 - New chats take `chatDefaults` until the first primary turn (C `:1547-1575`).
-- See Q2 for the alternative "Auto = no prompts".
+- See Q1 for the alternative "Auto = no prompts".
 
 ### Approval requests -> `ctx.permission.assert`
 Call shape as C (`claude-bridge.ts:1929-1980`): unique `source {type:"tool", messageID:"codex-approval-<id>", id}`, `metadata.codexApprovalId` for withdrawal, `save` only for concrete values without `*`/`?`.
@@ -274,20 +311,22 @@ Carry over from C's `gui.tsx` (with `codex` naming, provider check by registry m
 
 ## 10. Attachments
 
-- **Images:** save to `<CODEX_HOME>/opencode-attachments/<sha256(session)>/` (C `attachmentDirFor`, `claude-bridge.ts:838-874`) and send `{type:"localImage", path}`. Data URLs only if saving fails. Removed on `session.deleted`.
+- **Images:** save to `<OpenCode config dir>/codex-multiuser/<profileId>/attachments/<sha256(session)>/` (C `attachmentDirFor`, `claude-bridge.ts:838-874`; never inside a Codex home) and send `{type:"localImage", path}`. Data URLs only if saving fails. Removed on `session.deleted`.
 - **PDFs and other files:** no native PDF input (`inputModalities` = text, image). Save the file and add "Attached file: <path>" to the text; Codex reads it with its tools.
 - **Text file parts:** inline up to 32k characters, else saved and referenced by path.
-- The attachment folder is inside the profile home, so `read-only`/`workspace-write` sandboxes can still read it (reads are not restricted).
+- `read-only` and `workspace-write` sandboxes restrict writes, not reads, so Codex can read the attachment folder. Verify on the Windows sandbox in phase 8.
 
 ---
 
 ## 11. Security
 
 - **Credentials:** never read `auth.json`; account data only through `account/read`. API keys pass through once. `authUrl`, device codes and tokens are redacted in logs (C `debug-stream.ts:36-43`).
-- **Env per profile:** start from `process.env`, scrub `CODEX_HOME`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `CODEX_ACCESS_TOKEN`, `CODEX_REMOTE_TOKEN`, `AZURE_OPENAI_*` (case-insensitive on Windows, A `acp-client.ts:458-492`), then set `CODEX_HOME`.
+- **Env per profile:** start from `process.env`, scrub `CODEX_HOME`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `CODEX_ACCESS_TOKEN`, `CODEX_REMOTE_TOKEN`, `AZURE_OPENAI_*` (case-insensitive on Windows, A `acp-client.ts:458-492`), then set `CODEX_HOME` to the profile home (the inherited value is read first, only to locate the default home).
 - **Isolation check:** kill the server and fail if `initialize.result.codexHome` is not the profile folder.
 - **No listening ports** in v1 (dynamic tools). If the relay returns: per-chat bearer token, `timingSafeEqual`, Host check, `Origin -> 403`, body cap, revoke on reset/delete/profile removal.
-- **Path validation** as §3; reserved ids; `~/.codex` never a target of add/remove/delete.
+- **Path validation** as §3a; reserved ids; the default home is never a target of create, move or delete.
+- **No writes to the default home by plugin code:** all plugin files go to the plugin data folder. A test runs the plugin against a fake default home and asserts the plugin created or changed nothing in it.
+- **Method allowlist:** the client only sends what the plugin needs: `initialize`, `thread/start|resume|read|turns/list|name/set|unsubscribe|compact/start|archive`, `turn/start|steer|interrupt`, `model/list`, `account/read|login/start|login/cancel|logout|rateLimits/read`, `config/read`, `collaborationMode/list`, `windowsSandbox/readiness`, and `threadSection/create` + `thread/section/move` only behind their setting. Anything else (`config/value/write`, `config/batchWrite`, `plugin/*`, `marketplace/*`, `experimentalFeature/enablement/set`, `memory/reset`, `thread/delete`, `remoteControl/*`, ...) throws before it is written. Unit test.
 - **Spawn:** `shell:false`, prompts never in argv, `.cmd` shims unwrapped with C's guards (`claude-binary.ts:614-638`), process tree killed on dispose.
 - **Approvals:** `approvalsReviewer:"user"` always; server requests checked against known threads and items; unknown server methods answered `-32601` (fail closed, A `acp-client.ts:768-817`).
 - **Version gate:** require a minimum codex-cli version (from `initialize.result.userAgent`); experimental fields can change between releases.
@@ -304,7 +343,11 @@ Carry over from C's `gui.tsx` (with `codex` naming, provider check by registry m
 | New `CODEX_HOME` needs Windows sandbox setup | Check `windowsSandbox/readiness` per profile; Set up button; fail closed to Ask. |
 | Bundled plugins/MCP servers auto-installed into a new home raise the token baseline | Measure the "pong" baseline on a fresh profile; consider `disabledPluginIds` as a setting. |
 | Pending `item/tool/call` timeout for long OpenCode subagents | Test; if it times out, keep the relay as fallback. |
-| Same thread opened by two OpenCode windows | Per-thread lease file. |
+| Same thread opened by the desktop app, the CLI or a second OpenCode window | Codex's writer lock; local status, never take over. Error shape verified in phase 3; lease file as fallback. |
+| Plugin threads clutter the desktop sidebar | Named after the OpenCode chat; optional "OpenCode" section. |
+| The desktop app switches or signs out the shared account | `account/updated` / `unauthorized` -> re-read and show; provider generation bump. |
+| app-server may not create a missing default home during onboarding | Phase 2 test with a temporary `HOME`; fallback `codex login`. |
+| The user's full config raises the default profile's baseline (~20.7k tokens for "pong") | Same as their Codex CLI; stated in the README, not overridden. |
 | Codex child-thread approvals routing | Track `collabAgentToolCall.receiverThreadIds`; test with `ultra`. |
 | One server crash hits all chats of a profile | Lazy respawn + resume; crash backoff. |
 | `thread/resume` on a thread created by an older CLI (`historyMode` legacy) | Handle `deprecationNotice`; always `excludeTurns:true`. |
@@ -313,14 +356,15 @@ Carry over from C's `gui.tsx` (with `codex` naming, provider check by registry m
 
 ## 13. Open questions (need your choice)
 
-- **Q1** Default `~/.codex` as a profile? *Recommend: not in v1; maybe a later opt-in "shared" profile.*
-- **Q2** Auto mode: Codex default (`workspace-write` + `on-request`, escalations prompt) or promptless like the siblings (`workspace-write` + `never`)? *Recommend: Codex default; Full access exists for promptless.*
-- **Q3** Folder naming: `~/.codex1`, `~/.codex2`, custom `~/.codex-<slug>`? *Recommend: yes, mirrors C.*
-- **Q4** Should new profiles copy anything from `~/.codex` (MCP servers, skills, global AGENTS.md)? *Recommend: no (isolation and cost); project AGENTS.md still applies via `cwd`.*
-- **Q5** Expose Fast mode (`priority` tier, 2x usage)? *Recommend: popover switch, off by default.*
-- **Q6** Expose `ultra` effort (automatic subagents, more usage)? *Recommend: yes, labelled.*
-- **Q7** OpenCode tools default on, accepting "tool set frozen per chat"? *Recommend: on, as C's default.*
-- **Q8** Mid-turn messages: native `turn/steer` (recommended) or the siblings' supersede?
+- **Q1** Auto mode: Codex default (`workspace-write` + `on-request`, escalations prompt) or promptless like the siblings (`workspace-write` + `never`)? *Recommend: Codex default; Full access exists for promptless.*
+- **Q2** Extra-profile folder naming: `~/.codex1`, `~/.codex2`, custom `~/.codex-<slug>`? *Recommend: yes, mirrors C.*
+- **Q3** Should extra profiles copy anything from the default home's config (MCP servers, skills, global AGENTS.md)? *Recommend: no (isolation and cost); project AGENTS.md still applies via `cwd`.*
+- **Q4** Expose Fast mode (`priority` tier, 2x usage)? *Recommend: popover switch, off by default.*
+- **Q5** Expose `ultra` effort (automatic subagents, more usage)? *Recommend: yes, labelled.*
+- **Q6** OpenCode tools default on, accepting "tool set frozen per chat"? *Recommend: on, as C's default.*
+- **Q7** Mid-turn messages: native `turn/steer` (recommended) or the siblings' supersede?
+- **Q8** Desktop sidebar: name plugin threads after the OpenCode chat (recommend: yes) and group them in an "OpenCode" section (recommend: off by default)?
+- **Q9** Deleting an OpenCode chat: also archive the Codex thread? *Recommend: no by default; the thread may be open in the desktop app.*
 
 ---
 
@@ -334,8 +378,8 @@ Each phase ends green on `bun test` and `npx tsc --noEmit`, and is committed sep
 |---|---|---|
 | 0 | Scaffold: package.json, tsconfig, vite configs, `private-fs`, `debug-stream`, `src/protocol.ts`, fake server | Fake server self-test |
 | 1 | `app-server-client.ts`, `codex-binary.ts`, env build, version gate, `codexHome` check, idle shutdown, crash backoff | Framing (split UTF-8, overflow), id matching, server requests, write failure, exit, kill |
-| 2 | `registry.ts`, profiles, `auth.ts` (login/status/logout via app-server), CLI | Registry lock/guards (incl. `~/.codex`), login state machine vs fake, CLI exit codes |
-| 3 | Providers from `model/list`, `index.ts` wiring, thread map, start/resume, `turn/start`, text/reasoning/usage, interrupt, local title/compaction | Bridge turns vs fake; usage math; resume after respawn. Manual live check on the smallest model, plus the cache probe |
+| 2 | `registry.ts`, built-in default profile + onboarding, extra profiles, `auth.ts` (login/status/logout via app-server), plugin data folder, CLI | Registry lock/guards (default home never created/moved/deleted), onboarding with a missing home, login state machine vs fake, "no writes in the default home" test, CLI exit codes |
+| 3 | Providers from `model/list`, `index.ts` wiring, method allowlist, thread map, start/resume, `turn/start`, text/reasoning/usage, interrupt, local title/compaction, thread naming, "held by another process" and "continued elsewhere" handling | Bridge turns vs fake; usage math; resume after respawn; allowlist. Live, with your OK and on a temporary extra-profile home: writer-lock behaviour with two servers, plus the cache probe on the smallest model |
 | 4 | Item translation: command, file change, MCP, web search, plan/todo, subagent progress, errors and limit messages | Fixture-driven translator tests |
 | 5 | Approvals and modes, `codex.*` default ask, withdrawal, Plan mode, Windows sandbox readiness | Every request type, every outcome, mode -> params |
 | 6 | Dynamic tools, multi-step continuation, question bridge, `turn/steer` | Step split/resume, buffered parts, steer fallback, timeouts |
