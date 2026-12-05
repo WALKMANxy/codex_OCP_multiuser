@@ -49,6 +49,7 @@ interface BridgeOptions {
   cancelPermission?(sessionId: string, approvalId: string): Promise<void>
   onBackgroundError?(error: unknown): void
   toolTimeoutMs?: number
+  interruptTimeoutMs?: number
 }
 
 interface Handle {
@@ -941,10 +942,20 @@ export class CodexBridge {
 
   private sendInterrupt(run: Run) {
     if (!run.handle || !run.turnId || run.interruptTimer) return
-    const { client, threadId } = run.handle
+    const handle = run.handle
+    const { client, threadId } = handle
     run.interruptTimer = setTimeout(() => {
-      if (!run.finishing) void this.servers.stop(run.profile.id).catch(this.options.onBackgroundError ?? (() => {}))
-    }, INTERRUPT_TIMEOUT_MS)
+      if (run.finishing) return
+      // Codex did not stop this turn in time. Give up on it locally only: other chats may share
+      // this app-server, so it is stopped only when nobody else is using it.
+      if (this.handles.get(run.key) === handle) {
+        clearTimeout(handle.idle)
+        this.handles.delete(run.key)
+      }
+      void this.finish(run, undefined, new Error("Codex did not stop the turn in time; it was abandoned."))
+        .then(() => this.servers.stopIfUnused(run.profile.id, client))
+        .catch(this.options.onBackgroundError ?? (() => {}))
+    }, this.options.interruptTimeoutMs ?? INTERRUPT_TIMEOUT_MS)
     run.interruptTimer.unref?.()
     void client.request("turn/interrupt", { threadId, turnId: run.turnId }).catch(() => {})
   }

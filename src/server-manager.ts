@@ -134,6 +134,14 @@ export class ServerManager {
     await entry.closing
   }
 
+  /** Stops this profile's server only if it is still `client` and nothing holds a lease on it. */
+  async stopIfUnused(profileId: string, client: AppServerClient): Promise<boolean> {
+    const entry = this.entries.get(profileId)
+    if (!entry || entry.client !== client || entry.users > 0) return false
+    await this.stop(profileId)
+    return true
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     await Promise.all([...this.entries.keys()].map((id) => this.stop(id)))

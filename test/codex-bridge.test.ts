@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { setTimeout as sleep } from "node:timers/promises"
 import { CodexBridge, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
 import { serverFixture } from "./server-fixture.js"
@@ -350,3 +351,48 @@ test("a native writer lock yields a local status and never starts a replacement 
     await fixture.dispose()
   }
 })
+
+test("a turn that ignores interrupt is abandoned locally without killing other chats on the shared server", async () => {
+  const fixture = await serverFixture({ turns: [[{ sleep: 20_000 }], [{ sleep: 1_500 }, delta("B done"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, interruptTimeoutMs: 300,
+    selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const abort = new AbortController()
+    const a = drain((await model.doStream({ ...call("A", "a1", "chat-a"), abortSignal: abort.signal })).stream)
+    await sleep(300)
+    const b = drain((await model.doStream(call("B", "b1", "chat-b"))).stream)
+    await sleep(300)
+    abort.abort()
+    const partsA = await a
+    expect(partsA.some((part) => part.type === "error" && String(part.error).includes("did not stop the turn in time"))).toBe(true)
+    const partsB = await b
+    expect(partsB.filter((part) => part.type === "error")).toEqual([])
+    expect(partsB.some((part) => part.type === "text-delta" && part.delta === "B done")).toBe(true)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+}, 15_000)
+
+test("an abandoned turn stops the server only when no other chat uses it", async () => {
+  const fixture = await serverFixture({ turns: [[{ sleep: 20_000 }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, interruptTimeoutMs: 300,
+    selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const exited = new Promise<void>((resolve) => fixture.manager.subscribe({ exit: () => resolve() }))
+    const abort = new AbortController()
+    const parts = drain((await bridge.model(fixture.profile, "gpt-test").doStream({ ...call("A", "a1", "chat-a"), abortSignal: abort.signal })).stream)
+    await sleep(300)
+    abort.abort()
+    await parts
+    await exited
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+}, 15_000)
