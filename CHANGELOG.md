@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-05)
 
 ### Added
 - **Codex accounts as OpenCode providers:** one provider per profile, each backed by its own `codex app-server` process and `CODEX_HOME`. The default `~/.codex` is the first profile and is protected; extra profiles live in `~/.codex1`, `~/.codex2`, `~/.codex-<name>`. Plugin data is stored outside every Codex home.
