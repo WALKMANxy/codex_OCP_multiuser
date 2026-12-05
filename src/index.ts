@@ -57,7 +57,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const settings = new ChatSettings(paths)
   const sandbox = new WindowsSandbox(servers)
   let rpcEvents: { emit?: (name: string, data: unknown) => unknown } | undefined
-  const emit = (name: "usageChanged" | "profilesChanged" | "loginChanged", data: unknown) => {
+  const emit = (name: "usageChanged" | "profilesChanged" | "loginChanged" | "activityChanged", data: unknown) => {
     if (stopping || typeof rpcEvents?.emit !== "function") return
     try {
       void Promise.resolve(rpcEvents.emit(name, data)).catch(() => {})
@@ -91,6 +91,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const bridge = new CodexBridge(servers, {
     paths,
     cwd,
+    // Live subagent status for the pill and popover (throttled by the bridge; never stored).
+    onActivity: (profileId, sessionID, items) => emit("activityChanged", { profileId, sessionID, items }),
     profileActive: (profile) => !stopping && available(profile.id)?.codexHome === profile.codexHome,
     selection: async (profile, model, effort, sessionID, agent) => {
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
@@ -394,6 +396,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       getUsage: async (input) => {
         const { profileId, force } = input as ProfileInput & { force?: boolean }
         return usage.get(profileFor(profileId), force === true)
+      },
+      getActivity: async (input) => {
+        const { profileId, sessionID } = input as ProfileInput & { sessionID: string }
+        return { items: bridge.getActivity(profileId, sessionID) }
       },
       getChatDefaults: async () => defaults,
       setChatDefaults: async (input) => {

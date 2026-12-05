@@ -103,6 +103,42 @@ test("turns send only new user input, resume after process replacement and repor
   }
 })
 
+test("a subagent's child-thread work feeds the live status only; the chat gets start and finish lines", async () => {
+  const child = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+  const fixture = await serverFixture({
+    turns: [[
+      notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "counter" } }),
+      child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
+      child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: "." } }),
+      child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: "." } }),
+      { sleep: 50 },
+      notify("item/completed", { item: { type: "subAgentActivity", id: "a2", kind: "completed", agentThreadId: "kid", agentPath: "counter" } }),
+      delta("done"),
+      { complete: "completed" },
+    ]],
+  })
+  const events: { sessionId: string; items: any[] }[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir,
+    paths: { homeDir: fixture.dir },
+    selection: (_, model, effort) => ({ model, effort, fast: false }),
+    onActivity: (_profileId, sessionId, items) => events.push({ sessionId, items: [...items] }),
+  })
+  try {
+    const single = call("count", "u1", "act-chat")
+    single.prompt = single.prompt.slice(-1)
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(single)).stream)
+    const lines = parts.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")
+    expect(lines).toMatch(/^▸ Subagent counter started\n✓ Subagent counter completed in \d+s · 2 tools\n$/)
+    expect(events[0]).toMatchObject({ sessionId: "act-chat", items: [{ id: "kid", label: "counter", tools: 0 }] })
+    expect(events.at(-1)?.items).toEqual([])
+    expect(bridge.getActivity(fixture.profile.id, "act-chat")).toEqual([])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a failed first turn leaves the thread to be named by the retry", async () => {
   const fixture = await serverFixture({ turns: [[{ complete: "failed", error: { message: "boom" } }], [{ complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {

@@ -27,6 +27,17 @@ const sessionInput = {
   required: ["profileId", "sessionID"],
   additionalProperties: false,
 } as const
+/** A subagent running now in a chat (live status; never stored). */
+const activityItem = {
+  type: "object",
+  properties: {
+    id: str, kind: { type: "string", enum: ["subagent"] }, label: str, description: str,
+    startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str,
+  },
+  required: ["id", "kind", "label", "startedAt", "tools"],
+  additionalProperties: false,
+} as const
+const activityList = { type: "array", items: activityItem } as const
 const removed = {
   type: "object", properties: { ...list.properties, deletedHome: bool },
   required: ["profiles", "deletedHome"], additionalProperties: false,
@@ -151,6 +162,10 @@ export const CodexMultiuserRpc = Rpc.define({
       input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
       output: usage,
     },
+    getActivity: {
+      input: sessionInput,
+      output: { type: "object", properties: { items: activityList }, required: ["items"], additionalProperties: false },
+    },
     getChatDefaults: { input: { type: "object", additionalProperties: false }, output: chatDefaults },
     setChatDefaults: { input: chatDefaultsPatch, output: chatDefaults },
     suggestProfile: {
@@ -160,6 +175,14 @@ export const CodexMultiuserRpc = Rpc.define({
   },
   events: {
     usageChanged: { schema: usage },
+    activityChanged: {
+      schema: {
+        type: "object",
+        properties: { profileId: str, sessionID: str, items: activityList },
+        required: ["profileId", "sessionID", "items"],
+        additionalProperties: false,
+      },
+    },
     loginChanged: {
       schema: { ...login, properties: { ...login.properties, profileId: str }, required: ["profileId", "phase"] },
     },

@@ -15,7 +15,7 @@ import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, threadNamed, type StoredThread } from "./thread-store.js"
 import { availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
-import { TurnTranslator } from "./turn-translator.js"
+import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
@@ -48,6 +48,8 @@ interface BridgeOptions {
   assertPermission?(input: ApprovalInput): Promise<void>
   cancelPermission?(sessionId: string, approvalId: string): Promise<void>
   onBackgroundError?(error: unknown): void
+  /** Running subagents of a chat changed (throttled; an empty list once nothing runs). */
+  onActivity?(profileId: string, sessionId: string, items: readonly SubagentActivity[]): void
   toolTimeoutMs?: number
   interruptTimeoutMs?: number
 }
@@ -186,6 +188,10 @@ export class CodexBridge {
   private readonly compacting = new Map<string, Promise<void>>()
   private readonly unsubscribe: () => void
   private disposed = false
+  /** Live subagent status per chat ("<profile>|<session>"), from that chat's newest turn only. */
+  private readonly activity = new Map<string, SubagentActivity[]>()
+  private readonly activityOwners = new Map<string, object>()
+  private readonly activityEmits = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -680,7 +686,18 @@ export class CodexBridge {
     if (!turn?.id) throw new Error("Codex did not return a turn ID")
     handle.settings = desired
     handle.plan = plan
-    run.translator = new TurnTranslator({ threadId: handle.threadId, turnId: turn.id })
+    const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
+    const translator: TurnTranslator = new TurnTranslator({
+      threadId: handle.threadId,
+      turnId: turn.id,
+      ...(activityKey ? { onActivity: () => this.setActivity(activityKey, translator, translator.activity) } : {}),
+    })
+    if (activityKey) {
+      // This turn's status replaces any earlier turn's (whose late updates are ignored).
+      if (this.activity.has(activityKey)) this.setActivity(activityKey, null, [])
+      this.activityOwners.set(activityKey, translator)
+    }
+    run.translator = translator
     run.turnId = turn.id
     run.started.resolve(true)
     const early = run.early.splice(0)
@@ -764,6 +781,8 @@ export class CodexBridge {
       run.approvalItems.set(`${threadId}\0${params.item.id}`, params.item)
     } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.item?.id}`)
     if (child) {
+      // A subagent's own work: only its live status (tool count, latest action).
+      if (method === "item/started") run.translator?.noteChildItem(threadId, params.item)
       if (method === "turn/completed") {
         for (const [id, pending] of run.approvals) if (pending.threadId === threadId) this.withdrawApproval(run, id, true)
         for (const [id, pending] of run.pendingTools) if (pending.threadId === threadId) this.completeTool(run, id, pending.cancel("The Codex child turn ended."))
@@ -919,7 +938,10 @@ export class CodexBridge {
       if (request.id !== undefined && handle) this.rejectRequest(handle.client, request.id, request.method, request.params)
     }
     for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn ended."))
+    // Subagents this turn still follows: a line saying so, and out of the live status.
+    const ended = run.translator?.endTurn() ?? []
     if (run.step || run.deliveredTools.size) {
+      for (const part of ended) this.emit(run, part)
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       const info = turn?.error?.codexErrorInfo
       if (info === "unauthorized") this.options.unauthorized?.(run.profile)
@@ -1175,7 +1197,47 @@ export class CodexBridge {
     }
   }
 
+  /** Subagents running now in a chat (live status for the GUI). */
+  getActivity(profileId: string, sessionId: string): SubagentActivity[] {
+    return (this.activity.get(`${profileId}|${sessionId}`) ?? []).map((a) => ({ ...a }))
+  }
+
+  /**
+   * Records a chat's running subagents as reported by `owner` (one turn's translator); an older
+   * turn's late reports are ignored. GUI updates go out at most about once a second, except that
+   * "nothing running" goes out at once.
+   */
+  private setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
+    if (owner && this.activityOwners.get(key) !== owner) return
+    if (items.length === 0 && !this.activity.has(key) && !this.activityEmits.get(key)?.timer) return
+    if (items.length === 0) this.activity.delete(key)
+    else this.activity.set(key, items)
+    const emit = () => {
+      const state = this.activityEmits.get(key)
+      if (state?.timer) clearTimeout(state.timer)
+      if (this.activity.has(key)) this.activityEmits.set(key, { at: Date.now() })
+      else this.activityEmits.delete(key)
+      const i = key.indexOf("|")
+      try {
+        this.options.onActivity?.(key.slice(0, i), key.slice(i + 1), this.getActivity(key.slice(0, i), key.slice(i + 1)))
+      } catch {}
+    }
+    const state = this.activityEmits.get(key)
+    if (items.length === 0 || !state) return emit()
+    if (state.timer) return
+    const wait = 1_000 - (Date.now() - state.at)
+    if (wait <= 0) return emit()
+    state.timer = setTimeout(emit, wait)
+    state.timer.unref?.()
+  }
+
+  private clearActivity(key: string): void {
+    this.activityOwners.delete(key)
+    this.setActivity(key, null, [])
+  }
+
   async deleteSession(profileId: string, sessionId: string) {
+    this.clearActivity(`${profileId}|${sessionId}`)
     await this.forget(profileId, sessionId)
     await this.attachments.remove(profileId, sessionId)
   }
@@ -1186,6 +1248,7 @@ export class CodexBridge {
     this.handles.clear()
     for (const run of this.continuations.values()) this.clearContinuation(run)
     for (const run of this.active.values()) this.interrupt(run)
+    for (const key of new Set([...this.activity.keys(), ...this.activityEmits.keys()])) this.clearActivity(key)
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()

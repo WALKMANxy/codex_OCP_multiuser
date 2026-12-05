@@ -79,7 +79,7 @@ test("every RPC method in the schema has a handler", () => {
   const methods = [
     "listProfiles", "addProfile", "removeProfile", "accountStatus", "startLogin", "loginState", "cancelLogin", "logout",
     "chatState", "setMode", "setCodeMode", "sandboxReadiness", "setupSandbox", "setFast", "resetSession", "compactSession",
-    "getUsage", "getChatDefaults", "setChatDefaults", "suggestProfile",
+    "getUsage", "getActivity", "getChatDefaults", "setChatDefaults", "suggestProfile",
   ]
   expect(Object.keys(rpc).sort()).toEqual([...methods].sort())
 })

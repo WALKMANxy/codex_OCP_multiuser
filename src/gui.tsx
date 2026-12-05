@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, getOwner, onCleanup, runWithOwner, untrack, type Accessor, type JSX, type Setter } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, getOwner, onCleanup, runWithOwner, untrack, type Accessor, type JSX, type Setter } from "solid-js"
 import {
   Command,
   ComposerPill,
@@ -51,14 +51,36 @@ interface Client {
   sandboxReadiness: Call<{ profileId: string }, { status: Sandbox }>
   setupSandbox: Call<{ profileId: string; mode: "elevated" | "unelevated" }, { ok: boolean }>
   getUsage: Call<{ profileId: string; force?: boolean }, Usage>
+  getActivity: Call<{ profileId: string; sessionID: string }, { readonly items: readonly Activity[] }>
   getChatDefaults: Call<Record<string, never>, ChatDefaults>
   setChatDefaults: Call<Partial<ChatDefaults>, ChatDefaults>
   suggestProfile: Call<{ name?: string; id?: string }, Suggestion>
   readonly events?: {
     on(name: "usageChanged", handler: (event: { readonly data: Usage }) => void, options?: { signal?: AbortSignal }): () => void
+    on(name: "activityChanged", handler: (event: { readonly data: { readonly profileId: string; readonly sessionID: string; readonly items: readonly Activity[] } }) => void, options?: { signal?: AbortSignal }): () => void
     on(name: "profilesChanged", handler: (event: { readonly data: { reason: string } }) => void, options?: { signal?: AbortSignal }): () => void
     on(name: "loginChanged", handler: (event: { readonly data: Login & { readonly profileId: string } }) => void, options?: { signal?: AbortSignal }): () => void
   }
+}
+
+/** A Codex subagent running now in a chat (live status from the server; never stored). */
+interface Activity {
+  readonly id: string
+  readonly kind: "subagent"
+  readonly label: string
+  readonly description?: string
+  readonly startedAt: number
+  readonly tools: number
+  readonly lastAction?: string
+}
+
+/** `45s`, `4m 12s`, `1h 3m`. */
+function formatElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
 }
 
 const MODES: ReadonlyArray<{ readonly id: Mode; readonly label: string; readonly detail: string }> = [
@@ -115,6 +137,12 @@ const css = `
 .cxm-seg[aria-pressed="true"] { border-color: var(--v2-border-border-strong, rgba(255,255,255,.3)); background: var(--v2-background-bg-weak, rgba(255,255,255,.06)); }
 .cxm-seg:disabled { opacity: .6; cursor: default; }
 .cxm-hint { margin: 0; font-size: 12px; color: var(--v2-text-text-weak, #a3a3a3); }
+.cxm-act { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cxm-act-top { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.cxm-act-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cxm-act-stats { flex-shrink: 0; font-variant-numeric: tabular-nums; font-size: 11.5px; color: var(--v2-text-text-weak, #a3a3a3); }
+.cxm-act-action { padding-left: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px;
+  font-family: var(--v2-font-family-mono, ui-monospace, monospace); color: var(--v2-text-text-weak, #a3a3a3); }
 .cxm-note { margin: 0; font-size: 12px; color: var(--v2-state-fg-warning, #f59e0b); }
 .cxm-alert { display: flex; gap: 6px; padding: 6px 8px; border-radius: 6px; font-size: 12px;
   background: var(--v2-state-bg-danger, rgba(248,113,113,.1)); color: var(--v2-state-fg-danger, #f87171); }
@@ -179,6 +207,23 @@ export default Plugin.define({
     const usageLoading = signalMap<boolean>()
     const sandboxes = signalMap<Sandbox>()
     const requested = new Set<string>()
+    /** Running subagents per chat (`<session>\0<profile>`); a newer push always beats an older fetch. */
+    const activities = signalMap<readonly Activity[]>()
+    const activityGen = new Map<string, number>()
+    const bumpActivity = (key: string) => {
+      const next = (activityGen.get(key) ?? 0) + 1
+      activityGen.set(key, next)
+      return next
+    }
+    const loadActivity = (sessionID: string, profileId: string, directory?: string) => {
+      if (!sessionID || !profileId) return
+      const key = `${sessionID}\0${profileId}`
+      const gen = bumpActivity(key)
+      void rpc().getActivity({ profileId, sessionID }, opts(directory)).then(
+        ({ items }) => { if (!ctx.signal.aborted && activityGen.get(key) === gen) activities.get(key)[1](items) },
+        () => {},
+      )
+    }
 
     let profilesPromise: Promise<readonly Profile[] | undefined> | undefined
     const loadProfiles = (directory?: string, force = false) => {
@@ -254,6 +299,12 @@ export default Plugin.define({
     if (events && hasEvents) {
       unsubs.push(
         events.on("usageChanged", ({ data }) => { if (data?.profileId) usages.get(data.profileId)[1](data) }, { signal: ctx.signal }),
+        events.on("activityChanged", ({ data }) => {
+          if (!data?.profileId || !data.sessionID || !Array.isArray(data.items)) return
+          const key = `${data.sessionID}\0${data.profileId}`
+          bumpActivity(key)
+          activities.get(key)[1](data.items)
+        }, { signal: ctx.signal }),
         events.on("profilesChanged", () => { void loadProfiles(currentTarget()?.directory, true) }, { signal: ctx.signal }),
         events.on("loginChanged", ({ data }) => {
           if (!data?.profileId) return
@@ -442,6 +493,16 @@ export default Plugin.define({
       const mode = (): Mode => chat()?.mode ?? defaults()?.mode ?? "auto"
       const codeMode = () => chat()?.codeMode ?? defaults()?.codeMode ?? true
       const fast = () => chat()?.fast ?? defaults()?.fast ?? false
+      // Running subagents, updated in place; the elapsed clock runs only while any run.
+      const running = (): readonly Activity[] => (profileId() ? activities.get(key())[0]() ?? [] : [])
+      const anyRunning = createMemo(() => running().length > 0)
+      const [clock, setClock] = createSignal(Date.now())
+      createEffect(() => {
+        if (!anyRunning()) return
+        setClock(Date.now())
+        const timer = setInterval(() => setClock(Date.now()), 1_000)
+        onCleanup(() => clearInterval(timer))
+      })
       const loadSandbox = (pid: string, dir?: string) =>
         rpc().sandboxReadiness({ profileId: pid }, opts(dir)).then(({ status }) => sandboxes.get(pid)[1](status), () => {})
 
@@ -452,6 +513,7 @@ export default Plugin.define({
         if (!pid) return
         untrack(() => {
           void loadChat(sid, pid, dir)
+          loadActivity(sid, pid, dir)
           void refreshAccount(pid, dir)
           void loadUsage(pid, dir)
           void loadSandbox(pid, dir)
@@ -559,6 +621,27 @@ export default Plugin.define({
             <p class="cxm-hint">Reasoning effort is the model variant (low to ultra) in the model picker.</p>
           </div>
 
+          <Show when={anyRunning()}>
+            <div class="cxm-sec">
+              <span class="cxm-sec-title">Running now</span>
+              <For each={running()}>
+                {(item) => (
+                  <div class="cxm-act">
+                    <div class="cxm-act-top">
+                      <ctx.ui.Loader size="small" />
+                      <span class="cxm-act-label" title={item.description ?? item.label}>{item.label}</span>
+                      <span class="cxm-act-stats">
+                        {formatElapsed(clock() - item.startedAt)}
+                        {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
+                      </span>
+                    </div>
+                    <Show when={item.lastAction}>{(action) => <span class="cxm-act-action" title={action()}>{action()}</span>}</Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+
           <Show when={profileId()}>{(pid) => <UsageCard profileId={pid()} directory={directory()} />}</Show>
 
           <Show when={sandbox() === "notConfigured" || sandbox() === "updateRequired"}>
@@ -612,7 +695,15 @@ export default Plugin.define({
             if (!untrack(readUsage)) void loadUsage(providerID, directory)
           })
         }
-        const label = MODE_LABEL[readChat()?.mode ?? defaults()?.mode ?? "auto"]
+        const [readActivity] = untrack(() => activities.get(chatKey))
+        if (!requested.has(`activity\0${chatKey}`)) {
+          requested.add(`activity\0${chatKey}`)
+          queueMicrotask(() => loadActivity(sessionID, providerID, directory))
+        }
+        // Running subagents: "3 agents · Auto" (live status; the chat only has start/finish lines).
+        const runningCount = readActivity()?.length ?? 0
+        const modeLabel = MODE_LABEL[readChat()?.mode ?? defaults()?.mode ?? "auto"]
+        const label = runningCount > 0 ? `${runningCount} ${runningCount === 1 ? "agent" : "agents"} · ${modeLabel}` : modeLabel
         const account = readAccount()
         const usage = readUsage()
         let tone: ComposerPillTone | undefined = account?.signInRequired ? "warning" : undefined
