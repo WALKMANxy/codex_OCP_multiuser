@@ -6,6 +6,8 @@ import { resolvePluginDataDir, withFileLock, writePrivateJson, type ResolveProfi
 export interface StoredThread {
   threadId: string
   lastTurnId?: string
+  /** The thread got the chat's title (`thread/name/set`). Absent in older entries: see {@link threadNamed}. */
+  named?: boolean
   lastUserMessageId?: string
   lastCoveredUserMessageId?: string
   handoffCheckpoint?: string
@@ -21,6 +23,11 @@ export async function readPrivateJson(path: string): Promise<unknown> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
     throw error
   }
+}
+
+/** Entries written before `named` existed were named on their first completed turn. */
+export function threadNamed(entry: StoredThread): boolean {
+  return entry.named ?? !!entry.lastUserMessageId
 }
 
 function storedThread(value: unknown): value is StoredThread {

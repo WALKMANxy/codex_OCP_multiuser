@@ -13,7 +13,7 @@ import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
 import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
-import { ThreadStore, type StoredThread } from "./thread-store.js"
+import { ThreadStore, threadNamed, type StoredThread } from "./thread-store.js"
 import { availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
 import { TurnTranslator } from "./turn-translator.js"
 
@@ -939,17 +939,22 @@ export class CodexBridge {
         // Only a completed turn consumes the user message: a retry after a failed or interrupted
         // turn must start a new turn instead of being skipped as already sent.
         const completed = turn?.status === "completed"
+        // Named after the first completed turn, not the first turn: a failed first turn still
+        // leaves the thread to be named on the retry.
+        let named = threadNamed(run.stored)
+        if (!named && run.title && completed && !handle.client.closed) {
+          named = await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
+            .then(() => true, (error: unknown) => { this.options.onBackgroundError?.(error); return false })
+        }
         await this.threads.set(run.profile.id, run.sessionId, {
           ...run.stored, lastTurnId,
+          ...(named ? { named: true } : {}),
           ...(completed ? {
             lastUserMessageId: run.userMessageId,
             lastCoveredUserMessageId: run.lastCoveredUserId ?? run.userMessageId,
             handoffCheckpoint: run.handoffCheckpoint ?? run.stored.handoffCheckpoint,
           } : {}),
         })
-        if (!run.stored.lastTurnId && run.title && completed && !handle.client.closed) {
-          await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
-        }
       }
     } catch (error) {
       this.options.onBackgroundError?.(error)

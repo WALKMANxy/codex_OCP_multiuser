@@ -101,6 +101,27 @@ test("turns send only new user input, resume after process replacement and repor
   }
 })
 
+test("a failed first turn leaves the thread to be named by the retry", async () => {
+  const fixture = await serverFixture({ turns: [[{ complete: "failed", error: { message: "boom" } }], [{ complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    session: async () => ({ title: "Named chat" }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("first", "u1"))).stream)
+    expect((await fixture.log()).some((message) => message.method === "thread/name/set")).toBe(false)
+    await drain((await model.doStream(call("first", "u1"))).stream)
+    await drain((await model.doStream(call("second", "u2"))).stream)
+    const names = (await fixture.log()).filter((message) => message.method === "thread/name/set").map((message) => message.params)
+    expect(names).toEqual([{ threadId: "thread-1", name: "Named chat" }])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("an admitted follow-up steers the active turn and is not resubmitted", async () => {
   const fixture = await serverFixture({
     turns: [[delta("partial"), { sleep: 200 }, { complete: "completed" }]],
