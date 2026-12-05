@@ -695,7 +695,7 @@ describe("TurnTranslator", () => {
       })
       expect(closed.map((p) => p.type)).toEqual(["text-end", "reasoning-start", "reasoning-delta", "reasoning-end"])
       expect((closed[2] as any).delta).toBe(
-        "▸ Subagent spawnAgent (gpt-6-luna): Audit src/protocol.ts\n▸ Subagent auditor started (gpt-6-luna)\n",
+        "▸ Subagent auditor started (gpt-6-luna): Audit src/protocol.ts\n",
       )
 
       // Collab completion emitted immediately since no block is open
@@ -715,7 +715,57 @@ describe("TurnTranslator", () => {
           agentsStates: { "child-1": { status: "completed", message: "No issues found" } },
         },
       })
-      expect((done[1] as any).delta).toBe("✓ Subagent spawnAgent completed: No issues found\n")
+      expect((done[1] as any).delta).toMatch(/^✓ Subagent auditor completed in \d+s: No issues found\n$/)
+    })
+  })
+
+  describe("lean subagent activity", () => {
+    const deltas = (parts: any[]) => parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
+    test("start and finish lines only; agent management calls and child work only feed the live status", () => {
+      let clock = 0
+      let changes = 0
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => clock, onActivity: () => changes++ })
+      const all: any[] = []
+      const feed = (method: string, item: any) => all.push(...tr.handle(method, { ...base(), item }))
+      feed("item/started", { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "inProgress", receiverThreadIds: ["kid"], prompt: "Count files", model: "gpt-6-luna", agentsStates: {} })
+      feed("item/started", { type: "subAgentActivity", id: "s1", kind: "started", agentThreadId: "kid", agentPath: "counter" })
+      feed("item/completed", { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed", receiverThreadIds: ["kid"], prompt: null, agentsStates: { kid: { status: "running", message: null } } })
+      // A wait loop: no chat lines.
+      for (let i = 0; i < 20; i++) {
+        feed("item/started", { type: "collabAgentToolCall", id: `w${i}`, tool: "wait", status: "inProgress", receiverThreadIds: ["kid"], agentsStates: {} })
+        feed("item/completed", { type: "collabAgentToolCall", id: `w${i}`, tool: "wait", status: "completed", receiverThreadIds: ["kid"], agentsStates: { kid: { status: "running", message: null } } })
+      }
+      feed("item/started", { type: "subAgentActivity", id: "s2", kind: "interacted", agentThreadId: "kid", agentPath: "counter" })
+      tr.noteChildItem("kid", { type: "commandExecution", id: "c1", command: "ls -1 | wc -l" })
+      tr.noteChildItem("kid", { type: "webSearch", id: "c2", query: "token=abcdefgh12345678" })
+      tr.noteChildItem("someone-else", { type: "commandExecution", id: "c3", command: "x" })
+      expect(tr.activity).toMatchObject([{ id: "kid", label: "counter", description: "Count files", tools: 2 }])
+      expect(tr.activity[0].lastAction).not.toContain("abcdefgh12345678")
+      expect(changes).toBeGreaterThan(0)
+      clock = 75_000
+      feed("item/completed", { type: "collabAgentToolCall", id: "wend", tool: "wait", status: "completed", receiverThreadIds: ["kid"], agentsStates: { kid: { status: "completed", message: "42 files" } } })
+      feed("item/completed", { type: "subAgentActivity", id: "s3", kind: "completed", agentThreadId: "kid", agentPath: "counter" })
+      all.push(...tr.endTurn(), ...tr.finish())
+      expect(deltas(all)).toBe("▸ Subagent counter started (gpt-6-luna): Count files\n✓ Subagent counter completed in 1m 15s · 2 tools: 42 files\n")
+      expect(all.filter((p) => p.type === "reasoning-start")).toHaveLength(2)
+      expect(tr.activity).toEqual([])
+    })
+
+    test("an agent still running at the end of the turn is said so, and leaves the live status", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      const parts = tr.handle("item/started", { ...base(), item: { type: "subAgentActivity", id: "s1", kind: "started", agentThreadId: "kid", agentPath: "worker" } })
+      parts.push(...tr.endTurn())
+      expect(deltas(parts)).toBe("▸ Subagent worker started\n• Subagent worker still running when the turn ended (after 0s)\n")
+      expect(tr.activity).toEqual([])
+      // Late events for it don't bring it back.
+      tr.handle("item/completed", { ...base(), item: { type: "subAgentActivity", id: "s9", kind: "completed", agentThreadId: "kid" } })
+      expect(tr.endTurn()).toEqual([])
+    })
+
+    test("a spawn that failed without an agent says so", () => {
+      const tr = new TurnTranslator({ threadId: THREAD })
+      const parts = tr.handle("item/completed", { ...base(), item: { type: "collabAgentToolCall", id: "x", tool: "spawnAgent", status: "failed", receiverThreadIds: [], prompt: "Do it", agentsStates: {} } })
+      expect(deltas(parts)).toBe("✗ Subagent couldn't start: Do it\n")
     })
   })
 

@@ -6,6 +6,30 @@ export const MAX_TOOL_RESULT_CHARS = 30_000
 /** Max characters of a progress/subagent line snippet. */
 const MAX_PROGRESS_SNIPPET = 160
 const MAX_TITLE_CHARS = 80
+/** Max characters of a subagent's latest action in the live status. */
+const MAX_ACTIVITY_ACTION = 120
+
+/** A Codex subagent (child thread) running now, for the GUI's live status; never in the chat. */
+export interface SubagentActivity {
+  readonly id: string
+  readonly kind: "subagent"
+  label: string
+  description?: string
+  readonly startedAt: number
+  tools: number
+  lastAction?: string
+}
+
+/** `45s`, `4m 12s`, `1h 3m`. */
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+const FINISHED_AGENT_STATES = new Set(["completed", "errored", "interrupted", "shutdown", "notFound"])
 
 type RecordObj = Record<string, unknown>
 
@@ -201,10 +225,131 @@ export class TurnTranslator {
   private readonly fileChanges = new Map<string, NormalizedFileChange[]>()
   /** Queued progress lines (subagents, warnings, etc.) flushed between text/reasoning blocks. */
   private progressQueue: string[] = []
+  /** Subagents (child thread id) running now: the chat gets only their start and finish lines. */
+  private readonly agents = new Map<string, SubagentActivity>()
+  /** Prompt and model of spawned agents, from the spawn call (its completion may omit them). */
+  private readonly spawnDetails = new Map<string, { description?: string; model?: string }>()
+  /** Child threads already finished (late events can't bring them back). */
+  private readonly finishedAgents = new Set<string>()
+  private readonly onActivity?: () => void
+  private readonly now: () => number
 
-  constructor(opts: { threadId: string; turnId?: string }) {
+  constructor(opts: { threadId: string; turnId?: string; onActivity?: () => void; now?: () => number }) {
     this.threadId = opts.threadId
     this.turnId = opts.turnId
+    this.onActivity = opts.onActivity
+    this.now = opts.now ?? Date.now
+  }
+
+  /** Subagents running now (live status for the GUI). */
+  get activity(): SubagentActivity[] {
+    return [...this.agents.values()].map((a) => ({ ...a }))
+  }
+
+  private activityChanged(): void {
+    try {
+      this.onActivity?.()
+    } catch {}
+  }
+
+  /** A subagent seen for the first time gets its start line; later sightings only fill in details. */
+  private ensureAgent(
+    threadId: string,
+    details: { label?: string; description?: string; model?: string },
+    out: LanguageModelV3StreamPart[],
+  ): void {
+    if (this.finishedAgents.has(threadId)) return
+    const spawned = this.spawnDetails.get(threadId)
+    details = {
+      label: details.label,
+      description: details.description || spawned?.description,
+      model: details.model || spawned?.model,
+    }
+    const known = this.agents.get(threadId)
+    if (known) {
+      if (details.label) known.label = details.label
+      if (details.description && !known.description) known.description = details.description
+      this.activityChanged()
+      return
+    }
+    const label = details.label || "subagent"
+    this.agents.set(threadId, {
+      id: threadId,
+      kind: "subagent",
+      label,
+      ...(details.description ? { description: truncate(oneLine(details.description), MAX_ACTIVITY_ACTION) } : {}),
+      startedAt: this.now(),
+      tools: 0,
+    })
+    const modelTag = details.model ? ` (${details.model})` : ""
+    const detail = details.description ? `: ${truncate(oneLine(details.description), MAX_PROGRESS_SNIPPET)}` : ""
+    this.queueProgress(`▸ Subagent ${label} started${modelTag}${detail}`, out)
+    this.activityChanged()
+  }
+
+  private finishAgent(threadId: string, status: string, summary: string | undefined, out: LanguageModelV3StreamPart[]): void {
+    const agent = this.agents.get(threadId)
+    if (!agent) return
+    this.agents.delete(threadId)
+    this.finishedAgents.add(threadId)
+    const ok = status === "completed"
+    const elapsed = formatDuration(this.now() - agent.startedAt)
+    const tools = agent.tools ? ` · ${agent.tools} ${agent.tools === 1 ? "tool" : "tools"}` : ""
+    const tail = summary && summary.trim() ? `: ${truncate(oneLine(summary), MAX_PROGRESS_SNIPPET)}` : ""
+    this.queueProgress(`${ok ? "✓" : "✗"} Subagent ${agent.label} ${status} in ${elapsed}${tools}${tail}`, out)
+    this.activityChanged()
+  }
+
+  /**
+   * An item a subagent (child thread) started: only its live status changes (tool count, latest
+   * action). The bridge routes child-thread events here; they never reach the chat.
+   */
+  noteChildItem(childThreadId: string, rawItem: unknown): void {
+    const agent = this.agents.get(childThreadId)
+    if (!agent || !isRecord(rawItem)) return
+    let action: string | undefined
+    switch (rawItem.type) {
+      case "commandExecution":
+        action = `Bash: ${asString(rawItem.command) ?? ""}`
+        break
+      case "fileChange": {
+        const changes = normalizeFileChanges(rawItem.changes)
+        action = `Edit: ${changes.map((c) => c.path).join(", ")}`
+        break
+      }
+      case "mcpToolCall":
+        action = `${asString(rawItem.server) ?? "mcp"}.${asString(rawItem.tool) ?? "tool"}`
+        break
+      case "dynamicToolCall":
+        action = asString(rawItem.tool) ?? "tool"
+        break
+      case "webSearch":
+        action = `Search: ${asString(rawItem.query) ?? ""}`
+        break
+      default:
+        return
+    }
+    agent.tools += 1
+    agent.lastAction = truncate(oneLine(redactSecrets(action)), MAX_ACTIVITY_ACTION)
+    this.activityChanged()
+  }
+
+  /**
+   * The turn ended: Codex subagents are threads that can outlive it, so any still running get a
+   * line saying so and leave the live status (this turn no longer follows them).
+   */
+  endTurn(): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    if (this.agents.size === 0) return out
+    for (const agent of this.agents.values()) {
+      const tools = agent.tools ? ` · ${agent.tools} ${agent.tools === 1 ? "tool" : "tools"}` : ""
+      this.queueProgress(`• Subagent ${agent.label} still running when the turn ended (after ${formatDuration(this.now() - agent.startedAt)}${tools})`, out)
+      this.finishedAgents.add(agent.id)
+    }
+    this.agents.clear()
+    this.closeOpenBlocks(out)
+    this.activityChanged()
+    return out
   }
 
   handle(method: string, params: unknown): LanguageModelV3StreamPart[] {
@@ -573,15 +718,18 @@ export class TurnTranslator {
         return
       }
 
-      case "collabAgentToolCall": {
-        const tool = asString(rawItem.tool) ?? "agent"
-        const prompt = asString(rawItem.prompt)
-        const model = asString(rawItem.model)
-        const modelTag = model ? ` (${model})` : ""
-        const detail = prompt ? `: ${truncate(oneLine(prompt), MAX_PROGRESS_SNIPPET)}` : ""
-        this.queueProgress(`▸ Subagent ${tool}${modelTag}${detail}`, out)
+      case "collabAgentToolCall":
+        // Agent management calls (spawnAgent, wait, sendInput, ...) aren't chat lines; the agents
+        // they start and finish are (see the completed item and subAgentActivity). A spawn's
+        // prompt and model are kept for the agent's start line.
+        if (asString(rawItem.tool) === "spawnAgent" && Array.isArray(rawItem.receiverThreadIds)) {
+          for (const threadId of rawItem.receiverThreadIds) {
+            if (typeof threadId === "string" && threadId) {
+              this.spawnDetails.set(threadId, { description: asString(rawItem.prompt), model: asString(rawItem.model) })
+            }
+          }
+        }
         return
-      }
 
       case "subAgentActivity":
         this.emitSubAgentActivity(id, rawItem, out)
@@ -832,20 +980,29 @@ export class TurnTranslator {
       case "collabAgentToolCall": {
         const tool = asString(rawItem.tool) ?? "agent"
         const status = asString(rawItem.status) ?? "completed"
-        const mark = status === "completed" ? "✓" : "✗"
-        let detail = ""
+        const prompt = asString(rawItem.prompt)
+        const model = asString(rawItem.model)
+        const receivers = Array.isArray(rawItem.receiverThreadIds)
+          ? rawItem.receiverThreadIds.filter((t): t is string => typeof t === "string" && t.length > 0)
+          : []
+        if (tool === "spawnAgent") {
+          if (status === "failed" && receivers.length === 0) {
+            this.queueProgress(`✗ Subagent couldn't start${prompt ? `: ${truncate(oneLine(prompt), MAX_PROGRESS_SNIPPET)}` : ""}`, out)
+          }
+          for (const threadId of receivers) this.ensureAgent(threadId, { description: prompt, model }, out)
+        }
+        // wait / closeAgent / ... report each agent's state: a final one ends it.
         if (isRecord(rawItem.agentsStates)) {
-          for (const state of Object.values(rawItem.agentsStates)) {
-            if (isRecord(state) && typeof state.message === "string" && state.message.trim()) {
-              detail = `: ${truncate(oneLine(state.message), MAX_PROGRESS_SNIPPET)}`
-              break
+          for (const [threadId, state] of Object.entries(rawItem.agentsStates)) {
+            if (!isRecord(state)) continue
+            const agentStatus = asString(state.status)
+            if (agentStatus && FINISHED_AGENT_STATES.has(agentStatus)) {
+              this.finishAgent(threadId, agentStatus === "errored" ? "failed" : agentStatus, asString(state.message), out)
             }
           }
         }
-        this.queueProgress(`${mark} Subagent ${tool} ${status}${detail}`, out)
         return
       }
-
       case "subAgentActivity":
         this.emitSubAgentActivity(id, rawItem, out)
         return
@@ -885,25 +1042,26 @@ export class TurnTranslator {
     if (this.seenItemIds.has(id)) return
     this.seenItemIds.add(id)
     const kind = asString(rawItem.kind) ?? "activity"
-    const label = asString(rawItem.agentPath) || asString(rawItem.agentThreadId) || "subagent"
-    const model = asString(rawItem.model)
-    const modelTag = model ? ` (${model})` : ""
+    const threadId = asString(rawItem.agentThreadId)
+    if (!threadId) return
+    const label = asString(rawItem.agentPath) || undefined
     switch (kind) {
       case "started":
-        this.queueProgress(`▸ Subagent ${label} started${modelTag}`, out)
+        this.ensureAgent(threadId, { label, model: asString(rawItem.model) }, out)
         return
       case "completed":
-        this.queueProgress(`✓ Subagent ${label} completed`, out)
-        return
       case "interrupted":
-        this.queueProgress(`✗ Subagent ${label} interrupted`, out)
+        this.finishAgent(threadId, kind, undefined, out)
         return
       default:
-        this.queueProgress(`[${label}] ${kind}`, out)
+        // "interacted" and anything newer: live status only.
+        if (this.agents.has(threadId)) {
+          this.agents.get(threadId)!.lastAction = truncate(`Agent ${kind}`, MAX_ACTIVITY_ACTION)
+          this.activityChanged()
+        }
         return
     }
   }
-
   private emitErrorItem(id: string, rawItem: RecordObj, out: LanguageModelV3StreamPart[]): void {
     if (this.seenItemIds.has(id)) return
     this.seenItemIds.add(id)
