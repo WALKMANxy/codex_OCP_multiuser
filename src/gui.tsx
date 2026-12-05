@@ -668,6 +668,8 @@ export default Plugin.define({
           }
           try {
             await rpc().logout({ profileId: p.id, ...(p.kind === "default" ? { confirmDefault: true } : {}) }, opts(directory))
+            // The cached quota belongs to the account that just signed out.
+            usages.get(p.id)[1](undefined)
             await refreshAccount(p.id, directory)
           } catch (err) {
             toastError("Couldn't sign out", err)
