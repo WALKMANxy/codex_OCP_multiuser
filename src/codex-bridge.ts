@@ -88,6 +88,8 @@ interface Run {
   readonly approvalItems: Map<string, ThreadItem>
   readonly approvals: Map<RequestId, { approvalId: string; threadId: string; method: ApprovalMethod; params: Record<string, unknown> }>
   readonly children: Map<string, string | undefined>
+  /** This turn's claim on its chat's live subagent status (a newer turn takes it over). */
+  activityOwner?: object
   agent?: string
   title?: string
   userMessageId?: string
@@ -177,6 +179,11 @@ function marker(profileId: string): SharedV3ProviderMetadata {
   return { [profileId]: { codexMultiuser: true } }
 }
 
+/** Unrouted thread events kept per server for a possible subagent adoption: how long, how many. */
+const HELD_EVENT_MS = 30_000
+const MAX_HELD_EVENTS = 200
+const HELD_METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed"])
+
 export class CodexBridge {
   private readonly threads: ThreadStore
   private readonly attachments: AttachmentStore
@@ -192,16 +199,30 @@ export class CodexBridge {
   private readonly activity = new Map<string, SubagentActivity[]>()
   private readonly activityOwners = new Map<string, object>()
   private readonly activityEmits = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
+  /**
+   * Events of threads not (yet) known to be a turn's subagents, per server: a child's first events
+   * can arrive before the parent item that names it. Short-lived and bounded; replayed on adoption.
+   */
+  private readonly held = new Map<AppServerClient, { threadId: string; method: string; params: any; at: number }[]>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
     this.attachments = new AttachmentStore(options.paths)
     this.unsubscribe = servers.subscribe({
       notification: (_, client, method, params) => {
-        const run = this.routes.get(client)?.get(params?.threadId)
-        if (!run || run.finishing) return
-        if (!run.turnId) run.early.push({ method, params })
-        else this.notification(run, method, params)
+        const routes = this.routes.get(client)
+        if (method === "thread/started") {
+          // A thread spawned by a thread a turn follows (lineage from Codex itself) is its subagent.
+          const thread = params?.thread
+          const parent = routes?.get(thread?.parentThreadId)
+          if (!parent || parent.finishing || typeof thread?.id !== "string" || !thread.id) return
+          this.adoptChild(parent, client, thread.id)
+          this.dispatch(parent, method, { ...params, threadId: thread.id })
+          return
+        }
+        const run = routes?.get(params?.threadId)
+        if (!run) this.hold(client, method, params)
+        else if (!run.finishing) this.dispatch(run, method, params)
       },
       request: (_, client, id, method, params) => {
         if (method === "applyPatchApproval" || method === "execCommandApproval") {
@@ -225,6 +246,7 @@ export class CodexBridge {
           void this.finish(run, undefined, new Error("Codex app-server exited during the turn"))
         }
         this.routes.delete(client)
+        this.held.delete(client)
       },
     })
   }
@@ -687,15 +709,17 @@ export class CodexBridge {
     handle.settings = desired
     handle.plan = plan
     const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
+    const owner = {}
     const translator: TurnTranslator = new TurnTranslator({
       threadId: handle.threadId,
       turnId: turn.id,
-      ...(activityKey ? { onActivity: () => this.setActivity(activityKey, translator, translator.activity) } : {}),
+      ...(activityKey ? { onActivity: () => this.setActivity(activityKey, owner, translator.activity) } : {}),
     })
     if (activityKey) {
       // This turn's status replaces any earlier turn's (whose late updates are ignored).
       if (this.activity.has(activityKey)) this.setActivity(activityKey, null, [])
-      this.activityOwners.set(activityKey, translator)
+      this.activityOwners.set(activityKey, owner)
+      run.activityOwner = owner
     }
     run.translator = translator
     run.turnId = turn.id
@@ -751,6 +775,37 @@ export class CodexBridge {
     return handle
   }
 
+  private dispatch(run: Run, method: string, params: any): void {
+    if (!run.turnId) run.early.push({ method, params })
+    else this.notification(run, method, params)
+  }
+
+  /** Keeps an unrouted thread's turn and item events briefly, in case a turn adopts the thread. */
+  private hold(client: AppServerClient, method: string, params: any): void {
+    const threadId = params?.threadId
+    if (typeof threadId !== "string" || !threadId || !HELD_METHODS.has(method) || this.active.size === 0) return
+    const now = Date.now()
+    const held = (this.held.get(client) ?? []).filter((event) => now - event.at < HELD_EVENT_MS)
+    held.push({ threadId, method, params, at: now })
+    if (held.length > MAX_HELD_EVENTS) held.splice(0, held.length - MAX_HELD_EVENTS)
+    this.held.set(client, held)
+  }
+
+  /** Routes a subagent thread to the turn that follows it, replaying its held events. */
+  private adoptChild(run: Run, client: AppServerClient, threadId: string): void {
+    const routes = this.routes.get(client)
+    if (!routes || routes.has(threadId)) return
+    routes.set(threadId, run)
+    run.children.set(threadId, undefined)
+    const held = this.held.get(client)
+    if (!held?.some((event) => event.threadId === threadId)) return
+    const now = Date.now()
+    this.held.set(client, held.filter((event) => event.threadId !== threadId))
+    for (const event of held) {
+      if (event.threadId === threadId && now - event.at < HELD_EVENT_MS && !run.finishing) this.dispatch(run, event.method, event.params)
+    }
+  }
+
   private notification(run: Run, method: string, params: any) {
     const root = run.handle?.threadId
     const threadId = params.threadId as string
@@ -760,29 +815,38 @@ export class CodexBridge {
       if (run.pendingTools.get(params.requestId)?.threadId === threadId) this.completeTool(run, params.requestId, undefined, false)
       return
     }
+    if (method === "thread/started") {
+      if (child) for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
+      return
+    }
     const turnId = params.turnId ?? params.turn?.id
     if (child && run.children.has(threadId) && typeof turnId === "string" &&
         (method === "turn/started" || !run.children.get(threadId))) run.children.set(threadId, turnId)
     if (turnId !== (child ? run.children.get(threadId) : run.turnId) && method !== "thread/settings/updated") return
+    // Threads this item names as subagents; adopted after the item is handled, so that replayed
+    // early child events find what the parent item says about them (name, task).
+    let adopt: string[] = []
     if ((method === "item/started" || method === "item/completed") && run.handle) {
       const observed = params.item
       const childIds = observed?.type === "collabAgentToolCall" ? observed.receiverThreadIds
         : observed?.type === "subAgentActivity" ? [observed.agentThreadId] : undefined
-      if (Array.isArray(childIds)) {
-        const routes = this.routes.get(run.handle.client)
-        for (const id of childIds) {
-          if (typeof id !== "string" || !id || routes?.has(id)) continue
-          routes?.set(id, run)
-          run.children.set(id, undefined)
-        }
-      }
+      if (Array.isArray(childIds)) adopt = childIds.filter((id): id is string => typeof id === "string" && id.length > 0)
     }
+    try {
+      this.handleNotification(run, method, params, threadId, child)
+    } finally {
+      const client = run.handle?.client
+      if (client) for (const id of adopt) this.adoptChild(run, client, id)
+    }
+  }
+
+  private handleNotification(run: Run, method: string, params: any, threadId: string, child: boolean): void {
     if (method === "item/started" && (params.item?.type === "commandExecution" || params.item?.type === "fileChange")) {
       run.approvalItems.set(`${threadId}\0${params.item.id}`, params.item)
     } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.item?.id}`)
     if (child) {
-      // A subagent's own work: only its live status (tool count, latest action).
-      if (method === "item/started") run.translator?.noteChildItem(threadId, params.item)
+      // A subagent's own turns and items: its start/finish lines and live status only.
+      for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
       if (method === "turn/completed") {
         for (const [id, pending] of run.approvals) if (pending.threadId === threadId) this.withdrawApproval(run, id, true)
         for (const [id, pending] of run.pendingTools) if (pending.threadId === threadId) this.completeTool(run, id, pending.cancel("The Codex child turn ended."))
@@ -940,6 +1004,8 @@ export class CodexBridge {
     for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn ended."))
     // Subagents this turn still follows: a line saying so, and out of the live status.
     const ended = run.translator?.endTurn() ?? []
+    const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
+    if (activityKey && run.activityOwner && this.activityOwners.get(activityKey) === run.activityOwner) this.activityOwners.delete(activityKey)
     if (run.step || run.deliveredTools.size) {
       for (const part of ended) this.emit(run, part)
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
@@ -1209,6 +1275,7 @@ export class CodexBridge {
    */
   private setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
     if (owner && this.activityOwners.get(key) !== owner) return
+    if (this.disposed && items.length) return
     if (items.length === 0 && !this.activity.has(key) && !this.activityEmits.get(key)?.timer) return
     if (items.length === 0) this.activity.delete(key)
     else this.activity.set(key, items)
@@ -1248,7 +1315,8 @@ export class CodexBridge {
     this.handles.clear()
     for (const run of this.continuations.values()) this.clearContinuation(run)
     for (const run of this.active.values()) this.interrupt(run)
-    for (const key of new Set([...this.activity.keys(), ...this.activityEmits.keys()])) this.clearActivity(key)
+    for (const key of new Set([...this.activity.keys(), ...this.activityEmits.keys(), ...this.activityOwners.keys()])) this.clearActivity(key)
+    this.held.clear()
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()

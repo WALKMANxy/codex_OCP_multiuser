@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -103,39 +103,54 @@ test("turns send only new user input, resume after process replacement and repor
   }
 })
 
-test("a subagent's child-thread work feeds the live status only; the chat gets start and finish lines", async () => {
+describe("a subagent's child-thread work feeds the live status only; the chat gets start and finish lines", () => {
   const child = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
-  const fixture = await serverFixture({
-    turns: [[
-      notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "counter" } }),
-      child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
-      child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: "." } }),
-      child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: "." } }),
-      { sleep: 50 },
-      notify("item/completed", { item: { type: "subAgentActivity", id: "a2", kind: "completed", agentThreadId: "kid", agentPath: "counter" } }),
-      delta("done"),
-      { complete: "completed" },
-    ]],
-  })
-  const events: { sessionId: string; items: any[] }[] = []
-  const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir,
-    paths: { homeDir: fixture.dir },
-    selection: (_, model, effort) => ({ model, effort, fast: false }),
-    onActivity: (_profileId, sessionId, items) => events.push({ sessionId, items: [...items] }),
-  })
-  try {
-    const single = call("count", "u1", "act-chat")
-    single.prompt = single.prompt.slice(-1)
-    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(single)).stream)
-    const lines = parts.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")
-    expect(lines).toMatch(/^▸ Subagent counter started\n✓ Subagent counter completed in \d+s · 2 tools\n$/)
-    expect(events[0]).toMatchObject({ sessionId: "act-chat", items: [{ id: "kid", label: "counter", tools: 0 }] })
-    expect(events.at(-1)?.items).toEqual([])
-    expect(bridge.getActivity(fixture.profile.id, "act-chat")).toEqual([])
-  } finally {
-    await bridge.dispose()
-    await fixture.dispose()
+  const childWork = [
+    child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
+    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: "." } }),
+    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: "." } }),
+  ]
+  const childEnd = [
+    child("item/completed", { turnId: "kt", item: { type: "agentMessage", id: "m1", text: "42 files" } }),
+    child("turn/completed", { turn: { id: "kt", status: "completed", items: [], error: null, durationMs: 1200 } }),
+  ]
+  const parentStart = notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "counter" } })
+  // Codex's own parent signal: completed, with no result.
+  const parentEnd = notify("item/completed", { item: { type: "subAgentActivity", id: "a2", kind: "completed", agentThreadId: "kid", agentPath: "counter" } })
+  const orders: Record<string, unknown[]> = {
+    "parent first": [parentStart, ...childWork, { sleep: 50 }, parentEnd, ...childEnd],
+    // The child's events arrive before the parent item that names it: held, then replayed.
+    "child first": [...childWork, { sleep: 50 }, parentStart, ...childEnd, parentEnd],
+    // Codex's thread lineage names it before any parent item.
+    "thread/started lineage": [
+      { notify: { method: "thread/started", params: { thread: { id: "kid", parentThreadId: "$THREAD", agentNickname: "counter" } } } },
+      ...childWork, { sleep: 50 }, ...childEnd, parentEnd,
+    ],
+  }
+  for (const [name, steps] of Object.entries(orders)) {
+    test(name, async () => {
+      const fixture = await serverFixture({ turns: [[...steps, delta("done"), { complete: "completed" }]] })
+      const events: { sessionId: string; items: any[] }[] = []
+      const bridge = new CodexBridge(fixture.manager, {
+        cwd: fixture.dir,
+        paths: { homeDir: fixture.dir },
+        selection: (_, model, effort) => ({ model, effort, fast: false }),
+        onActivity: (_profileId, sessionId, items) => events.push({ sessionId, items: [...items] }),
+      })
+      try {
+        const single = call("count", "u1", "act-chat")
+        single.prompt = single.prompt.slice(-1)
+        const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(single)).stream)
+        const lines = parts.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")
+        expect(lines).toBe("▸ Subagent counter started\n✓ Subagent counter completed in 1s · 2 tools: 42 files\n")
+        expect(events[0]).toMatchObject({ sessionId: "act-chat", items: [{ id: "kid", kind: "subagent" }] })
+        expect(events.at(-1)?.items).toEqual([])
+        expect(bridge.getActivity(fixture.profile.id, "act-chat")).toEqual([])
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
   }
 })
 

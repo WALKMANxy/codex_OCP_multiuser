@@ -500,7 +500,12 @@ export default Plugin.define({
       createEffect(() => {
         if (!anyRunning()) return
         setClock(Date.now())
-        const timer = setInterval(() => setClock(Date.now()), 1_000)
+        let ticks = 0
+        const timer = setInterval(() => {
+          setClock(Date.now())
+          // A host without pushed events: refresh the list every few seconds while it's open.
+          if (!rpc().events && ++ticks % 5 === 0) loadActivity(sessionID(), profileId(), directory())
+        }, 1_000)
         onCleanup(() => clearInterval(timer))
       })
       const loadSandbox = (pid: string, dir?: string) =>
