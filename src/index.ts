@@ -69,6 +69,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const bridge = new CodexBridge(servers, {
     paths,
     cwd,
+    profileActive: (profile) => !stopping && available(profile.id)?.codexHome === profile.codexHome,
     selection: async (profile, model, effort, sessionID) => {
       if (profileFor(profile.id).codexHome !== profile.codexHome) throw new Error("The Codex profile home changed")
       await catalog.refresh(profile).catch(() => {})

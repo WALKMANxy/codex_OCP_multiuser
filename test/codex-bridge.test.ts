@@ -199,3 +199,45 @@ test("native file approval requires a matching started item and honors OpenCode'
     await fixture.dispose()
   }
 })
+
+test("resuming a thread continued elsewhere reports local progress without replaying it", async () => {
+  const fixture = await serverFixture({ handlers: {
+    "thread/resume": { result: { thread: { id: "$THREAD" }, initialTurnsPage: { data: [{ id: "external-turn" }] } } },
+  } })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  try {
+    await drain((await model.doStream(call("initial", "u1"))).stream)
+    await fixture.manager.stop(fixture.profile.id)
+    const result = await drain((await model.doStream(call("continued", "u2"))).stream)
+    expect(result.some((part) => part.type === "reasoning-delta" && part.delta.includes("Continued in Codex"))).toBe(true)
+    expect((await fixture.log()).filter((message) => message.method === "turn/start")).toHaveLength(2)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a native writer lock yields a local status and never starts a replacement thread", async () => {
+  const fixture = await serverFixture({ handlers: {
+    "thread/resume": { error: { code: -32600, message: "Failed to acquire thread-writer-lock" } },
+  } })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  try {
+    await drain((await model.doStream(call("initial", "u1"))).stream)
+    await fixture.manager.stop(fixture.profile.id)
+    const result = await drain((await model.doStream(call("continue", "u2"))).stream)
+    expect(result.some((part) => part.type === "text-delta" && part.delta.includes("another Codex process"))).toBe(true)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "thread/start")).toHaveLength(1)
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

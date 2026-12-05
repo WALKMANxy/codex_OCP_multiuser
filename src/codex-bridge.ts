@@ -42,6 +42,7 @@ interface BridgeOptions {
   paths: ResolveProfilesOptions
   cwd: string
   selection(profile: ProfileInfo, modelId: string, variant?: string, sessionId?: string): Selection | Promise<Selection>
+  profileActive?(profile: ProfileInfo): boolean
   session?(sessionId: string): Promise<SessionDetails>
   modelContext?(profile: ProfileInfo, model: string, window: number): void
   unauthorized?(profile: ProfileInfo): void
@@ -306,6 +307,7 @@ export class CodexBridge {
     run.title = session?.title
     const desired = { ...settings, cwd: session?.cwd ?? this.options.cwd }
     if (run.interrupted || this.disposed) return this.finish(run)
+    if (this.options.profileActive && !this.options.profileActive(run.profile)) throw new Error("The Codex profile is no longer active")
     run.lease = await this.servers.acquire(run.profile)
     if (run.interrupted || this.disposed) return this.finish(run)
     const { client } = run.lease
