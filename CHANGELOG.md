@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+### Added
+- **Codex accounts as OpenCode providers:** one provider per profile, each backed by its own `codex app-server` process and `CODEX_HOME`. The default `~/.codex` is the first profile and is protected; extra profiles live in `~/.codex1`, `~/.codex2`, `~/.codex-<name>`. Plugin data is stored outside every Codex home.
+- **Sign-in from OpenCode** through Codex's own flow: browser, device code or API key. Progress is pushed to the GUI when Codex reports `account/login/completed`.
+- **One persistent Codex thread per chat:** only the new message is sent each turn; a chat that started on another model hands its history over once. Threads appear in the Codex desktop app's history, named after the chat.
+- **Modes:** Ask (`read-only`, asks), Auto (`workspace-write`, Codex's default), Full access (no sandbox, no prompts), Plan (Codex's Plan collaboration mode).
+- **Approvals as OpenCode prompts** under `codex.execute`, `codex.stdin`, `codex.network`, `codex.edit`, `codex.permissions`, `codex.mcp` and `codex.question`, with a default `codex.*` ask rule.
+- **OpenCode tools** as Codex dynamic tools (subagents, questions, Code Mode, skills, MCP), fixed per thread; a change applies after Reset.
+- **Steering:** a message sent while Codex works joins the running turn.
+- **Fast** switch (priority tier, off by default) and reasoning efforts as model variants, including `ultra`.
+- **Rate limits:** pill circle and popover bars for the 5-hour and weekly windows, credits, and free limit resets (shown, never used automatically).
+- **Attachments:** images sent directly; other files passed by path (on Windows staged under `%LOCALAPPDATA%`).
+- **GUI:** composer pill and popover, Manage Codex Profiles window with Settings (defaults for new chats, "Remember my last choice").
+- **Slash commands:** `/codex-add-profile [name]`, `/codex-profiles`, `/codex-reset`, `/codex-usage`, `/codex-compact`.
+- **CLI** `codex-multiuser`: `list`, `add`, `login`, `status [--usage]`, `logout`, `remove`, `shim`.
