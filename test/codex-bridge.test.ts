@@ -347,13 +347,20 @@ test("a subagent's request that arrives before the parent names it waits, then t
     // After that adoption, live requests: the foreign thread's is still refused; the subagent's own is asked.
     { notify: { method: "item/started", params: { threadId: "other", turnId: "ot", item: { type: "commandExecution", id: "oc2", command: "whoami", commandActions: [], cwd: "." } } } },
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "other", turnId: "ot", itemId: "oc2", command: "whoami" }, background: true } },
-    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "cmd2", command: "dir", commandActions: [], cwd: "." } }),
-    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "kt", itemId: "cmd2", command: "dir" }, background: true } },
+    // Same root as this chat (a send_input can do that), but never spawned by it: refused.
+    { notify: { method: "turn/started", params: { threadId: "woken", turn: { id: "wt", rootTurnId: "$TURN", status: "inProgress", items: [] } } } },
+    { notify: { method: "item/started", params: { threadId: "woken", turnId: "wt", item: { type: "commandExecution", id: "wc", command: "whoami", commandActions: [], cwd: "." } } } },
+    notify("item/completed", { item: { type: "collabAgentToolCall", id: "si", tool: "sendInput", status: "completed", receiverThreadIds: ["woken"], agentsStates: {} } }),
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "woken", turnId: "wt", itemId: "wc", command: "whoami" }, background: true } },
     { sleep: 20 },
     // An unrelated thread's request is declined once its wait runs out.
     { request: { method: "item/commandExecution/requestApproval", params: { threadId: "stranger", turnId: "st", itemId: "x", command: "rm -rf /" }, background: true } },
     { sleep: 50 },
     notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "/root/lister" } }),
+    { sleep: 50 },
+    // A live request after adoption, from the spawned subagent's owned turn: asked as usual.
+    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "cmd2", command: "dir", commandActions: [], cwd: "." } }),
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "kt", itemId: "cmd2", command: "dir" }, background: true } },
     { sleep: 300 },
     child("turn/completed", { turn: { id: "kt", status: "completed", items: [], error: null } }),
     { complete: "completed" },
@@ -371,8 +378,8 @@ test("a subagent's request that arrives before the parent names it waits, then t
     expect(seen.map((input) => input.resources)).toEqual([["ls"], ["dir"]])
     expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat" })
     const decisions = (await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)
-    // The subagent's requests were accepted; the foreign ones (held and live) and the stranger's cancelled.
-    expect(decisions.sort()).toEqual(["accept", "accept", "cancel", "cancel", "cancel"])
+    // The subagent's requests were accepted; the foreign ones (held, live, same-root) and the stranger's cancelled.
+    expect(decisions.sort()).toEqual(["accept", "accept", "cancel", "cancel", "cancel", "cancel"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

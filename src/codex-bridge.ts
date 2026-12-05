@@ -101,6 +101,11 @@ interface Run {
    * turn's root), while they run. Only their approval and tool requests are this chat's to answer.
    */
   readonly ownedChildTurns: Set<string>
+  /**
+   * Threads this chat's own threads spawned, as Codex reports it (a spawn's new thread id, or a
+   * subAgentActivity "started"); threads only named by wait, send input and the like are not.
+   */
+  readonly spawnedChildren: Set<string>
   agent?: string
   title?: string
   userMessageId?: string
@@ -396,7 +401,7 @@ export class CodexBridge {
   private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
-      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ownedChildTurns: new Set(),
+      early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ownedChildTurns: new Set(), spawnedChildren: new Set(),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
@@ -528,7 +533,8 @@ export class CodexBridge {
     const requester = (raw as { threadId?: unknown } | undefined)?.threadId
     if (requester !== run.handle?.threadId) {
       const turn = (raw as { turnId?: unknown } | undefined)?.turnId
-      if (typeof requester !== "string" || typeof turn !== "string" || !run.ownedChildTurns.has(`${requester}\0${turn}`)) {
+      if (typeof requester !== "string" || typeof turn !== "string" || !run.spawnedChildren.has(requester) ||
+          !run.ownedChildTurns.has(`${requester}\0${turn}`)) {
         const client = run.handle?.client
         if (client) this.rejectRequest(client, id, method, raw)
         return
@@ -867,6 +873,10 @@ export class CodexBridge {
     return handle
   }
 
+  private spawned(run: Run, threadId: string): boolean {
+    return threadId === run.handle?.threadId || run.spawnedChildren.has(threadId)
+  }
+
   private dispatch(run: Run, method: string, params: any): void {
     if (!run.turnId) run.early.push({ method, params })
     else this.notification(run, method, params)
@@ -883,6 +893,7 @@ export class CodexBridge {
     const parent = this.routes.get(client)?.get(parentId)
     if (!parent) return this.hold(client, "thread/started", { threadId: parentId, thread: slimThread(thread) })
     if (parent.finishing) return
+    if (this.spawned(parent, parentId)) parent.spawnedChildren.add(thread.id)
     this.dispatch(parent, "thread/started", { threadId: thread.id, thread: slimThread(thread) })
     this.adoptChild(parent, client, thread.id)
   }
@@ -980,7 +991,7 @@ export class CodexBridge {
   private releaseRequests(run: Run, threadId: string, turnId: unknown): void {
     const client = run.handle?.client
     if (!client || typeof turnId !== "string") return
-    if (!run.ownedChildTurns.has(`${threadId}\0${turnId}`)) return
+    if (!run.spawnedChildren.has(threadId) || !run.ownedChildTurns.has(`${threadId}\0${turnId}`)) return
     for (const request of this.takeRequests(client, (r) => r.threadId === threadId && r.turnId === turnId && r.at >= run.createdAt)) {
       if (run.interrupted || run.finishing) this.rejectRequest(client, request.id, request.method, request.params)
       else this.handleRequest(run, request.id, request.method, request.params)
@@ -1034,6 +1045,13 @@ export class CodexBridge {
       const childIds = observed?.type === "collabAgentToolCall" ? observed.receiverThreadIds
         : observed?.type === "subAgentActivity" ? [observed.agentThreadId] : undefined
       if (Array.isArray(childIds)) adopt = childIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      // Spawn lineage: only a thread this chat owns can spawn one of its subagents, only in its
+      // current turn, and only Codex's own spawn reports count (their thread id is Codex's).
+      const spawner = child ? this.spawned(run, threadId) : true
+      const current = params.turnId === (child ? run.children.get(threadId) : run.turnId)
+      const spawn = (observed?.type === "subAgentActivity" && observed.kind === "started") ||
+        (observed?.type === "collabAgentToolCall" && observed.tool === "spawnAgent" && method === "item/completed" && observed.status === "completed")
+      if (spawner && current && spawn) for (const id of adopt) run.spawnedChildren.add(id)
     }
     try {
       this.handleNotification(run, method, params, threadId, child)
