@@ -237,6 +237,12 @@ export class CodexBridge {
     while (true) {
       const active = this.active.get(run.key)
       if (!active) break
+      if (id && active.userMessageId === id) {
+        const accepted = await active.started.promise
+        await active.done.promise
+        if (accepted || run.interrupted) return this.finish(run)
+        continue
+      }
       if (!active.finishing && await this.steerRun(active, input, id, run)) {
         await active.done.promise
         if (id) this.steeredMessages.get(run.key)?.delete(id)
@@ -433,11 +439,11 @@ export class CodexBridge {
     return handle.client.request("thread/unsubscribe", { threadId: handle.threadId }, { timeoutMs: 5_000 }).catch(() => {})
   }
 
-  private async steerRun(run: Run, input: UserInput[], id?: string, caller?: Run): Promise<boolean> {
+  private async steerRun(run: Run, input: UserInput[], id?: string, caller?: Run, signal?: AbortSignal): Promise<boolean> {
     const sent = id ? run.steered.get(id) : undefined
     if (sent) return sent
     const send = async () => {
-      if (!await run.started.promise || run.finishing || run.interrupted || caller?.interrupted || !run.handle || !run.turnId) return false
+      if (!await run.started.promise || run.finishing || run.interrupted || caller?.interrupted || signal?.aborted || !run.handle || !run.turnId) return false
       const { client, threadId } = run.handle
       try {
         await client.request("turn/steer", { threadId, expectedTurnId: run.turnId, input, ...(id ? { clientUserMessageId: id } : {}) })
@@ -458,10 +464,10 @@ export class CodexBridge {
     return pending
   }
 
-  steerSession(sessionId: string, id: string, text: string): Promise<boolean> {
+  steerSession(sessionId: string, id: string, text: string, signal?: AbortSignal): Promise<boolean> {
     const active = [...this.active.values()].filter((candidate) => candidate.sessionId === sessionId && !candidate.finishing)
     const run = active.length === 1 ? active[0] : undefined
-    return run && run.userMessageId !== id && text.trim() ? this.steerRun(run, [textInput(text)], id) : Promise.resolve(false)
+    return run && run.userMessageId !== id && text.trim() ? this.steerRun(run, [textInput(text)], id, undefined, signal) : Promise.resolve(false)
   }
 
   private interrupt(run: Run) {

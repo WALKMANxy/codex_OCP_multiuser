@@ -111,3 +111,62 @@ test("abort interrupts only the active turn and finishes as stop", async () => {
     await fixture.dispose()
   }
 })
+
+test("overlapping chats share a process and keep their stream events separate", async () => {
+  const fixture = await serverFixture({ turns: [
+    [delta("first"), { waitInterrupt: true }, delta("first end"), { complete: "interrupted" }],
+    [delta("second"), { complete: "completed" }],
+  ] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const first = (await model.doStream(call("one", "u1", "one"))).stream.getReader()
+    for (let found = false; !found;) {
+      const { done, value } = await first.read()
+      if (done) throw new Error("Missing first turn delta")
+      found = value.type === "text-delta" && value.delta === "first"
+    }
+    const second = await drain((await model.doStream(call("two", "u2", "two"))).stream)
+    expect(second.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["second"])
+    bridge.interruptSession("one")
+    const seen: string[] = []
+    while (true) {
+      const { done, value } = await first.read()
+      if (done) break
+      if (value.type === "text-delta") seen.push(value.delta)
+    }
+    expect(seen).toEqual(["first end"])
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "initialize")).toHaveLength(1)
+    expect(log.find((message) => message.method === "turn/interrupt")?.params).toEqual({ threadId: "thread-1", turnId: "turn-1" })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a non-steerable turn queues the follow-up for a new turn on the same thread", async () => {
+  const fixture = await serverFixture({
+    handlers: { "turn/steer": { error: { code: -32600, message: "Invalid request", data: { activeTurnNotSteerable: { turnKind: "review" } } } } },
+    turns: [[delta("first"), { waitInterrupt: true }, { complete: "interrupted" }], [delta("queued"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const first = drain((await model.doStream(call("one", "u1"))).stream)
+    expect(await bridge.steerSession("chat", "u2", "queued")).toBe(false)
+    const second = drain((await model.doStream(call("queued", "u2"))).stream)
+    bridge.interruptSession("chat")
+    await first
+    expect((await second).some((part) => part.type === "text-delta" && part.delta === "queued")).toBe(true)
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+    expect(turns.map((message) => [message.params.threadId, message.params.clientUserMessageId])).toEqual([["thread-1", "u1"], ["thread-1", "u2"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

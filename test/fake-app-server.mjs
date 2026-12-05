@@ -27,26 +27,25 @@ let threadSeq = 0
 let turnSeq = 0
 const turns = [...(scenario.turns ?? [])]
 const steers = [...(scenario.steers ?? [])]
-let interruptWaiter = null
-const ctx = { thread: null, turn: null }
+const threads = new Map()
 
-const fill = (value) => {
+const fill = (value, ctx) => {
   if (typeof value === "string") return value.replaceAll("$THREAD", ctx.thread ?? "").replaceAll("$TURN", ctx.turn ?? "")
-  if (Array.isArray(value)) return value.map(fill)
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fill(v)]))
+  if (Array.isArray(value)) return value.map((part) => fill(part, ctx))
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fill(v, ctx)]))
   return value
 }
 
-async function runSteps(steps) {
+async function runSteps(steps, ctx) {
   for (const step of steps ?? []) {
-    if (step.notify) send({ method: step.notify.method, params: fill(step.notify.params ?? {}) })
+    if (step.notify) send({ method: step.notify.method, params: fill(step.notify.params ?? {}, ctx) })
     else if (step.request) {
       const id = nextServerId++
       const answer = new Promise((r) => waiting.set(id, r))
-      send({ id, method: step.request.method, params: fill(step.request.params ?? {}) })
+      send({ id, method: step.request.method, params: fill(step.request.params ?? {}, ctx) })
       await answer
     } else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep))
-    else if (step.waitInterrupt) await new Promise((r) => (interruptWaiter = r))
+    else if (step.waitInterrupt && !ctx.interrupted) await new Promise((r) => (ctx.interruptWaiter = r))
     else if (step.complete) {
       send({ method: "turn/completed", params: { threadId: ctx.thread, turn: { id: ctx.turn, status: step.complete, error: step.error ?? null, items: [] } } })
     } else if (step.exit !== undefined) process.exit(step.exit)
@@ -54,11 +53,13 @@ async function runSteps(steps) {
 }
 
 async function handle(msg) {
+  const thread = msg.params?.threadId
+  const current = threads.get(thread)
   const custom = scenario.handlers?.[msg.method]
   if (custom) {
     if (custom.error) send({ id: msg.id, error: custom.error })
-    else send({ id: msg.id, result: fill(custom.result ?? {}) })
-    await runSteps(custom.steps)
+    else send({ id: msg.id, result: fill(custom.result ?? {}, current ?? { thread }) })
+    await runSteps(custom.steps, current ?? { thread })
     return
   }
   switch (msg.method) {
@@ -67,28 +68,33 @@ async function handle(msg) {
       return
     case "thread/start":
     case "thread/resume": {
-      ctx.thread = msg.method === "thread/resume" ? msg.params.threadId : `thread-${++threadSeq}`
-      send({ id: msg.id, result: { thread: { id: ctx.thread, ephemeral: !!msg.params.ephemeral, status: { type: "idle" } }, model: msg.params.model ?? "gpt-test", reasoningEffort: null } })
+      const id = msg.method === "thread/resume" ? thread : `thread-${++threadSeq}`
+      send({ id: msg.id, result: { thread: { id, ephemeral: !!msg.params.ephemeral, status: { type: "idle" } }, model: msg.params.model ?? "gpt-test", reasoningEffort: null } })
       return
     }
     case "turn/start": {
-      ctx.thread = msg.params.threadId
-      ctx.turn = `turn-${++turnSeq}`
+      const ctx = { thread, turn: `turn-${++turnSeq}`, interrupted: false, interruptWaiter: null }
+      threads.set(thread, ctx)
       send({ id: msg.id, result: { turn: { id: ctx.turn, status: "inProgress", error: null, items: [] } } })
       send({ method: "turn/started", params: { threadId: ctx.thread, turn: { id: ctx.turn, status: "inProgress", error: null, items: [] } } })
-      await runSteps(turns.shift() ?? [{ complete: "completed" }])
+      await runSteps(turns.shift() ?? [{ complete: "completed" }], ctx)
+      if (threads.get(thread) === ctx) threads.delete(thread)
       return
     }
     case "turn/steer":
-      send({ id: msg.id, result: { turnId: ctx.turn } })
-      await runSteps(steers.shift() ?? [])
+      if (!current || msg.params.expectedTurnId !== current.turn) {
+        send({ id: msg.id, error: { code: -32600, message: "no active turn matching expected turn" } })
+        return
+      }
+      send({ id: msg.id, result: { turnId: current.turn } })
+      await runSteps(steers.shift() ?? [], current)
       return
     case "turn/interrupt":
       send({ id: msg.id, result: {} })
-      if (interruptWaiter) {
-        const w = interruptWaiter
-        interruptWaiter = null
-        w()
+      if (current && msg.params.turnId === current.turn) {
+        current.interrupted = true
+        current.interruptWaiter?.()
+        current.interruptWaiter = null
       }
       return
     case "model/list":

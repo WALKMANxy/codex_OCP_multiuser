@@ -47,6 +47,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const removing = new Set<string>()
   const replacing = new Set<string>()
   const controller = new AbortController()
+  const steering = new Map<string, AbortController>()
   const settings = new ChatSettings(paths)
   const background = (promise: Promise<unknown>) => { void promise.catch(() => {}) }
   const catalog = new ModelCatalog(paths, servers, (id) => {
@@ -138,6 +139,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     stopping = true
     unwatchFile(registryPath, onRegistryChange)
     controller.abort()
+    for (const pending of steering.values()) pending.abort()
+    steering.clear()
     await Promise.allSettled([auth.dispose(), bridge.dispose(), reconcile, ...registrations.map((reg) => reg.dispose())])
   }
 
@@ -178,8 +181,14 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     registrations.push(await ctx.session.hook("context", (input) => {
       if (!available(input.model.providerID)) return
       const user = input.messages.findLast((message) => message.role === "user")
-      if (user?.id) latestUser.set(input.sessionID, user.id)
-      else latestUser.delete(input.sessionID)
+      if (user?.id) {
+        latestUser.set(input.sessionID, user.id)
+        const index = input.messages.lastIndexOf(user)
+        input.messages[index] = {
+          ...user,
+          providerMetadata: { ...user.providerMetadata, codexMultiuser: { messageId: user.id } },
+        }
+      } else latestUser.delete(input.sessionID)
       input.system = []
       input.tools = {}
     }))
@@ -293,7 +302,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     for (const profile of effective.profiles) warmCatalog(profile)
     background((async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["session.inbox.enqueued", "session.execution.interrupted", "session.execution.failed", "session.deleted"],
+        types: [
+          "session.inbox.enqueued", "session.inbox.cancelled", "session.inbox.delivery.changed",
+          "session.execution.interrupted", "session.execution.failed", "session.deleted",
+        ],
         signal: controller.signal,
       })) {
         if (event.location?.directory && !samePath(cwd, event.location.directory)) continue
@@ -302,8 +314,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
           const { item } = event.data
           if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
               !item.payload.skills?.length && !item.payload.agents?.length) {
-            background(bridge.steerSession(sessionID, event.data.inboxID, item.payload.text))
+            const { inboxID } = event.data
+            const pending = new AbortController()
+            steering.set(inboxID, pending)
+            background(bridge.steerSession(sessionID, inboxID, item.payload.text, pending.signal).finally(() => {
+              if (steering.get(inboxID) === pending) steering.delete(inboxID)
+            }))
           }
+        } else if (event.type === "session.inbox.cancelled" || event.type === "session.inbox.delivery.changed") {
+          if (event.type === "session.inbox.cancelled" || event.data.delivery === "queue") steering.get(event.data.inboxID)?.abort()
         } else if (event.type === "session.deleted") {
           latestUser.delete(sessionID)
           for (const profile of profiles.values()) {
