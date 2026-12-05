@@ -201,7 +201,8 @@ describe("codex-binary", () => {
     spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\codex.cmd" }, ["app-server", "--listen", "stdio://"], {}, spawnFn)
     expect(calls[0].args).toEqual(["/d", "/s", "/c", '"C:\\npm\\codex.cmd app-server --listen stdio://"'])
     expect(calls[0].opts.windowsVerbatimArguments).toBe(true)
-    expect(() => spawnCodex({ command: "cmd.exe", kind: "cmd-shell", resolvedPath: "x.cmd" }, ["%PATH%"], {}, spawnFn)).toThrow()
+    expect(() => spawnCodex({ command: "C:\\Windows\\System32\\cmd.exe", kind: "cmd-shell", resolvedPath: "C:\\npm\\x.cmd" }, ["%PATH%"], {}, spawnFn))
+      .toThrow(/cannot be passed to a Windows \.cmd wrapper/)
   })
 
   test("version helpers", () => {
