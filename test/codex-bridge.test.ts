@@ -132,7 +132,18 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
       notify("item/completed", { item: { type: "collabAgentToolCall", id: "sp", tool: "spawnAgent", status: "completed", receiverThreadIds: ["kid"], prompt: "Count files", model: null, agentsStates: { kid: { status: "completed", message: "snapshot" } } } }),
     ],
   }
+  const grandkid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "gk", ...params } } })
+  orders["grandchild named only by a held child item"] = [
+    child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
+    child("item/completed", { turnId: "kt", item: { type: "collabAgentToolCall", id: "sp2", tool: "spawnAgent", status: "completed", receiverThreadIds: ["gk"], prompt: "Dig", model: null, agentsStates: { gk: { status: "running", message: null } } } }),
+    grandkid("turn/started", { turn: { id: "gt", status: "inProgress", items: [] } }),
+    grandkid("item/started", { turnId: "gt", item: { type: "commandExecution", id: "g1", command: "find .", commandActions: [], cwd: "." } }),
+    grandkid("turn/completed", { turn: { id: "gt", status: "completed", items: [], error: null, durationMs: 500 } }),
+    ...childWork.slice(1), { sleep: 50 }, parentStart, ...childEnd, parentEnd,
+  ]
   const expected: Record<string, string> = {
+    "grandchild named only by a held child item":
+      "▸ Subagent counter started\n▸ Subagent subagent started: Dig\n✓ Subagent subagent completed in 0s · 1 tool\n✓ Subagent counter completed in 1s · 2 tools: 42 files\n",
     "finished spawn snapshot": "▸ Subagent subagent started: Count files\n✓ Subagent subagent completed in 1s · 2 tools: 42 files\n",
   }
   for (const [name, steps] of Object.entries(orders)) {

@@ -199,16 +199,25 @@ function slimEvent(params: any) {
   const item = (raw: any) => {
     if (!raw || typeof raw !== "object") return undefined
     const content = Array.isArray(raw.content)
-      ? raw.content.filter((part: any) => part?.type === "text").map((part: any) => ({ type: "text", text: text(part.text) }))
+      ? raw.content.filter((part: any) => part?.type === "text").slice(0, 1).map((part: any) => ({ type: "text", text: text(part.text) }))
       : undefined
-    const changes = Array.isArray(raw.changes) ? raw.changes.map((change: any) => ({ path: text(change?.path) })) : undefined
+    const changes = Array.isArray(raw.changes) ? raw.changes.slice(0, 20).map((change: any) => ({ path: text(change?.path) })) : undefined
+    const states = raw.agentsStates && typeof raw.agentsStates === "object"
+      ? Object.fromEntries(Object.entries(raw.agentsStates).slice(0, 50).map(([id, state]: [string, any]) => [id, { status: state?.status, message: text(state?.message) }]))
+      : undefined
     return {
       type: raw.type, id: raw.id, command: text(raw.command), server: text(raw.server), tool: text(raw.tool),
       text: raw.type === "agentMessage" ? text(raw.text) : undefined, content, changes,
+      // Subagent fields (they also route grandchildren).
+      status: raw.status, kind: raw.kind, model: text(raw.model), prompt: text(raw.prompt), agentPath: text(raw.agentPath),
+      agentThreadId: raw.agentThreadId, agentsStates: states,
+      receiverThreadIds: Array.isArray(raw.receiverThreadIds) ? raw.receiverThreadIds.slice(0, 50) : undefined,
     }
   }
   const turn = params?.turn
   return {
+    // Marks a projection: never used as approval context.
+    held: true,
     threadId: params.threadId,
     turnId: params.turnId,
     ...(params.item ? { item: item(params.item) } : {}),
@@ -910,13 +919,11 @@ export class CodexBridge {
     } finally {
       const client = run.handle?.client
       if (client) for (const id of adopt) this.adoptChild(run, client, id)
-      // Parent-side ends apply only once any replayed child turn had its say.
-      for (const part of run.translator?.settle() ?? []) this.emit(run, part)
     }
   }
 
   private handleNotification(run: Run, method: string, params: any, threadId: string, child: boolean): void {
-    if (method === "item/started" && (params.item?.type === "commandExecution" || params.item?.type === "fileChange")) {
+    if (method === "item/started" && !params.held && (params.item?.type === "commandExecution" || params.item?.type === "fileChange")) {
       run.approvalItems.set(`${threadId}\0${params.item.id}`, params.item)
     } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.item?.id}`)
     if (child) {

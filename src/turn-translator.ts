@@ -275,8 +275,6 @@ export class TurnTranslator {
   private readonly spawnDetails = new Map<string, { description?: string; model?: string }>()
   /** Child threads whose task ended, with the child turn that ended it (only a new child turn restarts one). */
   private readonly finishedAgents = new Map<string, string | undefined>()
-  /** A parent-side end signal waits for settle(). */
-  private pendingSettle = false
   private readonly onActivity?: () => void
   private readonly now: () => number
 
@@ -369,36 +367,21 @@ export class TurnTranslator {
     const text = result?.trim() || agent.result?.trim()
     const elapsed = formatDuration(durationMs ?? this.now() - agent.startedAt)
     const tail = text ? `: ${clean(text, MAX_PROGRESS_SNIPPET)}` : ""
-    this.queueProgress(`${status === "completed" ? "✓" : "✗"} Subagent ${agent.label} ${status} in ${elapsed}${toolCount(agent.tools)}${tail}`, out)
+    const mark = status === "completed" ? "✓" : status === "ended" ? "•" : "✗"
+    this.queueProgress(`${mark} Subagent ${agent.label} ${status} in ${elapsed}${toolCount(agent.tools)}${tail}`, out)
     this.activityChanged()
   }
 
   /**
-   * A parent-side end signal (subAgentActivity, an agent state). It ends the task only when the
-   * child's own turn isn't seen, whose end is authoritative and carries the result; otherwise any
-   * message it has is kept for the finish line.
+   * A parent-side end signal (subAgentActivity, an agent state). Its child's own events may still be
+   * on their way (in any order), and the child's turn end is the one that carries the result, so
+   * this only records it: it becomes the task's end if the turn ends first (see endTurn).
    */
   private parentEnded(threadId: string, status: string, message: string | undefined): void {
     const agent = this.agents.get(threadId)
     if (!agent) return
     if (message?.trim() && !agent.result) agent.result = message
     agent.parentEnd = status
-    this.pendingSettle = true
-  }
-
-  /**
-   * Applies parent-side end signals to tasks whose own turn isn't seen. The bridge calls this after
-   * each event (and after replaying a new child's held events), so a child's own turn, if it shows
-   * up, always wins.
-   */
-  settle(): LanguageModelV3StreamPart[] {
-    const out: LanguageModelV3StreamPart[] = []
-    if (!this.pendingSettle) return out
-    this.pendingSettle = false
-    for (const agent of [...this.agents.values()]) {
-      if (agent.parentEnd && !agent.turnId) this.finishAgent(agent.id, agent.parentEnd, undefined, out)
-    }
-    return out
   }
 
   /**
@@ -418,10 +401,12 @@ export class TurnTranslator {
         return out
       }
       case "turn/started": {
-        // The bridge follows a child's newest turn; a task already followed moves on to it.
+        // A thread runs one turn at a time: a new one means the followed task ended, even if its own
+        // end got lost (the bridge follows the newest child turn). It starts a fresh task.
         const known = this.agents.get(threadId)
-        if (known && turnId) known.turnId = turnId
-        else this.trackAgent(threadId, turnId)
+        if (known?.turnId && turnId && known.turnId !== turnId) this.finishAgent(threadId, known.parentEnd ?? "ended", undefined, out)
+        else if (known && turnId) known.turnId = turnId
+        this.trackAgent(threadId, turnId)
         return out
       }
       case "turn/completed": {
@@ -450,6 +435,12 @@ export class TurnTranslator {
     if (item.type === "userMessage" && !agent.description && Array.isArray(item.content)) {
       const text = item.content.filter(isRecord).map((part) => (part.type === "text" ? asString(part.text) ?? "" : "")).join(" ")
       if (text.trim()) this.learnAgent(threadId, { description: text })
+    }
+    // A subagent spawning its own: the grandchild's task and model, for its start line.
+    if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent" && Array.isArray(item.receiverThreadIds)) {
+      for (const id of item.receiverThreadIds) {
+        if (typeof id === "string" && id) this.learnAgent(id, { description: asString(item.prompt), model: asString(item.model) })
+      }
     }
     if (method === "item/completed" && item.type === "agentMessage") {
       const text = asString(item.text)
@@ -483,7 +474,6 @@ export class TurnTranslator {
       this.finishedAgents.set(agent.id, agent.turnId)
     }
     this.agents.clear()
-    this.pendingSettle = false
     this.closeOpenBlocks(out)
     this.activityChanged()
     return out

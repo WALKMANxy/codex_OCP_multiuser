@@ -712,8 +712,9 @@ describe("TurnTranslator", () => {
           agentsStates: { "child-1": { status: "completed", message: "No issues found" } },
         },
       })
-      // No child-thread events seen: the parent's final state ends it (once settled), with its message.
-      done.push(...tr.settle())
+      // No child-thread events seen: the parent's final state ends it at the end of the turn, with its message.
+      expect(tr.activity).toHaveLength(1)
+      done.push(...tr.endTurn())
       expect(done.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")).toMatch(
         /^▸ Subagent auditor started \(gpt-6-luna\): Audit src\/protocol\.ts\n✓ Subagent auditor completed in \d+s: No issues found\n$/,
       )
@@ -799,7 +800,7 @@ describe("TurnTranslator", () => {
       child("item/started", { item: { type: "commandExecution", id: "c", command: "/usr/bin/grep -r secret-value ." } })
       expect(tr.activity[0].lastAction).toBe("Bash: grep")
       child("turn/completed", { turn: { id: "kt", status: "completed", durationMs: 2000, items: [{ type: "agentMessage", id: "m", text: "final answer" }] } })
-      all.push(...tr.settle(), ...tr.endTurn())
+      all.push(...tr.endTurn())
       expect(deltas(all)).toBe("▸ Subagent subagent started (gpt-6-luna): Count files\n✓ Subagent subagent completed in 2s · 1 tool: final answer\n")
     })
 
@@ -808,10 +809,25 @@ describe("TurnTranslator", () => {
       const all: any[] = []
       all.push(...tr.noteChildEvent("kid", "turn/started", { threadId: "kid", turnId: "kt", turn: { id: "kt" } }))
       all.push(...tr.handle("item/completed", { ...base(), item: { type: "subAgentActivity", id: "s", kind: "completed", agentThreadId: "kid", agentPath: "fixer" } }))
-      all.push(...tr.settle())
       expect(tr.activity).toHaveLength(1)
       all.push(...tr.endTurn())
       expect(deltas(all)).toBe("▸ Subagent fixer started\n✓ Subagent fixer completed in 0s\n")
+    })
+
+    test("a child's new turn ends the followed task and starts a fresh one", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      const all: any[] = []
+      const child = (method: string, turnId: string, params: any) => all.push(...tr.noteChildEvent("kid", method, { threadId: "kid", turnId, ...params }))
+      child("turn/started", "t1", { turn: { id: "t1" } })
+      child("item/started", "t1", { item: { type: "commandExecution", id: "c", command: "ls" } })
+      child("turn/started", "t2", { turn: { id: "t2" } })
+      expect(tr.activity).toMatchObject([{ tools: 0 }])
+      child("turn/completed", "t1", { turn: { id: "t1", status: "completed" } })
+      child("turn/completed", "t2", { turn: { id: "t2", status: "completed" } })
+      expect(deltas(all)).toBe(
+        "▸ Subagent subagent started\n• Subagent subagent ended in 0s · 1 tool\n" +
+        "▸ Subagent subagent started\n✓ Subagent subagent completed in 0s\n",
+      )
     })
 
     test("a spawn that failed without an agent says so", () => {
