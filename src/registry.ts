@@ -179,10 +179,10 @@ async function checkedRegistryPath(options: PathOptions): Promise<string> {
   const platform = options.platform ?? process.platform
   if (unsafeWindowsPath(path, platform)) throw new Error("Invalid registry path")
   const folder = await deepestRealPath(dirname(path))
-  for (const home of protectedHomes(options)) {
-    if (isSameOrInside(keyPath(folder, platform), await canonical(home, platform))) throw new Error("Registry cannot be inside the default Codex home")
-  }
   const checked = join(folder, basename(path))
+  for (const home of protectedHomes(options)) {
+    if (overlaps(keyPath(checked, platform), await canonical(home, platform))) throw new Error("Registry cannot overlap the default Codex home")
+  }
   const info = await optionalStat(checked, lstat)
   if (info && !info.isFile()) throw new Error("Registry must be a regular file")
   return checked
