@@ -644,7 +644,7 @@ export class CodexBridge {
       ...(desired.model === previous.model ? {} : { model: desired.model }),
       ...(desired.effort === previous.effort || !desired.effort ? {} : { effort: desired.effort }),
       ...(desired.cwd === previous.cwd ? {} : { cwd: desired.cwd }),
-      ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : "default" }),
+      ...(desired.fast === previous.fast ? {} : { serviceTier: desired.fast ? "priority" : null }),
       ...(desired.mode === previous.mode ? {} : {
         sandboxPolicy: turnSandbox(desired.mode), approvalPolicy: modePolicy(desired.mode).approvalPolicy, approvalsReviewer: "user",
       }),
@@ -680,7 +680,8 @@ export class CodexBridge {
     if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
     const settings = {
       model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode),
-      serviceTier: desired.fast ? "priority" : "default",
+      // null clears the tier (standard speed); "priority" is Fast. Never a made-up tier id.
+      serviceTier: desired.fast ? "priority" : null,
       config: { model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}) },
     }
     let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }

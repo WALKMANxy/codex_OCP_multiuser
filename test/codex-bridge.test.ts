@@ -455,3 +455,25 @@ test("an MCP approval form with no fields is accepted once codex.mcp is granted;
     await fixture.dispose()
   }
 })
+
+test("Fast off sends a null service tier (clear), never a made-up tier id", async () => {
+  const fixture = await serverFixture({})
+  let fast = false
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("one", "u1"))).stream)
+    fast = true
+    await drain((await model.doStream(call("two", "u2"))).stream)
+    fast = false
+    await drain((await model.doStream(call("three", "u3"))).stream)
+    const log = await fixture.log()
+    expect(log.find((message) => message.method === "thread/start")?.params.serviceTier).toBeNull()
+    expect(log.filter((message) => message.method === "turn/start").map((message) => message.params.serviceTier)).toEqual([undefined, "priority", null])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
