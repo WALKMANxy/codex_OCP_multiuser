@@ -332,6 +332,41 @@ test("native file approval requires a matching started item and honors OpenCode'
   }
 })
 
+test("a subagent's request that arrives before the parent names it waits, then takes the normal checks", async () => {
+  const child = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+  const fixture = await serverFixture({ turns: [[
+    child("turn/started", { turn: { id: "kt", status: "inProgress", items: [] } }),
+    child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "cmd", command: "ls", commandActions: [], cwd: "." } }),
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "kid", turnId: "kt", itemId: "cmd", command: "ls" }, background: true } },
+    // An unrelated thread's request is declined once its wait runs out.
+    { request: { method: "item/commandExecution/requestApproval", params: { threadId: "stranger", turnId: "st", itemId: "x", command: "rm -rf /" }, background: true } },
+    { sleep: 50 },
+    notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "/root/lister" } }),
+    { sleep: 300 },
+    child("turn/completed", { turn: { id: "kt", status: "completed", items: [], error: null } }),
+    { complete: "completed" },
+  ]] })
+  const seen: ApprovalInput[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir,
+    paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    assertPermission: async (input) => { seen.push(input) },
+    heldRequestMs: 150,
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("list", "u1"))).stream)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ action: "codex.execute", sessionID: "chat" })
+    const decisions = (await fixture.log()).filter((message) => message.result?.decision).map((message) => message.result.decision)
+    // The subagent's request was accepted; the stranger's was cancelled (as any unroutable request).
+    expect(decisions.sort()).toEqual(["accept", "cancel"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("native command, stdin, network and permissions use separate rules and scope grants to the turn", async () => {
   const request = (method: string, params: object) => ({ request: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } } })
   const permissions = { fileSystem: { read: null, write: ["workspace/out"] }, network: { enabled: true } }

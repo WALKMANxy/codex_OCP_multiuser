@@ -458,12 +458,6 @@ export class TurnTranslator {
       const text = item.content.filter(isRecord).map((part) => (part.type === "text" ? asString(part.text) ?? "" : "")).join(" ")
       if (text.trim()) this.learnAgent(threadId, { description: text })
     }
-    // A subagent spawning its own: the grandchild's task and model, for its start line.
-    if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent" && Array.isArray(item.receiverThreadIds)) {
-      for (const id of item.receiverThreadIds) {
-        if (typeof id === "string" && id) this.learnAgent(id, { description: asString(item.prompt), model: asString(item.model) })
-      }
-    }
     if (method === "item/completed" && item.type === "agentMessage") {
       const text = asString(item.text)
       if (text?.trim()) agent.result = text
@@ -474,6 +468,12 @@ export class TurnTranslator {
       agent.lastAction = clean(action, MAX_ACTIVITY_ACTION)
     }
     this.announce(agent, out)
+    // After its own start line. A subagent managing its own (spawn, wait, ...): the same handling as the root's, so its
+    // grandchildren get their task, and its reports are their fallback end.
+    if (item.type === "collabAgentToolCall" || item.type === "subAgentActivity") {
+      if (method === "item/started") this.handleItemStarted(item, out)
+      else this.handleItemCompleted(item, out)
+    }
     this.activityChanged()
     return out
   }

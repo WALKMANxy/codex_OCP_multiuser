@@ -845,6 +845,21 @@ describe("TurnTranslator", () => {
       expect(tr.activity[0].label).toBe("count_src")
     })
 
+    test("a subagent's reports about its own subagent are that grandchild's fallback end", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      const all: any[] = []
+      const child = (method: string, item: any) => all.push(...tr.noteChildEvent("kid", method, { threadId: "kid", turnId: "kt", item }))
+      all.push(...tr.noteChildEvent("kid", "turn/started", { threadId: "kid", turnId: "kt", turn: { id: "kt" } }))
+      child("item/started", { type: "collabAgentToolCall", id: "sp", tool: "spawnAgent", status: "inProgress", receiverThreadIds: [], prompt: "Dig deeper", agentsStates: {} })
+      child("item/completed", { type: "collabAgentToolCall", id: "sp", tool: "spawnAgent", status: "completed", receiverThreadIds: ["gk"], prompt: null, agentsStates: { gk: { status: "running", message: null } } })
+      child("item/completed", { type: "collabAgentToolCall", id: "w", tool: "wait", status: "completed", receiverThreadIds: ["gk"], agentsStates: { gk: { status: "completed", message: "found it" } } })
+      all.push(...tr.noteChildEvent("kid", "turn/completed", { threadId: "kid", turnId: "kt", turn: { id: "kt", status: "completed" } }))
+      all.push(...tr.endTurn())
+      expect(deltas(all)).toBe(
+        "▸ Subagent subagent started\n▸ Subagent subagent started: Dig deeper\n✓ Subagent subagent completed in 0s\n✓ Subagent subagent completed in 0s: found it\n",
+      )
+    })
+
     test("a spawn that failed without an agent says so", () => {
       const tr = new TurnTranslator({ threadId: THREAD })
       const parts = tr.handle("item/completed", { ...base(), item: { type: "collabAgentToolCall", id: "x", tool: "spawnAgent", status: "failed", receiverThreadIds: [], prompt: "Do it", agentsStates: {} } })

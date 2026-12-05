@@ -51,6 +51,8 @@ interface BridgeOptions {
   /** Running subagents of a chat changed (throttled; an empty list once nothing runs). */
   onActivity?(profileId: string, sessionId: string, items: readonly SubagentActivity[]): void
   toolTimeoutMs?: number
+  /** How long a request from a not-yet-adopted thread waits (tests). */
+  heldRequestMs?: number
   interruptTimeoutMs?: number
 }
 
@@ -186,6 +188,12 @@ const HELD_EVENT_MS = 30_000
 const MAX_HELD_EVENTS = 200
 const HELD_METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed"])
 const MAX_HELD_TEXT = 2_000
+/** How long a request from a not-yet-adopted thread waits, and how many may wait per server. */
+const HELD_REQUEST_MS = 10_000
+const MAX_HELD_REQUESTS = 20
+/** Exact command/file-change items kept with held events for approvals: how many, how big. */
+const MAX_HELD_APPROVAL_ITEMS = 20
+const MAX_HELD_APPROVAL_BYTES = 256_000
 
 /** A held thread's name fields only. */
 function slimThread(thread: any) {
@@ -255,6 +263,11 @@ export class CodexBridge {
    */
   private readonly held = new Map<AppServerClient, { threadId: string; method: string; params: any; at: number }[]>()
   private heldSweep?: ReturnType<typeof setTimeout>
+  /**
+   * Approval and tool requests from a thread not (yet) known to be a turn's subagent: they wait a
+   * little for the turn to adopt it (then take the normal checks), and are declined if it doesn't.
+   */
+  private readonly heldRequests = new Map<AppServerClient, { threadId: string; id: RequestId; method: string; params: any; timer: ReturnType<typeof setTimeout> }[]>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -277,9 +290,8 @@ export class CodexBridge {
         }
         if (!isApproval(method) && method !== "item/tool/call") return false
         const run = this.routes.get(client)?.get(params?.threadId)
-        if (!run || run.interrupted || run.finishing) this.rejectRequest(client, id, method, params)
-        else if (!run.turnId) run.early.push({ method, params, id })
-        else this.handleRequest(run, id, method, params)
+        if (!run) this.holdRequest(client, id, method, params)
+        else this.routeRequest(run, client, id, method, params)
         return true
       },
       exit: (_, client) => {
@@ -293,6 +305,8 @@ export class CodexBridge {
         }
         this.routes.delete(client)
         this.held.delete(client)
+        for (const request of this.heldRequests.get(client) ?? []) clearTimeout(request.timer)
+        this.heldRequests.delete(client)
       },
     })
   }
@@ -851,7 +865,14 @@ export class CodexBridge {
     if (method !== "thread/started" && !HELD_METHODS.has(method)) return
     const now = Date.now()
     const held = (this.held.get(client) ?? []).filter((event) => now - event.at < HELD_EVENT_MS)
-    held.push({ threadId, method, params: method === "thread/started" ? params : slimEvent(params), at: now })
+    let kept = method === "thread/started" ? params : slimEvent(params)
+    // The exact item an approval request may refer to (commands, file changes): kept apart from the
+    // projection, few and bounded, so a held request gets the same context it would have live.
+    const item = params.item
+    if (method === "item/started" && (item?.type === "commandExecution" || item?.type === "fileChange") &&
+        held.filter((event) => event.params?.approvalItem).length < MAX_HELD_APPROVAL_ITEMS &&
+        JSON.stringify(item).length <= MAX_HELD_APPROVAL_BYTES) kept = { ...kept, approvalItem: item }
+    held.push({ threadId, method, params: kept, at: now })
     if (held.length > MAX_HELD_EVENTS) held.splice(0, held.length - MAX_HELD_EVENTS)
     this.held.set(client, held)
     this.scheduleSweep()
@@ -873,12 +894,54 @@ export class CodexBridge {
     }
   }
 
+  private routeRequest(run: Run, client: AppServerClient, id: RequestId, method: string, params: any): void {
+    if (run.interrupted || run.finishing) this.rejectRequest(client, id, method, params)
+    else if (!run.turnId) run.early.push({ method, params, id })
+    else this.handleRequest(run, id, method, params)
+  }
+
+  private holdRequest(client: AppServerClient, id: RequestId, method: string, params: any): void {
+    const threadId = params?.threadId
+    const held = this.heldRequests.get(client) ?? []
+    if (typeof threadId !== "string" || !threadId || this.active.size === 0 || this.disposed || held.length >= MAX_HELD_REQUESTS) {
+      return this.rejectRequest(client, id, method, params)
+    }
+    const request = {
+      threadId, id, method, params,
+      timer: setTimeout(() => {
+        const list = this.heldRequests.get(client)
+        if (!list?.includes(request)) return
+        list.splice(list.indexOf(request), 1)
+        if (!list.length) this.heldRequests.delete(client)
+        this.rejectRequest(client, id, method, params)
+      }, this.options.heldRequestMs ?? HELD_REQUEST_MS),
+    }
+    request.timer.unref?.()
+    held.push(request)
+    this.heldRequests.set(client, held)
+  }
+
   /** Routes a subagent thread to the turn that follows it, replaying its held events. */
   private adoptChild(run: Run, client: AppServerClient, threadId: string): void {
     const routes = this.routes.get(client)
     if (!routes || routes.has(threadId)) return
     routes.set(threadId, run)
     run.children.set(threadId, undefined)
+    this.replayEvents(run, client, threadId)
+    // Its waiting requests go after its events, so they meet its known turn (approve() checks it).
+    const requests = this.heldRequests.get(client)
+    const mine = requests?.filter((request) => request.threadId === threadId) ?? []
+    if (!mine.length) return
+    const rest = requests!.filter((request) => request.threadId !== threadId)
+    if (rest.length) this.heldRequests.set(client, rest)
+    else this.heldRequests.delete(client)
+    for (const request of mine) {
+      clearTimeout(request.timer)
+      this.routeRequest(run, client, request.id, request.method, request.params)
+    }
+  }
+
+  private replayEvents(run: Run, client: AppServerClient, threadId: string): void {
     const held = this.held.get(client)
     if (!held?.some((event) => event.threadId === threadId)) return
     const now = Date.now()
@@ -926,8 +989,10 @@ export class CodexBridge {
   }
 
   private handleNotification(run: Run, method: string, params: any, threadId: string, child: boolean): void {
-    if (method === "item/started" && !params.held && (params.item?.type === "commandExecution" || params.item?.type === "fileChange")) {
-      run.approvalItems.set(`${threadId}\0${params.item.id}`, params.item)
+    // A held (projected) event's approval context is only its exact item, kept apart.
+    const approvalItem = params.held ? params.approvalItem : params.item
+    if (method === "item/started" && (approvalItem?.type === "commandExecution" || approvalItem?.type === "fileChange")) {
+      run.approvalItems.set(`${threadId}\0${approvalItem.id}`, approvalItem)
     } else if (method === "item/completed") run.approvalItems.delete(`${threadId}\0${params.item?.id}`)
     if (child) {
       // A subagent's own turns and items: its start/finish lines and live status only.
@@ -1403,6 +1468,13 @@ export class CodexBridge {
     for (const key of new Set([...this.activity.keys(), ...this.activityEmits.keys(), ...this.activityOwners.keys()])) this.clearActivity(key)
     this.held.clear()
     clearTimeout(this.heldSweep)
+    for (const [client, requests] of this.heldRequests) {
+      for (const request of requests) {
+        clearTimeout(request.timer)
+        this.rejectRequest(client, request.id, request.method, request.params)
+      }
+    }
+    this.heldRequests.clear()
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()
