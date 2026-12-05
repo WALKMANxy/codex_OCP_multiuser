@@ -60,7 +60,17 @@ Pick a mode per chat in the popover. New chats use the default from Settings (Au
 | **Full access** | `danger-full-access` | `never` | No sandbox and no prompts. Codex can change anything your user can. Use with care. |
 | **Plan** | `read-only` | `on-request` | Codex's Plan collaboration mode: it reads, asks questions and writes a plan, then asks before carrying it out. OpenCode's `plan` agent uses Plan unless you picked a mode in that chat. |
 
-On Windows, Codex's own sandbox is used; the popover tells you if it still needs setting up for a profile.
+### Windows sandbox
+
+On Windows, Codex enforces these modes with its own Windows sandbox, which has to be set up once per profile. The popover checks it (`windowsSandbox/readiness`) and says when a profile's sandbox is not set up or needs an update.
+
+Until it's ready, the plugin fails closed, because Codex can't enforce `read-only` or `workspace-write` without it:
+
+- **Auto** falls back to **Ask**.
+- **Ask** and **Plan** use approval policy `untrusted` instead of `on-request`, so every command Codex doesn't consider trusted (read-only commands like `ls` or `cat`) asks first.
+- **Full access** is unchanged: it uses no sandbox.
+
+To set it up, click **Set up** next to the sandbox notice in the popover. It runs Codex's own setup for that profile (`windowsSandbox/setupStart`, through the plugin's `setupSandbox` call) and waits for Codex to report the result (`windowsSandbox/setupCompleted`, up to 5 minutes). The `elevated` setup is the stronger one and Windows asks for administrator approval once; `unelevated` needs no admin rights but isolates less. When setup succeeds, the popover checks again and the next turn gets the normal policies.
 
 ## Approvals and the `codex.*` permission actions
 
