@@ -90,6 +90,8 @@ interface Run {
   readonly children: Map<string, string | undefined>
   /** This turn's claim on its chat's live subagent status (a newer turn takes it over). */
   activityOwner?: object
+  /** When this run began: held child events older than that belong to an earlier turn. */
+  readonly createdAt: number
   agent?: string
   title?: string
   userMessageId?: string
@@ -183,6 +185,42 @@ function marker(profileId: string): SharedV3ProviderMetadata {
 const HELD_EVENT_MS = 30_000
 const MAX_HELD_EVENTS = 200
 const HELD_METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed"])
+const MAX_HELD_TEXT = 2_000
+
+/** A held thread's name fields only. */
+function slimThread(thread: any) {
+  const pick = (value: unknown) => (typeof value === "string" ? value.slice(0, 200) : null)
+  return { id: thread.id, parentThreadId: thread.parentThreadId, agentNickname: pick(thread.agentNickname), agentRole: pick(thread.agentRole), name: pick(thread.name) }
+}
+
+/** What the live status needs from a held child event (no diffs, outputs or tool arguments). */
+function slimEvent(params: any) {
+  const text = (value: unknown) => (typeof value === "string" ? value.slice(0, MAX_HELD_TEXT) : undefined)
+  const item = (raw: any) => {
+    if (!raw || typeof raw !== "object") return undefined
+    const content = Array.isArray(raw.content)
+      ? raw.content.filter((part: any) => part?.type === "text").map((part: any) => ({ type: "text", text: text(part.text) }))
+      : undefined
+    const changes = Array.isArray(raw.changes) ? raw.changes.map((change: any) => ({ path: text(change?.path) })) : undefined
+    return {
+      type: raw.type, id: raw.id, command: text(raw.command), server: text(raw.server), tool: text(raw.tool),
+      text: raw.type === "agentMessage" ? text(raw.text) : undefined, content, changes,
+    }
+  }
+  const turn = params?.turn
+  return {
+    threadId: params.threadId,
+    turnId: params.turnId,
+    ...(params.item ? { item: item(params.item) } : {}),
+    ...(turn ? {
+      turn: {
+        id: turn.id, status: turn.status, durationMs: turn.durationMs,
+        error: turn.error ? { message: text(turn.error.message) } : null,
+        items: Array.isArray(turn.items) ? turn.items.filter((i: any) => i?.type === "agentMessage").slice(-1).map(item) : [],
+      },
+    } : {}),
+  }
+}
 
 export class CodexBridge {
   private readonly threads: ThreadStore
@@ -204,6 +242,7 @@ export class CodexBridge {
    * can arrive before the parent item that names it. Short-lived and bounded; replayed on adoption.
    */
   private readonly held = new Map<AppServerClient, { threadId: string; method: string; params: any; at: number }[]>()
+  private heldSweep?: ReturnType<typeof setTimeout>
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -212,12 +251,7 @@ export class CodexBridge {
       notification: (_, client, method, params) => {
         const routes = this.routes.get(client)
         if (method === "thread/started") {
-          // A thread spawned by a thread a turn follows (lineage from Codex itself) is its subagent.
-          const thread = params?.thread
-          const parent = routes?.get(thread?.parentThreadId)
-          if (!parent || parent.finishing || typeof thread?.id !== "string" || !thread.id) return
-          this.adoptChild(parent, client, thread.id)
-          this.dispatch(parent, method, { ...params, threadId: thread.id })
+          this.lineage(client, params)
           return
         }
         const run = routes?.get(params?.threadId)
@@ -316,7 +350,7 @@ export class CodexBridge {
 
   private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
     return {
-      key, profile, modelId, sessionId, started: deferred<boolean>(), done: deferred<void>(),
+      key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
       early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
       agent: options.headers?.["x-opencode-agent"] || undefined,
@@ -780,15 +814,51 @@ export class CodexBridge {
     else this.notification(run, method, params)
   }
 
-  /** Keeps an unrouted thread's turn and item events briefly, in case a turn adopts the thread. */
+  /**
+   * A thread spawned by a thread a turn follows (lineage from Codex itself) is its subagent: its name
+   * is learned first, then its held events replay. Lineage whose parent isn't known yet is held too.
+   */
+  private lineage(client: AppServerClient, params: any): void {
+    const thread = params?.thread
+    const parentId = thread?.parentThreadId
+    if (typeof thread?.id !== "string" || !thread.id || typeof parentId !== "string" || !parentId) return
+    const parent = this.routes.get(client)?.get(parentId)
+    if (!parent) return this.hold(client, "thread/started", { threadId: parentId, thread: slimThread(thread) })
+    if (parent.finishing) return
+    this.dispatch(parent, "thread/started", { threadId: thread.id, thread: slimThread(thread) })
+    this.adoptChild(parent, client, thread.id)
+  }
+
+  /**
+   * Keeps an unrouted thread's turn and item events briefly (only what the live status needs), in
+   * case a turn adopts the thread; bounded per server and swept once stale.
+   */
   private hold(client: AppServerClient, method: string, params: any): void {
     const threadId = params?.threadId
-    if (typeof threadId !== "string" || !threadId || !HELD_METHODS.has(method) || this.active.size === 0) return
+    if (typeof threadId !== "string" || !threadId || this.active.size === 0) return
+    if (method !== "thread/started" && !HELD_METHODS.has(method)) return
     const now = Date.now()
     const held = (this.held.get(client) ?? []).filter((event) => now - event.at < HELD_EVENT_MS)
-    held.push({ threadId, method, params, at: now })
+    held.push({ threadId, method, params: method === "thread/started" ? params : slimEvent(params), at: now })
     if (held.length > MAX_HELD_EVENTS) held.splice(0, held.length - MAX_HELD_EVENTS)
     this.held.set(client, held)
+    this.scheduleSweep()
+  }
+
+  private scheduleSweep(): void {
+    if (!this.heldSweep) {
+      this.heldSweep = setTimeout(() => {
+        this.heldSweep = undefined
+        const at = Date.now()
+        for (const [key, events] of this.held) {
+          const fresh = events.filter((event) => at - event.at < HELD_EVENT_MS)
+          if (fresh.length) this.held.set(key, fresh)
+          else this.held.delete(key)
+        }
+        if (this.held.size && !this.disposed) this.scheduleSweep()
+      }, HELD_EVENT_MS)
+      this.heldSweep.unref?.()
+    }
   }
 
   /** Routes a subagent thread to the turn that follows it, replaying its held events. */
@@ -802,7 +872,10 @@ export class CodexBridge {
     const now = Date.now()
     this.held.set(client, held.filter((event) => event.threadId !== threadId))
     for (const event of held) {
-      if (event.threadId === threadId && now - event.at < HELD_EVENT_MS && !run.finishing) this.dispatch(run, event.method, event.params)
+      if (event.threadId !== threadId || now - event.at >= HELD_EVENT_MS || event.at < run.createdAt || run.finishing) continue
+      // Held lineage names a grandchild of this thread; anything else is this thread's own event.
+      if (event.method === "thread/started") this.lineage(client, event.params)
+      else this.dispatch(run, event.method, event.params)
     }
   }
 
@@ -837,6 +910,8 @@ export class CodexBridge {
     } finally {
       const client = run.handle?.client
       if (client) for (const id of adopt) this.adoptChild(run, client, id)
+      // Parent-side ends apply only once any replayed child turn had its say.
+      for (const part of run.translator?.settle() ?? []) this.emit(run, part)
     }
   }
 
@@ -1317,6 +1392,7 @@ export class CodexBridge {
     for (const run of this.active.values()) this.interrupt(run)
     for (const key of new Set([...this.activity.keys(), ...this.activityEmits.keys(), ...this.activityOwners.keys()])) this.clearActivity(key)
     this.held.clear()
+    clearTimeout(this.heldSweep)
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()

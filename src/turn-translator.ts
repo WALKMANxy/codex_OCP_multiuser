@@ -32,8 +32,11 @@ function toolCount(n: number): string {
 /** What a subagent's item does, for its live status (only tool items count). */
 function childAction(item: RecordObj): string | undefined {
   switch (item.type) {
-    case "commandExecution":
-      return `Bash: ${asString(item.command) ?? ""}`
+    case "commandExecution": {
+      // The program only: arguments can carry secrets no pattern catches.
+      const program = (asString(item.command) ?? "").trim().split(/\s+/)[0]?.split(/[\\/]/).pop()
+      return `Bash: ${program || "command"}`
+    }
     case "fileChange":
       return `Edit: ${normalizeFileChanges(item.changes).map((c) => c.path).join(", ")}`
     case "mcpToolCall":
@@ -41,7 +44,7 @@ function childAction(item: RecordObj): string | undefined {
     case "dynamicToolCall":
       return asString(item.tool) ?? "tool"
     case "webSearch":
-      return `Search: ${asString(item.query) ?? ""}`
+      return "Web search"
     default:
       return undefined
   }
@@ -66,6 +69,8 @@ interface AgentState extends SubagentActivity {
   turnId?: string
   /** The child's latest message, or a parent-side final message: the finish line's result. */
   result?: string
+  /** A parent-side end signal (status) not yet confirmed by the child's own turn end. */
+  parentEnd?: string
 }
 
 type RecordObj = Record<string, unknown>
@@ -270,6 +275,8 @@ export class TurnTranslator {
   private readonly spawnDetails = new Map<string, { description?: string; model?: string }>()
   /** Child threads whose task ended, with the child turn that ended it (only a new child turn restarts one). */
   private readonly finishedAgents = new Map<string, string | undefined>()
+  /** A parent-side end signal waits for settle(). */
+  private pendingSettle = false
   private readonly onActivity?: () => void
   private readonly now: () => number
 
@@ -371,11 +378,27 @@ export class TurnTranslator {
    * child's own turn isn't seen, whose end is authoritative and carries the result; otherwise any
    * message it has is kept for the finish line.
    */
-  private parentEnded(threadId: string, status: string, message: string | undefined, out: LanguageModelV3StreamPart[]): void {
+  private parentEnded(threadId: string, status: string, message: string | undefined): void {
     const agent = this.agents.get(threadId)
     if (!agent) return
-    if (message?.trim()) agent.result = message
-    if (!agent.turnId) this.finishAgent(threadId, status, message, out)
+    if (message?.trim() && !agent.result) agent.result = message
+    agent.parentEnd = status
+    this.pendingSettle = true
+  }
+
+  /**
+   * Applies parent-side end signals to tasks whose own turn isn't seen. The bridge calls this after
+   * each event (and after replaying a new child's held events), so a child's own turn, if it shows
+   * up, always wins.
+   */
+  settle(): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    if (!this.pendingSettle) return out
+    this.pendingSettle = false
+    for (const agent of [...this.agents.values()]) {
+      if (agent.parentEnd && !agent.turnId) this.finishAgent(agent.id, agent.parentEnd, undefined, out)
+    }
+    return out
   }
 
   /**
@@ -394,15 +417,23 @@ export class TurnTranslator {
         if (label) this.learnAgent(threadId, { label })
         return out
       }
-      case "turn/started":
-        this.trackAgent(threadId, turnId)
+      case "turn/started": {
+        // The bridge follows a child's newest turn; a task already followed moves on to it.
+        const known = this.agents.get(threadId)
+        if (known && turnId) known.turnId = turnId
+        else this.trackAgent(threadId, turnId)
         return out
+      }
       case "turn/completed": {
         const agent = this.agents.get(threadId)
         if (!agent || (agent.turnId && turnId && agent.turnId !== turnId)) return out
         if (turnId) agent.turnId = turnId
         const status = asString(turn?.status) ?? "completed"
         const error = isRecord(turn?.error) ? asString(turn.error.message) : undefined
+        // The turn's own final message beats a cached one.
+        const items = Array.isArray(turn?.items) ? turn.items.filter(isRecord) : []
+        const final = items.filter((item) => item.type === "agentMessage").map((item) => asString(item.text)).filter((text) => text?.trim()).at(-1)
+        if (final) agent.result = final
         this.finishAgent(threadId, status === "inProgress" ? "completed" : status, status === "completed" ? undefined : error, out, asNumber(turn?.durationMs))
         return out
       }
@@ -441,12 +472,18 @@ export class TurnTranslator {
   endTurn(): LanguageModelV3StreamPart[] {
     const out: LanguageModelV3StreamPart[] = []
     if (this.agents.size === 0) return out
-    for (const agent of this.agents.values()) {
+    for (const agent of [...this.agents.values()]) {
+      if (agent.parentEnd) {
+        // Codex said it ended; its own turn end just didn't arrive before ours.
+        this.finishAgent(agent.id, agent.parentEnd, undefined, out)
+        continue
+      }
       this.announce(agent, out)
       this.queueProgress(`• Subagent ${agent.label} still running when the turn ended (after ${formatDuration(this.now() - agent.startedAt)}${toolCount(agent.tools)})`, out)
       this.finishedAgents.set(agent.id, agent.turnId)
     }
     this.agents.clear()
+    this.pendingSettle = false
     this.closeOpenBlocks(out)
     this.activityChanged()
     return out
@@ -1103,7 +1140,7 @@ export class TurnTranslator {
             if (!isRecord(state)) continue
             const agentStatus = asString(state.status)
             if (agentStatus && FINISHED_AGENT_STATES.has(agentStatus)) {
-              this.parentEnded(threadId, agentStatus === "errored" ? "failed" : agentStatus, asString(state.message), out)
+              this.parentEnded(threadId, agentStatus === "errored" ? "failed" : agentStatus, asString(state.message))
             }
           }
         }
@@ -1151,14 +1188,14 @@ export class TurnTranslator {
     const kind = asString(rawItem.kind)
     const threadId = asString(rawItem.agentThreadId)
     if (!threadId) return
+    this.learnAgent(threadId, { label: asString(rawItem.agentPath), model: asString(rawItem.model) })
     switch (kind) {
       case "started":
-        this.learnAgent(threadId, { label: asString(rawItem.agentPath), model: asString(rawItem.model) })
         this.trackAgent(threadId)
         return
       case "completed":
       case "interrupted":
-        this.parentEnded(threadId, kind, undefined, out)
+        this.parentEnded(threadId, kind, undefined)
         return
       default:
         // "interacted" and anything newer: nothing to show.

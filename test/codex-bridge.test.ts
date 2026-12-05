@@ -126,6 +126,14 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
       { notify: { method: "thread/started", params: { thread: { id: "kid", parentThreadId: "$THREAD", agentNickname: "counter" } } } },
       ...childWork, { sleep: 50 }, ...childEnd, parentEnd,
     ],
+    // The whole child task is held; the legacy spawn result names it with a final snapshot.
+    "finished spawn snapshot": [
+      ...childWork, ...childEnd, { sleep: 50 },
+      notify("item/completed", { item: { type: "collabAgentToolCall", id: "sp", tool: "spawnAgent", status: "completed", receiverThreadIds: ["kid"], prompt: "Count files", model: null, agentsStates: { kid: { status: "completed", message: "snapshot" } } } }),
+    ],
+  }
+  const expected: Record<string, string> = {
+    "finished spawn snapshot": "▸ Subagent subagent started: Count files\n✓ Subagent subagent completed in 1s · 2 tools: 42 files\n",
   }
   for (const [name, steps] of Object.entries(orders)) {
     test(name, async () => {
@@ -142,7 +150,7 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
         single.prompt = single.prompt.slice(-1)
         const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(single)).stream)
         const lines = parts.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")
-        expect(lines).toBe("▸ Subagent counter started\n✓ Subagent counter completed in 1s · 2 tools: 42 files\n")
+        expect(lines).toBe(expected[name] ?? "▸ Subagent counter started\n✓ Subagent counter completed in 1s · 2 tools: 42 files\n")
         expect(events[0]).toMatchObject({ sessionId: "act-chat", items: [{ id: "kid", kind: "subagent" }] })
         expect(events.at(-1)?.items).toEqual([])
         expect(bridge.getActivity(fixture.profile.id, "act-chat")).toEqual([])

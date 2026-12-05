@@ -500,14 +500,14 @@ export default Plugin.define({
       createEffect(() => {
         if (!anyRunning()) return
         setClock(Date.now())
-        let ticks = 0
-        const timer = setInterval(() => {
-          setClock(Date.now())
-          // A host without pushed events: refresh the list every few seconds while it's open.
-          if (!rpc().events && ++ticks % 5 === 0) loadActivity(sessionID(), profileId(), directory())
-        }, 1_000)
+        const timer = setInterval(() => setClock(Date.now()), 1_000)
         onCleanup(() => clearInterval(timer))
       })
+      // A host without pushed events: refresh the list every few seconds while the popover is open.
+      if (!hasEvents) {
+        const poll = setInterval(() => loadActivity(sessionID(), profileId(), directory()), 5_000)
+        onCleanup(() => clearInterval(poll))
+      }
       const loadSandbox = (pid: string, dir?: string) =>
         rpc().sandboxReadiness({ profileId: pid }, opts(dir)).then(({ status }) => sandboxes.get(pid)[1](status), () => {})
 

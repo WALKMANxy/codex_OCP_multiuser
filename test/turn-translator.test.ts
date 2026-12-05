@@ -712,7 +712,8 @@ describe("TurnTranslator", () => {
           agentsStates: { "child-1": { status: "completed", message: "No issues found" } },
         },
       })
-      // No child-thread events seen: the parent's final state ends it, with its message.
+      // No child-thread events seen: the parent's final state ends it (once settled), with its message.
+      done.push(...tr.settle())
       expect(done.filter((p) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")).toMatch(
         /^▸ Subagent auditor started \(gpt-6-luna\): Audit src\/protocol\.ts\n✓ Subagent auditor completed in \d+s: No issues found\n$/,
       )
@@ -786,6 +787,31 @@ describe("TurnTranslator", () => {
       expect(tr.activity).toEqual([])
       tr.handle("item/completed", { ...base(), item: { type: "subAgentActivity", id: "s9", kind: "completed", agentThreadId: "kid" } })
       expect(tr.endTurn()).toEqual([])
+    })
+
+    test("a finished spawn snapshot waits for the child's replayed turn: one start, one finish", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      const all: any[] = []
+      all.push(...tr.handle("item/started", { ...base(), item: spawnStart }))
+      all.push(...tr.handle("item/completed", { ...base(), item: { ...spawnDone, agentsStates: { kid: { status: "completed", message: "snapshot" } } } }))
+      const child = (method: string, params: any) => all.push(...tr.noteChildEvent("kid", method, { threadId: "kid", turnId: "kt", ...params }))
+      child("turn/started", { turn: { id: "kt" } })
+      child("item/started", { item: { type: "commandExecution", id: "c", command: "/usr/bin/grep -r secret-value ." } })
+      expect(tr.activity[0].lastAction).toBe("Bash: grep")
+      child("turn/completed", { turn: { id: "kt", status: "completed", durationMs: 2000, items: [{ type: "agentMessage", id: "m", text: "final answer" }] } })
+      all.push(...tr.settle(), ...tr.endTurn())
+      expect(deltas(all)).toBe("▸ Subagent subagent started (gpt-6-luna): Count files\n✓ Subagent subagent completed in 2s · 1 tool: final answer\n")
+    })
+
+    test("a parent-confirmed end whose child turn end is late is an end, not 'still running'", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, now: () => 0 })
+      const all: any[] = []
+      all.push(...tr.noteChildEvent("kid", "turn/started", { threadId: "kid", turnId: "kt", turn: { id: "kt" } }))
+      all.push(...tr.handle("item/completed", { ...base(), item: { type: "subAgentActivity", id: "s", kind: "completed", agentThreadId: "kid", agentPath: "fixer" } }))
+      all.push(...tr.settle())
+      expect(tr.activity).toHaveLength(1)
+      all.push(...tr.endTurn())
+      expect(deltas(all)).toBe("▸ Subagent fixer started\n✓ Subagent fixer completed in 0s\n")
     })
 
     test("a spawn that failed without an agent says so", () => {
