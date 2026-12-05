@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { execFile } from "node:child_process"
-import { mkdtemp, mkdir, readdir, rm, symlink } from "node:fs/promises"
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -81,4 +81,20 @@ test("the real ~/.codex stays protected when the plugin's homeDir is overridden"
   const result = await validateProfileHome(real, { homeDir, env: {} })
   expect(result).toMatchObject({ ok: false })
   expect(await validateProfileHome(join(real, "nested"), { homeDir, env: {} })).toMatchObject({ ok: false })
+}))
+
+test("plugin folders are resolved once per registry change", () => fixture(async (homeDir) => {
+  const paths = { homeDir, env: {} }
+  await addProfileToRegistry({ ...paths, id: "codex-work" })
+  const first = await resolvePluginDataDir(paths, "codex-work")
+  const registryPath = join(homeDir, ".config", "opencode", "codex-multiuser.json")
+  const before = await stat(registryPath)
+  const text = await readFile(registryPath, "utf8")
+  // Same size and timestamps, unreadable content: only a cached result can still answer.
+  await writeFile(registryPath, "x".repeat(Buffer.byteLength(text)))
+  await utimes(registryPath, before.atimeMs / 1000, before.mtimeMs / 1000)
+  expect(await resolvePluginDataDir(paths, "codex-work")).toBe(first)
+  // A real change (new content and timestamp) is validated again.
+  await writeFile(registryPath, JSON.stringify({ version: 1, profiles: [], disabledIds: ["codex-work"] }))
+  await expect(resolvePluginDataDir(paths, "codex-work")).rejects.toThrow("Unknown Codex profile")
 }))

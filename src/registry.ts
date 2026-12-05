@@ -163,9 +163,37 @@ async function validatePluginDir(
 }
 
 /** Plugin-owned data for one profile (chat map, settings, models): never in a Codex home. */
-export async function resolvePluginDataDir(options: ResolveProfilesOptions, profileId: string): Promise<string> {
-  const registryPath = await checkedRegistryPath(options)
-  return validatePluginDir(options, profileId, join(dirname(registryPath), PLUGIN_DATA_DIRNAME, profileId), "Plugin data")
+export function resolvePluginDataDir(options: ResolveProfilesOptions, profileId: string): Promise<string> {
+  return cachedPluginDir(options, `data|${profileId}`, async () => {
+    const registryPath = await checkedRegistryPath(options)
+    return validatePluginDir(options, profileId, join(dirname(registryPath), PLUGIN_DATA_DIRNAME, profileId), "Plugin data")
+  })
+}
+
+const pluginDirCache = new WeakMap<object, Map<string, { stamp: string; dir: Promise<string> }>>()
+
+/** The registry file's identity: any profile change rewrites it (atomic rename), changing the stamp. */
+async function registryStamp(options: ResolveProfilesOptions): Promise<string> {
+  const path = resolveRegistryPath(options)
+  const info = await optionalStat(path, lstat).catch(() => undefined)
+  return info ? `${path}|${info.ino}|${Math.trunc(info.mtimeMs)}|${info.size}` : `${path}|missing`
+}
+
+/**
+ * Validating a plugin folder resolves every profile (registry read, discovery, realpaths). The
+ * result is reused for the same options object until the registry file changes; failures are
+ * never cached. Callers that build fresh options (profile removal) always validate again.
+ */
+async function cachedPluginDir(options: ResolveProfilesOptions, key: string, compute: () => Promise<string>): Promise<string> {
+  let entries = pluginDirCache.get(options)
+  if (!entries) pluginDirCache.set(options, entries = new Map())
+  const stamp = await registryStamp(options)
+  const hit = entries.get(key)
+  if (hit && hit.stamp === stamp) return hit.dir
+  const dir = compute()
+  entries.set(key, { stamp, dir })
+  dir.catch(() => { if (entries.get(key)?.dir === dir) entries.delete(key) })
+  return dir
 }
 
 /**
@@ -181,7 +209,8 @@ export async function resolveAttachmentDataDir(options: ResolveProfilesOptions, 
   const env = options.env !== undefined ? options.env : options.homeDir !== undefined ? {} : process.env
   const localAppData = getEnvCaseInsensitive(env, "LOCALAPPDATA")?.trim()
   const base = localAppData && isAbsolute(localAppData) ? normalize(localAppData) : join(home, "AppData", "Local")
-  return validatePluginDir(options, profileId, join(base, "opencode", PLUGIN_DATA_DIRNAME, profileId), "Attachment folder")
+  return cachedPluginDir(options, `attachments|${profileId}`,
+    () => validatePluginDir(options, profileId, join(base, "opencode", PLUGIN_DATA_DIRNAME, profileId), "Attachment folder"))
 }
 
 /** The default Codex home: `CODEX_HOME` as the desktop app and CLI would see it, else `~/.codex`. */
