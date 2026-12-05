@@ -57,7 +57,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const settings = new ChatSettings(paths)
   const sandbox = new WindowsSandbox(servers)
   let rpcEvents: { emit?: (name: string, data: unknown) => unknown } | undefined
-  const emit = (name: "usageChanged" | "profilesChanged", data: unknown) => {
+  const emit = (name: "usageChanged" | "profilesChanged" | "loginChanged", data: unknown) => {
     if (stopping || typeof rpcEvents?.emit !== "function") return
     try {
       void Promise.resolve(rpcEvents.emit(name, data)).catch(() => {})
@@ -299,7 +299,13 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         if (method === "apiKey" && !apiKey?.trim()) throw new Error("Enter an API key")
         const job = auth.login(profile, method === "apiKey" ? { type: method, apiKey: apiKey! } : { type: method })
         terminalLogins.delete(profileId)
-        background(job.done.then((state) => { terminalLogins.set(profileId, state) }))
+        // Codex reports the end of a browser or device-code sign-in with account/login/completed,
+        // which the auth job waits on; the GUI hears about it through loginChanged instead of polling.
+        background(job.ready.then((state) => { if (auth.loginJob(profileId) === job) emit("loginChanged", { profileId, ...state }) }))
+        background(job.done.then((state) => {
+          terminalLogins.set(profileId, state)
+          emit("loginChanged", { profileId, ...state })
+        }))
         return method === "apiKey" ? job.done : job.ready
       },
       loginState: async (input) => {

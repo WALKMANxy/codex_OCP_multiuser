@@ -26,7 +26,7 @@ async function rejects(p: Promise<unknown>, match: RegExp): Promise<void> {
   expect(err.message).toMatch(match)
 }
 
-beforeEach(async () => {
+async function start(extra: Record<string, unknown> = {}) {
   fixture = await serverFixture({
     models: [{
       id: "gpt-test", model: "gpt-test", displayName: "Test", hidden: false, isDefault: true,
@@ -37,6 +37,7 @@ beforeEach(async () => {
       "account/login/start": { result: { type: "chatgpt", loginId: "login-1", authUrl: "https://auth.example.test/authorize?state=x" } },
       "account/login/cancel": { result: {} },
       "account/logout": { result: {} },
+      ...extra,
     },
   })
   registryPath = join(fixture.dir, "opencode", "codex-multiuser.json")
@@ -64,7 +65,9 @@ beforeEach(async () => {
   await mkdir(fixture.profile.codexHome)
   dispose = await setupCodex(context as any, fixture.serverOptions)
   rpc = registrations.get("rpc")
-})
+}
+
+beforeEach(() => start())
 
 afterEach(async () => {
   await dispose?.()
@@ -125,6 +128,7 @@ test("sign-in RPCs: browser link, state, cancel; API key must not be empty; defa
     await new Promise((r) => setTimeout(r, 10))
   }
   expect((await rpc.loginState({ profileId: "codex-default" })).phase).toBe("cancelled")
+  expect(events.filter((e) => e.name === "loginChanged").map((e) => e.data.phase)).toEqual(["awaiting_browser", "cancelled"])
   await rejects(rpc.logout({ profileId: "codex-default" }), /Confirm/)
   expect(await rpc.logout({ profileId: "codex-default", confirmDefault: true })).toEqual({ ok: true })
 })
@@ -172,4 +176,24 @@ test("sandbox RPCs answer on every platform", async () => {
 test("compactSession refuses a chat without a Codex thread", async () => {
   await rejects(rpc.compactSession({ profileId: "codex-default", sessionID: "chat-9" }), /no Codex thread/)
   await rejects(rpc.compactSession({ profileId: "nope", sessionID: "chat-9" }), /Unknown Codex profile/)
+})
+
+test("loginChanged reports a browser sign-in finished by account/login/completed, without polling", async () => {
+  await dispose?.()
+  await fixture.dispose()
+  await start({
+    "account/login/start": {
+      result: { type: "chatgpt", loginId: "login-1", authUrl: "https://auth.example.test/authorize?state=x" },
+      steps: [{ sleep: 50 }, { notify: { method: "account/login/completed", params: { loginId: "login-1", success: true, error: null } } }],
+    },
+  })
+  await rpc.startLogin({ profileId: "codex-default", method: "chatgpt" })
+  const begin = Date.now()
+  while (!events.some((e) => e.name === "loginChanged" && e.data.phase === "succeeded") && Date.now() - begin < 3000) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  expect(events.filter((e) => e.name === "loginChanged").map((e) => e.data)).toEqual([
+    { profileId: "codex-default", phase: "awaiting_browser", url: "https://auth.example.test/authorize?state=x" },
+    { profileId: "codex-default", phase: "succeeded" },
+  ])
 })

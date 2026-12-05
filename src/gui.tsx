@@ -56,6 +56,7 @@ interface Client {
   readonly events?: {
     on(name: "usageChanged", handler: (event: { readonly data: Usage }) => void, options?: { signal?: AbortSignal }): () => void
     on(name: "profilesChanged", handler: (event: { readonly data: { reason: string } }) => void, options?: { signal?: AbortSignal }): () => void
+    on(name: "loginChanged", handler: (event: { readonly data: Login & { readonly profileId: string } }) => void, options?: { signal?: AbortSignal }): () => void
   }
 }
 
@@ -176,7 +177,6 @@ export default Plugin.define({
     const usageLoading = signalMap<boolean>()
     const sandboxes = signalMap<Sandbox>()
     const requested = new Set<string>()
-    const pollers = new Map<string, ReturnType<typeof setInterval>>()
 
     let profilesPromise: Promise<readonly Profile[] | undefined> | undefined
     const loadProfiles = (directory?: string, force = false) => {
@@ -215,54 +215,60 @@ export default Plugin.define({
     const loadChat = (sessionID: string, profileId: string, directory?: string) =>
       rpc().chatState({ profileId, sessionID }, opts(directory)).then((s) => { chats.get(`${sessionID}\0${profileId}`)[1](s) }, () => {})
 
-    const stopPolling = (profileId: string) => {
-      clearInterval(pollers.get(profileId))
-      pollers.delete(profileId)
-    }
-    /** The server keeps the sign-in job; poll it while it runs (no login events in the protocol). */
-    const pollLogin = (profileId: string, directory?: string) => {
-      if (pollers.has(profileId)) return
-      const timer = setInterval(() => {
-        void rpc().loginState({ profileId }, opts(directory)).then((state) => {
-          logins.get(profileId)[1](state)
-          if (LOGIN_ACTIVE.has(state.phase)) return
-          stopPolling(profileId)
-          if (state.phase === "succeeded") {
-            ctx.toast.show({ title: `${profileName(profileId)}: signed in`, variant: "success" })
-            void refreshAccount(profileId, directory)
-            void loadUsage(profileId, directory, true)
-          } else if (state.phase === "failed") {
-            ctx.toast.show({ title: "Sign-in failed", description: state.message, variant: "error" })
-          }
-        }, () => stopPolling(profileId))
-      }, 1_000)
-      pollers.set(profileId, timer)
+    /** Applies a sign-in state; the step from running to done shows the toast and refreshes the account. */
+    const applyLogin = (profileId: string, state: Login, directory?: string) => {
+      const [read, write] = logins.get(profileId)
+      const was = untrack(read)?.phase ?? "idle"
+      write(state)
+      if (!LOGIN_ACTIVE.has(was) || LOGIN_ACTIVE.has(state.phase)) return
+      if (state.phase === "succeeded") {
+        ctx.toast.show({ title: `${profileName(profileId)}: signed in`, variant: "success" })
+        void refreshAccount(profileId, directory)
+        void loadUsage(profileId, directory, true)
+      } else if (state.phase === "failed") {
+        ctx.toast.show({ title: "Sign-in failed", description: state.message, variant: "error" })
+      }
     }
     const startLogin = async (profileId: string, method: LoginMethod, directory?: string, apiKey?: string) => {
       try {
+        logins.get(profileId)[1]({ phase: "starting" })
         const state = await rpc().startLogin({ profileId, method, ...(apiKey !== undefined ? { apiKey } : {}) }, opts(directory))
-        logins.get(profileId)[1](state)
+        applyLogin(profileId, state, directory)
         if (state.phase === "awaiting_browser" && state.url && method === "chatgpt") ctx.system.openExternal(state.url)
-        if (LOGIN_ACTIVE.has(state.phase)) pollLogin(profileId, directory)
-        else if (state.phase === "succeeded") void refreshAccount(profileId, directory)
-        else if (state.phase === "failed") ctx.toast.show({ title: "Sign-in failed", description: state.message, variant: "error" })
       } catch (err) {
+        logins.get(profileId)[1]({ phase: "idle" })
         toastError("Couldn't start sign-in", err)
       }
     }
     const cancelLogin = (profileId: string, directory?: string) =>
-      rpc().cancelLogin({ profileId }, opts(directory)).then(() => {
-        stopPolling(profileId)
-        logins.get(profileId)[1]({ phase: "cancelled" })
-      }, (err) => toastError("Couldn't cancel sign-in", err))
+      rpc().cancelLogin({ profileId }, opts(directory)).then(
+        () => applyLogin(profileId, { phase: "cancelled" }, directory),
+        (err) => toastError("Couldn't cancel sign-in", err),
+      )
 
     const events = rpc().events
     const unsubs: Array<() => void> = []
-    if (events?.on) {
+    const hasEvents = typeof events?.on === "function"
+    if (events && hasEvents) {
       unsubs.push(
         events.on("usageChanged", ({ data }) => { if (data?.profileId) usages.get(data.profileId)[1](data) }, { signal: ctx.signal }),
         events.on("profilesChanged", () => { void loadProfiles(currentTarget()?.directory, true) }, { signal: ctx.signal }),
+        events.on("loginChanged", ({ data }) => {
+          if (!data?.profileId) return
+          const { profileId, ...state } = data
+          applyLogin(profileId, state, currentTarget()?.directory)
+        }, { signal: ctx.signal }),
       )
+    }
+    /**
+     * Fallback for hosts without RPC events only: polls the sign-in job while a sign-in card is on
+     * screen; the caller stops it when the card (dialog or popover) closes.
+     */
+    const pollLogin = (profileId: string, directory?: string): (() => void) => {
+      const timer = setInterval(() => {
+        void rpc().loginState({ profileId }, opts(directory)).then((state) => applyLogin(profileId, state, directory), () => {})
+      }, 1_000)
+      return () => clearInterval(timer)
     }
     void loadProfiles()
     void loadDefaults()
@@ -298,6 +304,12 @@ export default Plugin.define({
       const [apiKeyOpen, setApiKeyOpen] = createSignal(false)
       const [apiKey, setApiKey] = createSignal("")
       const active = () => LOGIN_ACTIVE.has(login()?.phase ?? "idle")
+      if (!hasEvents) {
+        createEffect(() => {
+          if (!active()) return
+          onCleanup(pollLogin(props.profileId, props.directory))
+        })
+      }
       const submitKey = async () => {
         const key = apiKey()
         setApiKey("")
@@ -938,8 +950,6 @@ export default Plugin.define({
       for (const unsub of unsubs) {
         try { unsub() } catch {}
       }
-      for (const timer of pollers.values()) clearInterval(timer)
-      pollers.clear()
       requested.clear()
       for (const map of [chats, accounts, logins, usages, usageLoading, sandboxes]) map.clear()
     }

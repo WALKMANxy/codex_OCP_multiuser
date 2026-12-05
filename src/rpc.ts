@@ -160,6 +160,9 @@ export const CodexMultiuserRpc = Rpc.define({
   },
   events: {
     usageChanged: { schema: usage },
+    loginChanged: {
+      schema: { ...login, properties: { ...login.properties, profileId: str }, required: ["profileId", "phase"] },
+    },
     profilesChanged: {
       schema: {
         type: "object",
