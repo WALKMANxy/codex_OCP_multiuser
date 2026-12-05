@@ -11,13 +11,15 @@ import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
 import { COMPACTION_MARKER } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
-  DEFAULT_PROFILE_ID, addProfileToRegistry, removeProfileFromRegistry, resolveChatDefaults, resolveEffectiveProfiles,
-  updateChatDefaults, type ApprovalMode, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
+  APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
+  resolveEffectiveProfiles, suggestProfileSlug, updateChatDefaults, validateProfileHome, validateProfileSlug, type ApprovalMode,
+  type ChatDefaults, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
 } from "./registry.js"
 import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 import { isRelayedTool } from "./tool-relay.js"
+import { UsageTracker } from "./usage.js"
 
 type ProfileInput = { profileId: string }
 type SessionInput = ProfileInput & { sessionID: string }
@@ -54,6 +56,14 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const withdrawnApprovals = new Set<string>()
   const settings = new ChatSettings(paths)
   const sandbox = new WindowsSandbox(servers)
+  let rpcEvents: { emit?: (name: string, data: unknown) => unknown } | undefined
+  const emit = (name: "usageChanged" | "profilesChanged", data: unknown) => {
+    if (stopping || typeof rpcEvents?.emit !== "function") return
+    try {
+      void Promise.resolve(rpcEvents.emit(name, data)).catch(() => {})
+    } catch {}
+  }
+  const usage = new UsageTracker(servers, (summary) => emit("usageChanged", summary))
   const background = (promise: Promise<unknown>) => { void promise.catch(() => {}) }
   const catalog = new ModelCatalog(paths, servers, (id) => {
     generation.set(id, randomUUID())
@@ -138,6 +148,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
           await job?.done
           auth.invalidate(id)
           catalog.remove(id)
+          usage.forget(id)
           generation.delete(id)
           terminalLogins.delete(id)
         }))
@@ -156,6 +167,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         }
       }))
       await ctx.provider.reload()
+      emit("profilesChanged", { reason: "updated" })
     })
     reconcile = pending.catch(() => {})
     return pending
@@ -166,6 +178,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     stopping = true
     unwatchFile(registryPath, onRegistryChange)
     controller.abort()
+    usage.dispose()
     for (const pending of steering.values()) pending.abort()
     steering.clear()
     await Promise.allSettled([auth.dispose(), bridge.dispose(), reconcile, ...registrations.map((reg) => reg.dispose())])
@@ -243,7 +256,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         ...(coverage ? { metadata: { [COMPACTION_MARKER]: coverage } } : {}),
       }
     }))
-    registrations.push(await ctx.rpc.register(CodexMultiuserRpc, {
+    const rpcRegistration = await ctx.rpc.register(CodexMultiuserRpc, {
       listProfiles: async () => ({ profiles: effective.profiles }),
       addProfile: async (input) => {
         const { name, id, codexHome } = input as { name?: string; id?: string; codexHome?: string }
@@ -352,7 +365,41 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         await bridge.forget(profileId, sessionID)
         return { ok: true }
       },
-    }))
+      getUsage: async (input) => {
+        const { profileId, force } = input as ProfileInput & { force?: boolean }
+        return usage.get(profileFor(profileId), force === true)
+      },
+      getChatDefaults: async () => defaults,
+      setChatDefaults: async (input) => {
+        const raw = (input ?? {}) as Record<string, unknown>
+        const patch: { -readonly [K in keyof ChatDefaults]?: ChatDefaults[K] } = {}
+        for (const key of ["codeMode", "fast", "remember"] as const) {
+          if (raw[key] !== undefined) {
+            if (typeof raw[key] !== "boolean") throw new Error(`${key} must be true or false`)
+            patch[key] = raw[key] as boolean
+          }
+        }
+        if (raw.mode !== undefined) {
+          if (!(APPROVAL_MODES as readonly unknown[]).includes(raw.mode)) throw new Error("Unknown mode")
+          patch.mode = raw.mode as ApprovalMode
+        }
+        defaults = await updateChatDefaults(paths, patch)
+        return defaults
+      },
+      suggestProfile: async (input) => {
+        const { name, id } = (input ?? {}) as { name?: string; id?: string }
+        const homeDir = paths.homeDir ?? homedir()
+        const slug = id?.trim() || suggestProfileSlug(name ?? "")
+        const valid = validateProfileSlug(slug)
+        const codexHome = deriveProfileHome(slug, homeDir)
+        if (!valid.ok) return { id: slug, codexHome, error: valid.error }
+        if (profiles.has(slug)) return { id: slug, codexHome, error: `Profile "${slug}" already exists` }
+        const home = await validateProfileHome(codexHome, { ...paths, homeDir, existing: [...profiles.values()].filter((p) => p.kind !== "default") })
+        return { id: slug, codexHome, error: home.ok ? null : home.error }
+      },
+    })
+    rpcEvents = (rpcRegistration as { events?: typeof rpcEvents }).events
+    registrations.push(rpcRegistration)
     watchFile(registryPath, { interval: 1_000, persistent: false }, onRegistryChange)
     for (const profile of effective.profiles) warmCatalog(profile)
     background((async () => {

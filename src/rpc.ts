@@ -48,6 +48,47 @@ const login = {
   additionalProperties: false,
 } as const
 
+const num = { type: "number" } as const
+const nullableNumber = { type: ["number", "null"] } as const
+const usageWindow = {
+  type: ["object", "null"],
+  properties: { usedPercent: num, windowMinutes: nullableNumber, resetsAt: nullableNumber },
+  required: ["usedPercent", "windowMinutes", "resetsAt"],
+  additionalProperties: false,
+} as const
+const usage = {
+  type: "object",
+  properties: {
+    profileId: str, fetchedAt: num, primary: usageWindow, secondary: usageWindow, planType: nullableString,
+    credits: {
+      type: ["object", "null"],
+      properties: { hasCredits: bool, unlimited: bool, balance: nullableString },
+      required: ["hasCredits", "unlimited", "balance"],
+      additionalProperties: false,
+    },
+    resetCredits: num, limitReached: nullableString, error: nullableString,
+  },
+  required: ["profileId", "fetchedAt", "primary", "secondary", "planType", "credits", "resetCredits", "limitReached", "error"],
+  additionalProperties: false,
+} as const
+const chatDefaults = {
+  type: "object",
+  properties: { codeMode: bool, mode, fast: bool, remember: bool },
+  required: ["codeMode", "mode", "fast", "remember"],
+  additionalProperties: false,
+} as const
+const chatDefaultsPatch = {
+  type: "object",
+  properties: { codeMode: bool, mode, fast: bool, remember: bool },
+  additionalProperties: false,
+} as const
+const suggestion = {
+  type: "object",
+  properties: { id: str, codexHome: str, error: nullableString },
+  required: ["id", "codexHome", "error"],
+  additionalProperties: false,
+} as const
+
 export const CodexMultiuserRpc = Rpc.define({
   id: "codex-multiuser",
   methods: {
@@ -105,6 +146,26 @@ export const CodexMultiuserRpc = Rpc.define({
       output: fast,
     },
     resetSession: { input: sessionInput, output: ok },
+    getUsage: {
+      input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
+      output: usage,
+    },
+    getChatDefaults: { input: { type: "object", additionalProperties: false }, output: chatDefaults },
+    setChatDefaults: { input: chatDefaultsPatch, output: chatDefaults },
+    suggestProfile: {
+      input: { type: "object", properties: { name: str, id: str }, additionalProperties: false },
+      output: suggestion,
+    },
   },
-  events: {},
+  events: {
+    usageChanged: { schema: usage },
+    profilesChanged: {
+      schema: {
+        type: "object",
+        properties: { reason: { type: "string", enum: ["added", "removed", "updated"] } },
+        required: ["reason"],
+        additionalProperties: false,
+      },
+    },
+  },
 } as const)
