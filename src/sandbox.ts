@@ -33,7 +33,10 @@ export class WindowsSandbox {
       const current = this.reads.get(client)
       if (!force && current && current.expires > Date.now()) return await current.status
       const status = client.request<{ status: SandboxReadiness }>("windowsSandbox/readiness", {}, { timeoutMs: 5_000 })
-        .then((result) => result.status, () => "unknown" as const)
+        .then((result) => {
+          const value = result?.status
+          return value === "ready" || value === "notConfigured" || value === "updateRequired" ? value : "unknown"
+        }, () => "unknown" as const)
       this.reads.set(client, { expires: Date.now() + CACHE_MS, status })
       return await status
     } finally {
