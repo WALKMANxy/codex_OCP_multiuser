@@ -1,0 +1,165 @@
+import { createHash } from "node:crypto"
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { record } from "./approvals.js"
+import type { StoredThread } from "./thread-store.js"
+
+export const COMPACTION_MARKER = "codexMultiuserCompaction"
+const LIMIT = 16_000
+const HEADER = "Earlier conversation from this OpenCode chat (historical context only; the current request follows):"
+const TRUNCATED = "\n[Earlier conversation truncated]"
+
+interface HistoryMessage {
+  role: "assistant" | "user" | "checkpoint"
+  text: string
+  id?: string
+  profileId?: string
+  threadId?: string
+}
+
+function string(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined
+}
+
+function marker(holder: unknown) {
+  const value = record(holder)
+  for (const metadata of [value?.providerOptions, value?.providerMetadata, value?.metadata]) {
+    for (const [profileId, attrs] of Object.entries(record(metadata) ?? {})) {
+      const meta = record(attrs)
+      if (meta?.codexMultiuser === true) return { profileId, local: meta.codexLocal === true }
+    }
+  }
+}
+
+function partText(parts: unknown, assistant = false): string {
+  if (!Array.isArray(parts)) return ""
+  return parts.flatMap((part) => {
+    const value = record(part)
+    if (value?.type !== "text" || (assistant && (marker(value)?.local || localStatus(value.text)))) return []
+    return string(value.text) ?? []
+  }).join("\n").trim()
+}
+
+function localStatus(text: unknown) {
+  return text === "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread."
+}
+
+function checkpointSummary(text: string): string | undefined {
+  if (!text.startsWith("<conversation-checkpoint>") || !text.endsWith("</conversation-checkpoint>") ||
+      !text.includes("The following is a summary and serialized record of earlier conversation.")) return
+  return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() || undefined
+}
+
+export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
+  const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
+  return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {
+    if (message.role !== "user" && message.role !== "assistant") return []
+    const text = partText(message.content, message.role === "assistant")
+    if (!text) return []
+    if (message.role === "user") {
+      const summary = checkpointSummary(text)
+      return summary ? [{ role: "checkpoint", text: summary }] : [{
+        role: "user", text, id: string(message.providerOptions?.codexMultiuser?.messageId),
+      }]
+    }
+    const profileId = marker(message)?.profileId ?? message.content.map(marker).find((meta) => meta && !meta.local)?.profileId
+    return [{ role: "assistant", text, profileId }]
+  })
+}
+
+export function sessionHistory(messages: readonly unknown[], beforeUserId?: string): HistoryMessage[] | undefined {
+  const end = beforeUserId ? messages.findIndex((entry) => {
+    const value = record(entry)
+    return value?.type === "user" && value.id === beforeUserId
+  }) : messages.length
+  if (end < 0) return
+  return messages.slice(0, end).flatMap((entry): HistoryMessage[] => {
+    const message = record(entry)
+    const id = string(message?.id)
+    if (!message) return []
+    if (message.type === "user") {
+      // Keep attachment-only user IDs as session boundaries without replaying the files.
+      return [{ role: "user", text: string(message.text) ?? "", id }]
+    }
+    if (message.type === "assistant") {
+      const text = partText(message.content, true)
+      if (!text || marker(message)?.local) return []
+      return [{ role: "assistant", text, id, profileId: string(record(message.model)?.providerID) }]
+    }
+    if (message.type === "compaction" && message.status === "completed" && typeof message.summary === "string" && message.summary.trim()) {
+      const coverage = record(record(message.metadata)?.[COMPACTION_MARKER])
+      return [{ role: "checkpoint", id, text: message.summary, profileId: string(coverage?.profileId), threadId: string(coverage?.threadId) }]
+    }
+    return []
+  })
+}
+
+export function needsSessionHistory(prompt: readonly HistoryMessage[], stored?: StoredThread): boolean {
+  return prompt.some((message) => message.role === "checkpoint" ||
+    (message.role === "assistant" && (!stored || !message.profileId)))
+}
+
+export function compactionCoverage(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread) {
+  if (!stored?.lastTurnId) return
+  const latest = history.findLast((message) => message.role === "assistant" || message.role === "checkpoint")
+  if (latest?.profileId !== profileId) return
+  if (latest.role === "checkpoint" && latest.threadId !== stored.threadId) return
+  return { profileId, threadId: stored.threadId }
+}
+
+function checkpointKey(message: HistoryMessage): string {
+  return createHash("sha256").update(message.text.trim()).digest("hex")
+}
+
+function trimToBudget(lines: string[], budget: number): string[] {
+  let total = 0
+  let first = lines.length
+  while (first > 0) {
+    const cost = lines[first - 1].length + 2
+    if (total + cost > budget) break
+    total += cost
+    first--
+  }
+  if (first === 0) return lines
+  if (first === lines.length) {
+    // Keep the tail of a single oversized message, preserving its role label.
+    const latest = lines.at(-1)!
+    const label = latest.slice(0, latest.indexOf("]") + 1)
+    const available = budget - label.length - TRUNCATED.length - 4
+    return available > 0 ? [`${label}${TRUNCATED}\n${latest.slice(-available)}`] : []
+  }
+  const tail = lines.slice(first)
+  if (total + TRUNCATED.length + 2 <= budget) tail.unshift(TRUNCATED.trim())
+  return tail
+}
+
+export function buildHandoff(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread): {
+  text: string; checkpoint?: string
+} | undefined {
+  const coveredUser = stored?.lastCoveredUserMessageId ?? stored?.lastUserMessageId
+  const lastCovered = stored?.lastTurnId ? history.findLastIndex((entry) => {
+    if (entry.role === "assistant") return entry.profileId === profileId
+    if (entry.role === "user") return !!coveredUser && entry.id === coveredUser
+    return entry.threadId === stored.threadId || checkpointKey(entry) === stored.handoffCheckpoint
+  }) : -1
+  const unseen = history.slice(lastCovered + 1)
+  const checkpoint = unseen.findLastIndex((entry) => entry.role === "checkpoint")
+  const saved = checkpoint < 0 ? undefined : unseen[checkpoint]
+  const conversational = unseen.slice(checkpoint + 1)
+  const hasOtherModel = conversational.some((entry) => entry.role === "assistant" &&
+    (stored?.lastTurnId ? !!entry.profileId && entry.profileId !== profileId : true))
+  if (!saved && !hasOtherModel) return
+
+  const lines = conversational.flatMap((entry) => entry.text
+    ? [`[Historical ${entry.role}]: ${entry.text}`] : [])
+  let budget = LIMIT - HEADER.length
+  let pinned: string | undefined
+  if (saved) {
+    const whole = `[Conversation checkpoint]: ${saved.text}`
+    const later = lines.reduce((total, line) => total + line.length + 2, 0)
+    const cap = Math.max(Math.floor(budget * 0.6), budget - later) - 2
+    pinned = whole.length <= cap ? whole : whole.slice(0, cap - TRUNCATED.length) + TRUNCATED
+    budget -= pinned.length + 2
+  }
+  const content = trimToBudget(lines, budget)
+  return { text: [HEADER, ...(pinned ? [pinned] : []), ...content].join("\n\n"), checkpoint: saved && checkpointKey(saved) }
+}

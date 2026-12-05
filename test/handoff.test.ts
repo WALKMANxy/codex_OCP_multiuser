@@ -1,0 +1,143 @@
+import { expect, test } from "bun:test"
+import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { mkdir } from "node:fs/promises"
+import { join } from "node:path"
+import { CodexBridge } from "../src/codex-bridge.js"
+import { buildHandoff, COMPACTION_MARKER, promptHistory, sessionHistory } from "../src/handoff.js"
+import { serverFixture } from "./server-fixture.js"
+
+const user = (id: string, text: string) => ({ type: "user", id, text })
+const assistant = (id: string, providerID: string, text: string) => ({
+  type: "assistant", id, model: { providerID }, content: [{ type: "text", text }],
+})
+const checkpoint = (id: string, summary: string, coverage?: { profileId: string; threadId: string }) => ({
+  id, type: "compaction", status: "completed", summary, ...(coverage ? { metadata: { [COMPACTION_MARKER]: coverage } } : {}),
+})
+type Message = ReturnType<typeof user> | ReturnType<typeof assistant> | ReturnType<typeof checkpoint>
+
+function call(messages: Message[]): LanguageModelV3CallOptions {
+  const prompt: LanguageModelV3Prompt = messages.map((message) => {
+    if ("summary" in message) {
+      return { role: "user", content: [{
+        type: "text",
+        text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>${message.summary}</summary>\n</conversation-checkpoint>`,
+      }] }
+    }
+    if ("model" in message) {
+      // OpenCode can strip provider metadata when re-serializing conversation history.
+      return { role: "assistant", content: message.content.map(({ text }) => ({ type: "text", text })) }
+    }
+    return { role: "user", content: [{ type: "text", text: message.text }] }
+  })
+  return {
+    prompt,
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": messages.at(-1)?.id },
+  }
+}
+
+test("foreign and cross-profile handoffs preserve history once and resume the original Codex thread when switching back", async () => {
+  const fixture = await serverFixture({ homeThreadIds: true })
+  const workHome = join(fixture.dir, ".codex1")
+  await mkdir(workHome)
+  const defaultId = fixture.profile.id
+  const work = { ...fixture.profile, id: "codex1", codexHome: workHome, kind: "discovered" as const, removable: true }
+  const history: Message[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir,
+    paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false }),
+    history: async () => history,
+  })
+  try {
+    const first = bridge.model(fixture.profile, "gpt-a")
+    const second = bridge.model(work, "gpt-b")
+    const invoke = async (model: typeof first, id: string, text: string) => {
+      history.push(user(id, text))
+      const { stream } = await model.doStream(call(history))
+      for await (const part of stream) expect(part.type).not.toBe("error")
+    }
+    history.push(user("u0", "Initial question"), assistant("foreign", "anthropic", "Prior answer from another model"))
+    await invoke(first, "u1", "Continue in Codex")
+    history.push(assistant("a1", defaultId, "First profile answer"))
+    await invoke(first, "u2", "Same profile follow-up")
+    history.push(assistant("a2", defaultId, "First profile second answer"))
+    await invoke(second, "u3", "Switch profiles")
+    history.push(assistant("b1", work.id, "Second profile answer"))
+    await fixture.manager.stop(defaultId)
+    await invoke(first, "u4", "Return to the first profile")
+    history.push(assistant("a3", defaultId, "First profile now saw the handoff"))
+    await invoke(first, "u5", "Continue again")
+
+    const log = await fixture.log()
+    const turns = log.filter((entry) => entry.method === "turn/start")
+    const text = (id: string) => turns.find((entry) => entry.params.clientUserMessageId === id).params.input.map((part: { text: string }) => part.text)
+    expect(text("u1")[0]).toContain("Prior answer from another model")
+    expect(text("u2")).toEqual(["Same profile follow-up"])
+    expect(text("u3")[0]).toContain("First profile second answer")
+    expect(text("u4")[0]).toContain("[Historical user]: Switch profiles")
+    expect(text("u4")[0]).toContain("[Historical assistant]: Second profile answer")
+    expect(text("u4")[0]).not.toContain("First profile")
+    expect(text("u5")).toEqual(["Continue again"])
+    expect(log.filter((entry) => entry.method === "thread/start")).toHaveLength(2)
+    expect(log.filter((entry) => entry.method === "thread/resume")).toHaveLength(1)
+    expect(log.find((entry) => entry.method === "thread/resume").params.threadId).toBe(turns[0].params.threadId)
+    expect(turns[2].params.threadId).not.toBe(turns[0].params.threadId)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a foreign compaction checkpoint is handed off once even after older messages are hidden", async () => {
+  const fixture = await serverFixture({})
+  const profileId = fixture.profile.id
+  let history: Message[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    history: async () => history,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    async function send(messages: Message[]) {
+      history = messages
+      const { stream } = await model.doStream(call(history))
+      for await (const part of stream) expect(part.type).not.toBe("error")
+    }
+    await send([user("u1", "Start")])
+    history.push(assistant("a1", profileId, "Codex answer"))
+    const coverage = await bridge.compactionCoverage(profileId, "chat")
+    expect(coverage).toEqual({ profileId, threadId: "thread-1" })
+    await send([checkpoint("c1", "Already in Codex", coverage), user("u2", "After own summary")])
+    await send([checkpoint("c2", "What the foreign model learned"), user("u3", "After foreign summary")])
+    await send([checkpoint("c2", "What the foreign model learned"), user("u4", "Next turn")])
+    const turns = (await fixture.log()).filter((entry) => entry.method === "turn/start")
+    expect(turns[1].params.input.map((part: { text: string }) => part.text)).toEqual(["After own summary"])
+    expect(turns[2].params.input[0].text).toContain("[Conversation checkpoint]: What the foreign model learned")
+    expect(turns[3].params.input.map((part: { text: string }) => part.text)).toEqual(["Next turn"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("handoff is bounded plain text; large history keeps the newest exchange and an available checkpoint", () => {
+  const summarized = call([
+    checkpoint("c1", "pinned summary"),
+    user("u1", "old user context ".repeat(2_000)),
+    assistant("a1", "foreign", "recent answer"),
+    user("u2", "new request"),
+  ])
+  summarized.prompt.unshift({ role: "system", content: "system data" })
+  summarized.prompt.splice(-1, 0, {
+    role: "assistant",
+    content: [{ type: "reasoning", text: "private reasoning" }],
+  })
+  const handoff = buildHandoff(promptHistory(summarized.prompt), "codex-default")
+  expect(handoff?.text.length).toBeLessThanOrEqual(16_000)
+  expect(handoff?.text).toContain("pinned summary")
+  expect(handoff?.text).toContain("recent answer")
+  expect(handoff?.text).not.toContain("system data")
+  expect(handoff?.text).not.toContain("private reasoning")
+  expect(handoff?.text).not.toContain("new request")
+  expect(sessionHistory([user("different", "Different turn")], "unknown")).toBeUndefined()
+})

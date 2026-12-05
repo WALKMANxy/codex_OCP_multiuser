@@ -13,6 +13,7 @@
 //        | { waitInterrupt: true } (pauses until turn/interrupt arrives)
 // Strings "$THREAD" and "$TURN" in params are replaced with the current ids.
 import { appendFileSync, readFileSync } from "node:fs"
+import { basename } from "node:path"
 
 const scenario = process.env.FAKE_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_SCENARIO, "utf8")) : {}
 if (scenario.exitOnStart !== undefined) process.exit(scenario.exitOnStart)
@@ -68,7 +69,8 @@ async function handle(msg) {
       return
     case "thread/start":
     case "thread/resume": {
-      const id = msg.method === "thread/resume" ? thread : `thread-${++threadSeq}`
+      const prefix = scenario.homeThreadIds ? `${basename(process.env.CODEX_HOME)}-` : ""
+      const id = msg.method === "thread/resume" ? thread : `${prefix}thread-${++threadSeq}`
       send({ id: msg.id, result: { thread: { id, ephemeral: !!msg.params.ephemeral, status: { type: "idle" } }, model: msg.params.model ?? "gpt-test", reasoningEffort: null } })
       return
     }

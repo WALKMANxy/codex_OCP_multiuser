@@ -7,6 +7,8 @@ export interface StoredThread {
   threadId: string
   lastTurnId?: string
   lastUserMessageId?: string
+  lastCoveredUserMessageId?: string
+  handoffCheckpoint?: string
   codeMode?: boolean
   toolNames?: Record<string, string>
 }

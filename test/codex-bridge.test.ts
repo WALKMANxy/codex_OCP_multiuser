@@ -73,7 +73,9 @@ test("turns send only new user input, resume after process replacement and repor
   })
   const model = bridge.model(fixture.profile, "gpt-test")
   try {
-    const first = await drain((await model.doStream(call("ping", "u1"))).stream)
+    const firstCall = call("ping", "u1")
+    firstCall.prompt = firstCall.prompt.slice(-1)
+    const first = await drain((await model.doStream(firstCall)).stream)
     expect(first.find((part) => part.type === "text-delta")).toMatchObject({ delta: "pong" })
     expect(first.find((part) => part.type === "finish")).toMatchObject({
       usage: { inputTokens: { total: 30, noCache: 20, cacheRead: 10 }, outputTokens: { total: 12, text: 8, reasoning: 4 } },

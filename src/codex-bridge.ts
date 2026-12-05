@@ -7,6 +7,7 @@ import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
+import { buildHandoff, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
@@ -41,6 +42,7 @@ interface BridgeOptions {
   selection(profile: ProfileInfo, modelId: string, variant?: string, sessionId?: string, agent?: string): Selection | Promise<Selection>
   profileActive?(profile: ProfileInfo): boolean
   session?(sessionId: string): Promise<SessionDetails>
+  history?(sessionId: string): Promise<readonly unknown[]>
   modelContext?(profile: ProfileInfo, model: string, window: number): void
   unauthorized?(profile: ProfileInfo): void
   assertPermission?(input: ApprovalInput): Promise<void>
@@ -86,6 +88,8 @@ interface Run {
   agent?: string
   title?: string
   userMessageId?: string
+  lastCoveredUserId?: string
+  handoffCheckpoint?: string
   stored?: StoredThread
   handle?: Handle
   lease?: ServerLease
@@ -526,7 +530,7 @@ export class CodexBridge {
     this.active.set(run.key, run)
     const prepared = async () => {
       try {
-        await this.prepare(run, run.modelId, options, prompt)
+        await this.prepare(run, run.modelId, options, prompt, !override)
       } catch (error) {
         if (heldThread(error)) {
           this.localText(run, "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread.")
@@ -547,7 +551,7 @@ export class CodexBridge {
     }
   }
 
-  private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, prompt: PromptInput) {
+  private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, prompt: PromptInput, includeHandoff: boolean) {
     const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
@@ -561,6 +565,19 @@ export class CodexBridge {
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
     const input = await this.inputs(run, prompt)
     if (!input.length || run.interrupted || this.disposed) return this.finish(run)
+    if (run.sessionId && includeHandoff) {
+      const prior = promptHistory(options.prompt)
+      const history = run.userMessageId && needsSessionHistory(prior, run.stored)
+        ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
+      const handoff = buildHandoff(
+        (history && sessionHistory(history, run.userMessageId)) ?? prior, run.profile.id, run.stored,
+      )
+      if (handoff) {
+        input.unshift(textInput(handoff.text))
+        run.handoffCheckpoint = handoff.checkpoint
+      }
+    }
+    if (run.interrupted || this.disposed) return this.finish(run)
     const handle = await this.resolveThread(run, client, desired, settings.codeMode === true, options)
     run.handle = handle
     clearTimeout(handle.idle)
@@ -801,9 +818,10 @@ export class CodexBridge {
 
   private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
     const id = randomUUID()
-    this.emit(run, { type: `${type}-start`, id })
-    this.emit(run, { type: `${type}-delta`, id, delta: text })
-    this.emit(run, { type: `${type}-end`, id })
+    const providerMetadata = { [run.profile.id]: { codexLocal: true } }
+    this.emit(run, { type: `${type}-start`, id, providerMetadata })
+    this.emit(run, { type: `${type}-delta`, id, delta: text, providerMetadata })
+    this.emit(run, { type: `${type}-end`, id, providerMetadata })
   }
 
   private async finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
@@ -839,6 +857,8 @@ export class CodexBridge {
       if (run.sessionId && run.stored && turn?.id && handle) {
         await this.threads.set(run.profile.id, run.sessionId, {
           ...run.stored, lastTurnId: turn.id, lastUserMessageId: run.userMessageId,
+          lastCoveredUserMessageId: run.lastCoveredUserId ?? run.userMessageId,
+          handoffCheckpoint: run.handoffCheckpoint ?? run.stored.handoffCheckpoint,
         })
         if (!run.stored.lastTurnId && run.title && turn.status === "completed" && !handle.client.closed) {
           await handle.client.request("thread/name/set", { threadId: handle.threadId, name: run.title }, { timeoutMs: 5_000 })
@@ -892,6 +912,7 @@ export class CodexBridge {
         throw error
       }
       if (id) {
+        run.lastCoveredUserId = id
         let delivered = this.steeredMessages.get(run.key)
         if (!delivered) this.steeredMessages.set(run.key, delivered = new Set())
         delivered.add(id)
@@ -947,6 +968,14 @@ export class CodexBridge {
     return stored && !!stored.codeMode
   }
 
+  async compactionCoverage(profileId: string, sessionId: string) {
+    const stored = await this.threads.get(profileId, sessionId)
+    if (!stored?.lastTurnId) return
+    const raw = await this.options.history?.(sessionId)
+    const history = raw && sessionHistory(raw)
+    return history && compactionCoverage(history, profileId, stored)
+  }
+
   async settleProfile(profileId: string): Promise<void> {
     for (const run of this.continuations.values()) {
       if (run.profile.id !== profileId) continue
@@ -1000,7 +1029,8 @@ export function chatTitle(text: string): string {
   return text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "Codex chat"
 }
 
-export function compactionDigest(messages: readonly string[]): string {
+export function compactionDigest(messages: readonly string[], coveredByCodex = false): string {
   const recent = messages.filter((message) => message.trim()).slice(-8).map((text) => text.trim().slice(0, 1_000))
-  return ["## Recent conversation", ...recent, "## Context", "Codex retains the full conversation in its thread."].join("\n\n")
+  const context = coveredByCodex ? "The Codex thread already has this conversation." : "This is a local digest of recent OpenCode messages."
+  return ["## Recent conversation", ...recent, "## Context", context].join("\n\n")
 }

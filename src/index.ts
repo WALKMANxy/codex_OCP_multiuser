@@ -8,6 +8,7 @@ import { samePath } from "./app-server-client.js"
 import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
 import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
+import { COMPACTION_MARKER } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   DEFAULT_PROFILE_ID, addProfileToRegistry, removeProfileFromRegistry, resolveChatDefaults, resolveEffectiveProfiles,
@@ -87,6 +88,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       const base = session.location?.directory ?? cwd
       return { title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd }
     },
+    history: ctx.session.context ? (sessionID) => ctx.session.context({ sessionID }) : undefined,
     modelContext: (profile, model, window) => background(catalog.context(profile, model, window)),
     assertPermission: ctx.permission?.assert ? (input) => ctx.permission.assert(input) : undefined,
     cancelPermission: ctx.permission?.list ? async (sessionID, approvalId) => {
@@ -229,10 +231,14 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         .flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : [])).join("\n")
       input.result = chatTitle(text)
     }))
-    registrations.push(await ctx.session.hook("compaction", (input) => {
+    registrations.push(await ctx.session.hook("compaction", async (input) => {
       if (!available(input.model.providerID) || input.result) return
       const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
-      input.result = { summary: compactionDigest(messages) }
+      const coverage = await bridge.compactionCoverage(input.model.providerID, input.sessionID).catch(() => undefined)
+      input.result = {
+        summary: compactionDigest(messages, !!coverage),
+        ...(coverage ? { metadata: { [COMPACTION_MARKER]: coverage } } : {}),
+      }
     }))
     registrations.push(await ctx.rpc.register(CodexMultiuserRpc, {
       listProfiles: async () => ({ profiles: effective.profiles }),
