@@ -130,6 +130,10 @@ const css = `
 .cxm-mono { font-family: var(--v2-font-family-mono, ui-monospace, monospace); }
 .cxm-sec { display: flex; flex-direction: column; gap: 6px; }
 .cxm-sec-head { display: flex; align-items: center; justify-content: space-between; }
+.cxm-sec-toggle { width: 100%; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+.cxm-sec-toggle:hover .cxm-sec-title { color: var(--v2-text-text-base, #e5e5e5); }
+.cxm-caret { display: inline-block; transition: transform .12s ease; }
+.cxm-caret[data-open="true"] { transform: rotate(90deg); }
 .cxm-sec-title { font-size: 11.5px; font-weight: 530; color: var(--v2-text-text-weak, #a3a3a3); text-transform: uppercase; letter-spacing: .3px; }
 .cxm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .cxm-seg { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 6px; cursor: pointer;
@@ -493,12 +497,15 @@ export default Plugin.define({
       const mode = (): Mode => chat()?.mode ?? defaults()?.mode ?? "auto"
       const codeMode = () => chat()?.codeMode ?? defaults()?.codeMode ?? true
       const fast = () => chat()?.fast ?? defaults()?.fast ?? false
-      // Running subagents, updated in place; the elapsed clock runs only while any run.
+      // Running subagents, updated in place; the list is folded until opened, and its elapsed clock
+      // runs only while it is open and shows anything.
       const running = (): readonly Activity[] => (profileId() ? activities.get(key())[0]() ?? [] : [])
       const anyRunning = createMemo(() => running().length > 0)
+      const [runningOpen, setRunningOpen] = createSignal(false)
+      const ticking = createMemo(() => anyRunning() && runningOpen())
       const [clock, setClock] = createSignal(Date.now())
       createEffect(() => {
-        if (!anyRunning()) return
+        if (!ticking()) return
         setClock(Date.now())
         const timer = setInterval(() => setClock(Date.now()), 1_000)
         onCleanup(() => clearInterval(timer))
@@ -628,7 +635,11 @@ export default Plugin.define({
 
           <Show when={anyRunning()}>
             <div class="cxm-sec">
-              <span class="cxm-sec-title">Running now</span>
+              <button type="button" class="cxm-sec-head cxm-sec-toggle" aria-expanded={runningOpen()} onClick={() => setRunningOpen(!runningOpen())}>
+                <span class="cxm-sec-title"><span class="cxm-caret" data-open={runningOpen()} aria-hidden="true">▸</span> Running now</span>
+                <span class="cxm-sec-title">{running().length} {running().length === 1 ? "agent" : "agents"}</span>
+              </button>
+              <Show when={runningOpen()}>
               <For each={running()}>
                 {(item) => (
                   <div class="cxm-act">
@@ -644,6 +655,7 @@ export default Plugin.define({
                   </div>
                 )}
               </For>
+              </Show>
             </div>
           </Show>
 
