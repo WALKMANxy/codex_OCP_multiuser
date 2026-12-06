@@ -1437,9 +1437,14 @@ export class CodexBridge {
     }
   }
 
+  /**
+   * Whether the chat's Codex thread has OpenCode tools. A thread created with the switch on but no
+   * tool to offer (e.g. its first request came before the tools were there) has none, so the
+   * popover asks for a Reset instead of looking fine.
+   */
   async threadCodeMode(profileId: string, sessionId: string): Promise<boolean | undefined> {
     const stored = await this.threads.get(profileId, sessionId)
-    return stored && !!stored.codeMode
+    return stored && !!stored.codeMode && Object.keys(stored.toolNames ?? {}).length > 0
   }
 
   async compactionCoverage(profileId: string, sessionId: string) {

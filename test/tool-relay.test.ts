@@ -67,6 +67,20 @@ test("dynamic tools use real OpenCode tool calls and continue a single Codex tur
   }
 })
 
+test("a thread started with OpenCode tools on but none to offer reads as without them (Reset hint)", async () => {
+  const fixture = await serverFixture({ turns: [[{ complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true }),
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream({ ...call("u1", "one"), tools: [] })).stream)
+    expect(await bridge.threadCodeMode(fixture.profile.id, "chat")).toBe(false)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("mode toggle preserves the thread's registered tools until reset; step limit rejects calls without dispatch", async () => {
   const fixture = await serverFixture({ turns: [
     [request(), { complete: "completed" }],
