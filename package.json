@@ -1,7 +1,7 @@
 {
   "name": "codex-opencode-multiuser",
   "version": "0.1.2",
-  "description": "Use multiple Codex CLI (ChatGPT) accounts natively in OpenCode 2 through codex app-server, with per-account isolation, thread resumption and OpenCode approvals.",
+  "description": "Run multiple isolated Codex CLI (ChatGPT) accounts in OpenCode 2 via codex app-server, with thread resumption, OpenCode approvals, and rate limits.",
   "author": "WALKMANxy",
   "license": "MIT",
   "engines": {
