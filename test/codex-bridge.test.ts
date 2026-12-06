@@ -211,6 +211,31 @@ test("a subagent spawned in one message and reused in a later one is still the c
   }
 })
 
+test("Codex's message phase reaches OpenCode as native.phase under the profile's metadata", async () => {
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: { type: "agentMessage", id: "c1", phase: "commentary", text: "" } }),
+    notify("item/agentMessage/delta", { itemId: "c1", delta: "Checking." }),
+    notify("item/completed", { item: { type: "agentMessage", id: "c1", phase: "commentary", text: "Checking." } }),
+    notify("item/started", { item: { type: "agentMessage", id: "f1", phase: "final_answer", text: "" } }),
+    notify("item/agentMessage/delta", { itemId: "f1", delta: "Done." }),
+    notify("item/completed", { item: { type: "agentMessage", id: "f1", phase: "final_answer", text: "Done." } }),
+    { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, { cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }) })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("go", "u1"))).stream)
+    const starts = parts.filter((p) => p.type === "text-start") as any[]
+    expect(starts.map((p) => p.providerMetadata?.[fixture.profile.id])).toEqual([
+      { phase: "commentary", codexMultiuser: true },
+      { phase: "final_answer", codexMultiuser: true },
+    ])
+    expect(starts.every((p) => !("codexPhase" in (p.providerMetadata ?? {})))).toBe(true)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a failed first turn leaves the thread to be named by the retry", async () => {
   const fixture = await serverFixture({ turns: [[{ complete: "failed", error: { message: "boom" } }], [{ complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {

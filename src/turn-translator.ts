@@ -289,6 +289,8 @@ export class TurnTranslator {
   private readonly fileChanges = new Map<string, NormalizedFileChange[]>()
   /** Queued progress lines (subagents, warnings, etc.) flushed between text/reasoning blocks. */
   private progressQueue: string[] = []
+  /** Codex's phase of each agent message (commentary, final_answer, ...), passed on to OpenCode. */
+  private readonly textPhase = new Map<string, string>()
   /** Subagent tasks (child thread id) this turn follows: the chat gets only their start and finish lines. */
   private readonly agents = new Map<string, AgentState>()
   /** What is known about each child thread (name, model, task), kept across its tasks. */
@@ -575,7 +577,7 @@ export class TurnTranslator {
 
   private closeTextAndReasoning(out: LanguageModelV3StreamPart[]): void {
     if (this.openTextId !== null) {
-      out.push({ type: "text-end", id: this.openTextId })
+      out.push({ type: "text-end", id: this.openTextId, ...this.phaseMeta(this.openTextId) })
       this.openTextId = null
     }
     if (this.openReasoningId !== null) {
@@ -593,7 +595,20 @@ export class TurnTranslator {
     if (this.openTextId === itemId) return
     this.closeOpenBlocks(out)
     this.openTextId = itemId
-    out.push({ type: "text-start", id: itemId })
+    out.push({ type: "text-start", id: itemId, ...this.phaseMeta(itemId) })
+  }
+
+  /**
+   * A text part's Codex phase, for OpenCode Desktop's timeline (it reads native.phase to tell
+   * commentary from the answer). The bridge files it under the profile's own metadata.
+   */
+  private phaseMeta(itemId: string): { providerMetadata?: { codexPhase: { phase: string } } } {
+    const phase = this.textPhase.get(itemId)
+    return phase ? { providerMetadata: { codexPhase: { phase } } } : {}
+  }
+
+  private notePhase(rawItem: RecordObj, id: string): void {
+    if (rawItem.type === "agentMessage" && typeof rawItem.phase === "string" && rawItem.phase) this.textPhase.set(id, rawItem.phase)
   }
 
   private ensureReasoning(itemId: string, out: LanguageModelV3StreamPart[]): void {
@@ -787,11 +802,13 @@ export class TurnTranslator {
     if (!type || !id) return
 
     switch (type) {
+      case "agentMessage":
+        this.notePhase(rawItem, id)
+        return
       case "userMessage":
       case "hookPrompt":
       case "functionCallOutput":
       case "sleep":
-      case "agentMessage":
       case "plan":
       case "reasoning":
         return
@@ -929,6 +946,7 @@ export class TurnTranslator {
 
       case "agentMessage":
       case "plan": {
+        this.notePhase(rawItem, id)
         const text = asString(rawItem.text) ?? ""
         if (this.streamedTextIds.has(id)) {
           if (this.openTextId === id) {

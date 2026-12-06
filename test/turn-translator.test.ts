@@ -45,7 +45,7 @@ describe("TurnTranslator", () => {
 
       // deltas stream text-start + text-delta
       expect(tr.handle("item/agentMessage/delta", { ...base(), itemId: "msg-1", delta: "po" })).toEqual([
-        { type: "text-start", id: "msg-1" },
+        { type: "text-start", id: "msg-1", providerMetadata: { codexPhase: { phase: "final_answer" } } },
         { type: "text-delta", id: "msg-1", delta: "po" },
       ])
       expect(tr.handle("item/agentMessage/delta", { ...base(), itemId: "msg-1", delta: "ng" })).toEqual([
@@ -59,7 +59,7 @@ describe("TurnTranslator", () => {
           completedAtMs: 1700000000010,
           item: { type: "agentMessage", id: "msg-1", phase: "final_answer", text: "pong" },
         }),
-      ).toEqual([{ type: "text-end", id: "msg-1" }])
+      ).toEqual([{ type: "text-end", id: "msg-1", providerMetadata: { codexPhase: { phase: "final_answer" } } }])
     })
 
     test("emits text from item/completed when no deltas arrived, and suppresses duplicate completed", () => {
@@ -70,9 +70,9 @@ describe("TurnTranslator", () => {
         item: { type: "agentMessage", id: "msg-2", phase: "commentary", text: "Checking files..." },
       }
       expect(tr.handle("item/completed", completed)).toEqual([
-        { type: "text-start", id: "msg-2" },
+        { type: "text-start", id: "msg-2", providerMetadata: { codexPhase: { phase: "commentary" } } },
         { type: "text-delta", id: "msg-2", delta: "Checking files..." },
-        { type: "text-end", id: "msg-2" },
+        { type: "text-end", id: "msg-2", providerMetadata: { codexPhase: { phase: "commentary" } } },
       ])
       expect(tr.handle("item/completed", completed)).toEqual([])
     })

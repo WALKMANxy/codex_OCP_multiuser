@@ -1253,9 +1253,11 @@ export class CodexBridge {
       }
     }
     if ("providerMetadata" in part || !["error", "raw", "response-metadata", "stream-start"].includes(part.type)) {
-      const metadata = "providerMetadata" in part ? part.providerMetadata : undefined
-      const own = metadata?.[run.profile.id]
-      push({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, codexMultiuser: true } } } as Part)
+      const { codexPhase, ...metadata } = ("providerMetadata" in part ? part.providerMetadata : undefined) ?? {}
+      const own = metadata[run.profile.id]
+      // A text part's Codex phase goes under the profile's own metadata (OpenCode's native.phase).
+      const phase = typeof codexPhase?.phase === "string" ? { phase: codexPhase.phase } : {}
+      push({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, ...phase, codexMultiuser: true } } } as Part)
     } else push(part)
   }
 
