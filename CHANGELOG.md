@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Codex's message phase reaches OpenCode Desktop.** Each Codex message carries whether it is commentary or the final answer; the timeline uses it instead of guessing from position.
+
+### Fixed
+- **A chat whose Codex thread started without OpenCode tools now asks for a Reset.** The popover read "on" for such a thread, so nothing hinted that Codex had no OpenCode subagent tool.
+- **Removing a profile retries deleting its folders** for a moment, as Windows can keep a file locked right after the profile's Codex process stops.
+
 ## 0.1.1 (2026-12-05)
 
 ### Fixed

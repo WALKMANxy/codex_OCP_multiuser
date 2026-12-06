@@ -687,6 +687,12 @@ export interface RemoveProfileInput extends PathOptions {
   readonly optionProfiles?: readonly ProfileOption[]
 }
 
+/**
+ * A removed profile's folders are deleted right after its Codex process stops; on Windows a file
+ * can stay locked for a moment (the exiting process, antivirus, indexing), so rm retries briefly.
+ */
+const REMOVE_RETRYING = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const
+
 /** Removes an extra profile. The default profile and option profiles can't be removed. */
 export async function removeProfileFromRegistry(input: RemoveProfileInput): Promise<{ removed: ProfileInfo; deletedHome: boolean }> {
   if (input.id === DEFAULT_PROFILE_ID) throw new Error("The default Codex profile can't be removed")
@@ -712,11 +718,11 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
       if (await canonical(check.codexHome, platform) !== lexical) {
         throw new Error(`Refusing to delete a linked folder: ${check.codexHome}`)
       }
-      await rm(check.codexHome, { recursive: true, force: true })
+      await rm(check.codexHome, REMOVE_RETRYING)
       deletedHome = true
     }
-    await rm(dataDir, { recursive: true, force: true })
-    if (attachmentDir !== dataDir) await rm(attachmentDir, { recursive: true, force: true })
+    await rm(dataDir, REMOVE_RETRYING)
+    if (attachmentDir !== dataDir) await rm(attachmentDir, REMOVE_RETRYING)
     const profiles = registry.profiles.filter((p) => p.id !== input.id)
     // A discovered ~/.codexN that stays on disk would come back: remember it as disabled.
     const disabledIds = !deletedHome ? [...new Set([...registry.disabledIds, input.id])] : registry.disabledIds
