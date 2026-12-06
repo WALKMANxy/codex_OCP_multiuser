@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-06)
 
 ### Changed
 - **Codex's message phase reaches OpenCode Desktop.** Each Codex message carries whether it is commentary or the final answer; the timeline uses it instead of guessing from position.

@@ -1,6 +1,6 @@
 {
   "name": "codex-opencode-multiuser",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Use multiple Codex CLI (ChatGPT) accounts natively in OpenCode 2 through codex app-server, with per-account isolation, thread resumption and OpenCode approvals.",
   "author": "WALKMANxy",
   "license": "MIT",
