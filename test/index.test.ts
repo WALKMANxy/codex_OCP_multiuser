@@ -271,9 +271,11 @@ test("a compaction at a tool step keeps the tool results it summarizes for the w
     })).stream) first.push(part)
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
 
-    // OpenCode compacts at the tool step boundary: the hook's transcript still has the result.
+    // OpenCode compacts at the tool step boundary: the hook's transcript still has the result. It
+    // compacts with another provider's model (agents.compaction.model), and another hook already
+    // answered: the result is kept all the same.
     const input: any = {
-      model: { providerID: profileId }, sessionID: "chat",
+      model: { providerID: "another-provider" }, sessionID: "chat", result: { summary: "from another hook" },
       messages: [
         { role: "user", content: [{ type: "text", text: "use tool" }] },
         { role: "assistant", content: [{ type: "tool-call", id: "tool-1", name: "skill", input: { name: "x" } }] },
@@ -281,7 +283,7 @@ test("a compaction at a tool step keeps the tool results it summarizes for the w
       ],
     }
     await registrations.get("compaction")(input)
-    expect(input.result.summary).toBeTruthy()
+    expect(input.result).toEqual({ summary: "from another hook" })
 
     // The next request has only the checkpoint.
     const rest: any[] = []

@@ -257,10 +257,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       input.result = chatTitle(text)
     }))
     registrations.push(await ctx.session.hook("compaction", async (input) => {
+      // First, whatever model compacts and whoever answers: a Codex turn waiting for tool results
+      // keeps them, since the next prompt may only have the checkpoint.
+      bridge.captureToolResults(input.sessionID, input.messages)
       const profile = available(input.model.providerID)
       if (!profile || input.result) return
-      // A turn waiting for tool results keeps them: the next prompt may only have the checkpoint.
-      bridge.captureToolResults(profile.id, input.sessionID, input.messages)
       await bridge.compactIdle(profile, input.sessionID)
       const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
       const coverage = await bridge.compactionCoverage(input.model.providerID, input.sessionID).catch(() => undefined)

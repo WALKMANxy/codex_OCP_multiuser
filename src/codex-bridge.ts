@@ -1566,12 +1566,13 @@ export class CodexBridge {
    * the transcript being summarized are kept, since the next request's prompt may no longer have them
    * (and the session's context then starts at the checkpoint).
    */
-  captureToolResults(profileId: string, sessionId: string, messages: readonly unknown[]): void {
-    const run = this.continuations.get(this.key(profileId, sessionId))
-    if (!run || run.step || !run.deliveredTools.size) return
-    const found = transcriptToolResults(messages, run.deliveredTools)
-    if (!found.size) return
-    run.capturedResults = new Map([...run.capturedResults ?? [], ...found])
+  captureToolResults(sessionId: string, messages: readonly unknown[]): void {
+    // By session, whichever profile's turn waits: the compaction may run with another model.
+    for (const run of this.continuations.values()) {
+      if (run.sessionId !== sessionId || run.step || !run.deliveredTools.size) continue
+      const found = transcriptToolResults(messages, run.deliveredTools)
+      if (found.size) run.capturedResults = new Map([...run.capturedResults ?? [], ...found])
+    }
   }
 
   async compactionCoverage(profileId: string, sessionId: string) {
