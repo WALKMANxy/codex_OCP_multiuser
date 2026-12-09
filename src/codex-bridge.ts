@@ -29,9 +29,13 @@ const STEP_USAGE_WAIT_MS = 1_000
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 type Controller = ReadableStreamDefaultController<Part>
-type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean }
+type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean; contextWindow?: number }
 type SessionDetails = { title?: string; cwd?: string }
-type Selection = { model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean; sandboxReady?: boolean }
+type Selection = {
+  model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean; sandboxReady?: boolean
+  /** The model's context window as reported to OpenCode (its limit.context). */
+  contextWindow?: number
+}
 type PromptInput = { input: UserInput[]; id?: string } | { messages: readonly UserMessage[]; id?: string }
 export type { ApprovalInput } from "./approvals.js"
 
@@ -880,11 +884,15 @@ export class CodexBridge {
     const existing = this.handles.get(run.key)
     run.toolNames = run.stored?.toolNames
     if (existing?.client === client && existing.threadId === run.stored?.threadId) return existing
+    const compactAt = autoCompactLimit(desired.contextWindow)
     const settings = {
       model: desired.model, cwd: desired.cwd, approvalsReviewer: "user", ...modePolicy(desired.mode, desired.sandboxReady),
       // null clears the tier (standard speed); "priority" is Fast. Never a made-up tier id.
       serviceTier: desired.fast ? "priority" : null,
-      config: { model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}) },
+      config: {
+        model_reasoning_summary: "auto", ...(desired.effort ? { model_reasoning_effort: desired.effort } : {}),
+        ...(compactAt ? { model_auto_compact_token_limit: compactAt } : {}),
+      },
     }
     let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }
     if (run.stored) {
@@ -1653,6 +1661,19 @@ export class CodexBridge {
 
 export function chatTitle(text: string): string {
   return text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "Codex chat"
+}
+
+/**
+ * Codex's own compaction threshold for a thread: just above OpenCode's default auto-compaction
+ * trigger (the window less a 15% buffer of at least 16k tokens), so OpenCode compacts first when the
+ * chat is idle and Codex covers growth within a turn. Plugins can't read OpenCode's compaction
+ * settings, so its defaults are assumed.
+ */
+export function autoCompactLimit(window?: number): number | undefined {
+  if (!window || !Number.isSafeInteger(window) || window <= 0) return
+  const trigger = window - Math.max(Math.ceil(window * 0.15), 16_000)
+  if (trigger <= 0) return
+  return Math.min(trigger + Math.ceil(window * 0.02), window - 1)
 }
 
 export function compactionDigest(messages: readonly string[], coveredByCodex = false): string {

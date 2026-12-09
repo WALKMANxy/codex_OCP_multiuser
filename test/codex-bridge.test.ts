@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { CodexBridge, type ApprovalInput } from "../src/codex-bridge.js"
+import { CodexBridge, autoCompactLimit, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
 import { serverFixture } from "./server-fixture.js"
 
@@ -896,6 +896,33 @@ test("compact runs thread/compact/start on the live thread, or resumes and unsub
     const methods = log.map((m) => m.method).filter((m) => typeof m === "string" && m.startsWith("thread/"))
     expect(methods.slice(-3)).toEqual(["thread/resume", "thread/compact/start", "thread/unsubscribe"])
     expect(log.filter((m) => m.method === "thread/compact/start").at(-1)?.params).toEqual({ threadId })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("Codex's own compaction threshold sits just above OpenCode's default trigger, on thread start and resume", async () => {
+  // OpenCode's default trigger is the window less max(15%, 16k); Codex's is 2% of the window above it.
+  expect(autoCompactLimit(26_000)).toBe(10_520)
+  expect(autoCompactLimit(258_400)).toBe(258_400 - 38_760 + 5_168)
+  expect(autoCompactLimit(16_000)).toBeUndefined()
+  expect(autoCompactLimit(undefined)).toBeUndefined()
+  const fixture = await serverFixture({})
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir },
+    selection: (_, model) => ({ model, fast: false, contextWindow: 26_000 }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("first", "u1"))).stream)
+    await fixture.manager.stop(fixture.profile.id)
+    await drain((await model.doStream(call("second", "u2"))).stream)
+    const log = await fixture.log()
+    for (const method of ["thread/start", "thread/resume"]) {
+      expect(log.find((message) => message.method === method)?.params.config).toMatchObject({ model_auto_compact_token_limit: 10_520 })
+    }
+    expect(log.filter((message) => message.method === "turn/start").every((message) => !("config" in message.params))).toBe(true)
   } finally {
     await bridge.dispose()
     await fixture.dispose()

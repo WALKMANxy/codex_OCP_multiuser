@@ -150,6 +150,12 @@ export class ModelCatalog {
     return models.length ? models : [FALLBACK]
   }
 
+  /** The context window reported to OpenCode for a model (its limit.context). */
+  private window(profile: ProfileInfo, model: string): number {
+    const { contexts } = this.entry(profile).cache
+    return Object.hasOwn(contexts, model) ? contexts[model] : CONTEXT_FALLBACK
+  }
+
   selection(profile: ProfileInfo, id: string, effort: string | undefined, fast: boolean) {
     const model = this.models(profile).find((candidate) => candidate.id === id || candidate.model === id)
     return {
@@ -157,12 +163,12 @@ export class ModelCatalog {
       effort: model?.supportedReasoningEfforts.some((variant) => variant.reasoningEffort === effort)
         ? effort : model?.defaultReasoningEffort ?? (effort || undefined),
       fast: fast && !!model && hasFast(model),
+      contextWindow: this.window(profile, model?.model ?? id),
     }
   }
 
   entries(profile: ProfileInfo, generation: string): Model.Info[] {
     const providerId = Provider.ID.make(profile.id)
-    const { contexts } = this.entry(profile).cache
     return this.models(profile).map((model) => ({
       ...Model.Info.default(providerId, Model.ID.make(model.id)),
       modelID: Model.ID.make(model.model),
@@ -178,7 +184,7 @@ export class ModelCatalog {
         codexDefaultEffort: model.defaultReasoningEffort,
         codexFastAvailable: hasFast(model),
       },
-      limit: { context: Object.hasOwn(contexts, model.model) ? contexts[model.model] : CONTEXT_FALLBACK, output: OUTPUT_FALLBACK },
+      limit: { context: this.window(profile, model.model), output: OUTPUT_FALLBACK },
       cost: [],
     }))
   }
