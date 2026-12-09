@@ -1814,8 +1814,12 @@ export class CodexBridge {
         if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       }
       try {
-        await client.request("thread/compact/start", { threadId })
-        if (await settles(done, timeoutMs)) return
+        // The deadline covers the request too. A refusal is final; without an answer, Codex may
+        // have started compacting, so it is watched (and stopped) like a compaction that runs.
+        const submitted = client.request("thread/compact/start", { threadId }).catch((error: unknown) => {
+          if (error instanceof AppServerError && error.code !== undefined) throw error
+        })
+        if (await settles(submitted.then(() => done), timeoutMs)) return
         if (turnId) await client.request("turn/interrupt", { threadId, turnId }, { timeoutMs: 5_000 }).catch(() => {})
         if (await settles(done, this.options.compactionStopMs ?? COMPACTION_STOP_MS)) {
           if (compacted) return

@@ -1252,6 +1252,36 @@ test("a compaction Codex doesn't confirm stopped fails clearly, holds no turn on
   }
 })
 
+test("a compaction whose start Codex never answers is watched by the same deadline", async () => {
+  for (const [steps, outcome] of [
+    // Codex compacts without answering the request: stopped at the deadline.
+    [[{ waitInterrupt: true }, { complete: "interrupted" }], /so the compaction was stopped/],
+    // Nothing comes back at all: the thread's state is unknown, so it takes no turn.
+    [[{ sleep: 3_000 }], /Reset the chat/],
+  ] as const) {
+    const fixture = await serverFixture({
+      handlers: { "thread/compact/start": { reply: false, turn: true, steps } },
+      turns: [[delta("first"), { complete: "completed" }], [delta("next"), { complete: "completed" }]],
+    })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), compactionStopMs: 300,
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("hi", "u1"))).stream)
+      const error = await bridge.compact(fixture.profile, "chat", 100).then(() => new Error("resolved"), (e: Error) => e)
+      expect(error.message).toMatch(outcome)
+      const next = await drain((await model.doStream(call("next", "u2"))).stream)
+      const started = (await fixture.log()).filter((message) => message.method === "turn/start")
+      expect(started).toHaveLength(outcome.source.includes("Reset") ? 1 : 2)
+      if (outcome.source.includes("Reset")) expect(next.some((part) => part.type === "error")).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }
+})
+
 test("Reset moves a chat whose Codex thread has an unconfirmed compaction to a new thread at once", async () => {
   const fixture = await serverFixture({
     handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ sleep: 3_000 }, { complete: "completed" }] } },
