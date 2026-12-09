@@ -885,7 +885,8 @@ export class CodexBridge {
       }
       for (const part of run.translator.failOpenTools(NATIVE_TOOL_LOST)) this.emit(run, part)
     }
-    const wait = run.toolStepEnd - Date.now()
+    // The usage wait ends by the same deadline: without usage, the step ends then with none.
+    const wait = Math.min(run.toolStepEnd, run.toolStepLimit ?? Infinity) - Date.now()
     if (!run.usageFresh && wait > 0) {
       run.toolStepTimer = setTimeout(() => this.endToolStep(run), wait)
       run.toolStepTimer.unref?.()

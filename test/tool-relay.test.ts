@@ -642,8 +642,8 @@ test("a long approval leaves the native tool's fallback no wait, so the OpenCode
   ]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "ask" as const }),
-    // Production ratio: the approval takes most of the tool timeout.
-    stepUsageWaitMs: 0, toolTimeoutMs: 1_000,
+    // Production ratio: the approval takes most of the tool timeout; the usage wait is the default.
+    toolTimeoutMs: 1_000,
     assertPermission: () => new Promise((resolve) => setTimeout(resolve, 800)),
   })
   try {
