@@ -33,6 +33,8 @@ const COMPACTION_HELD = "Codex didn't stop a compaction of this chat's Codex thr
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a tool step waits for its model request's usage, which can arrive just after the call. */
 const STEP_USAGE_WAIT_MS = 1_000
+/** How long a continuation reads OpenCode's session for tool results its request lacks. */
+const HISTORY_READ_MS = 5_000
 /** How long a steered message waits for the step's native tools before its hand-over is dropped. */
 const HANDOVER_WAIT_MS = 30_000
 
@@ -116,8 +118,8 @@ interface Run {
    * the input its request delivered) and the turn's end run one at a time, in arrival order.
    */
   queue: Promise<void>
-  /** Stops the compaction run before the turn starts (see compactForCheckpoint). */
-  compaction?: AbortController
+  /** Aborted when the run is stopped or ends: what it waits on before or between steps gives up. */
+  readonly stopped: AbortController
   /** The turn's end ran (see finalize): a continuation attached later starts its input itself. */
   finalized?: boolean
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
@@ -478,7 +480,7 @@ export class CodexBridge {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
       early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
-      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(), queue: Promise.resolve(),
+      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(), queue: Promise.resolve(), stopped: new AbortController(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
   }
@@ -597,8 +599,11 @@ export class CodexBridge {
     results: ReadonlyMap<string, LanguageModelV3ToolResultOutput>,
   ) {
     const missing = new Set([...delivered].filter((callId) => !results.has(callId)))
-    const recovered = missing.size && run.sessionId && this.options.history
-      ? storedToolResults(await this.options.history(run.sessionId).catch(() => []), missing) : undefined
+    // Bounded and given up when the run stops or ends: the turn's end waits for this (Run.queue).
+    // Results it can't find in time are answered as lost.
+    const stored = missing.size && run.sessionId && this.options.history
+      ? await within(this.options.history(run.sessionId), HISTORY_READ_MS, run.stopped.signal) : undefined
+    const recovered = stored ? storedToolResults(stored, missing) : undefined
     await this.admit(run, options)
     for (const [id, call] of run.pendingTools) {
       if (!delivered.has(call.callId)) continue
@@ -1532,6 +1537,7 @@ export class CodexBridge {
     if (run.finishing) return Promise.resolve()
     run.finishing = true
     run.started.resolve(false)
+    run.stopped.abort()
     // After a continuation already attached (its messages become the follow-up: steering fails
     // from here on); one attaching later finds the run finalized.
     return this.serial(run, () => this.finalize(run, turn, error))
@@ -1668,7 +1674,7 @@ export class CodexBridge {
   private interrupt(run: Run) {
     if (run.interrupted || run.finishing) return
     run.interrupted = true
-    run.compaction?.abort()
+    run.stopped.abort()
     for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn was interrupted."))
     for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     if (run.turnId) this.sendInterrupt(run)
@@ -1887,17 +1893,14 @@ export class CodexBridge {
     // Rechecked after the session read: a chat stopped meanwhile doesn't start one.
     if (!run.sessionId || !run.stored || run.interrupted || this.disposed) return
     this.localText(run, "Compacting context…", "reasoning")
-    run.compaction = new AbortController()
     try {
-      await this.runCompaction(run.profile, run.sessionId, run.key, COMPACTION_TIMEOUT_MS, run.compaction.signal)
+      await this.runCompaction(run.profile, run.sessionId, run.key, COMPACTION_TIMEOUT_MS, run.stopped.signal)
       this.localText(run, "Context compacted", "reasoning")
     } catch (error) {
       if (error instanceof Error && error.message === COMPACTION_HELD) throw error
       // Nothing reached Codex: the next turn still compacts for this checkpoint.
       if (error instanceof Error && error.message === COMPACTION_NOT_SENT) return
       this.options.onBackgroundError?.(error)
-    } finally {
-      run.compaction = undefined
     }
     run.stored = { ...run.stored, compactionAttemptedFor: checkpoint }
     await this.threads.set(run.profile.id, run.sessionId, run.stored)
@@ -1969,6 +1972,23 @@ export class CodexBridge {
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()
   }
+}
+
+/** A promise's value, or undefined when it fails, takes longer than a time, or the signal aborts. */
+function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let stop = () => {}
+  const give = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms)
+    timer.unref?.()
+    stop = () => resolve(undefined)
+    if (signal.aborted) stop()
+    else signal.addEventListener("abort", stop, { once: true })
+  })
+  return Promise.race([promise.catch(() => undefined), give]).finally(() => {
+    clearTimeout(timer)
+    signal.removeEventListener("abort", stop)
+  })
 }
 
 /** Whether a promise settles within a time, unless aborted (true), or not (false): its failure still rejects. */
