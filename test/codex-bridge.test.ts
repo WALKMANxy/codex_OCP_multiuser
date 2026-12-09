@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -1151,12 +1152,21 @@ test("a message delivered with a steered one, but not steered itself (it has an 
     followUp.headers = { ...followUp.headers, "x-opencode-user-message-id": "inbox-2" }
     followUp.prompt = [
       ...followUp.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
-      user("plain", "inbox-1"), user("with attachment", "inbox-2"),
+      user("plain", "inbox-1"),
+      // A real attachment: OpenCode's inbox hook doesn't steer it, it comes with the next request.
+      { ...user("with attachment", "inbox-2"), content: [
+        { type: "text", text: "with attachment" },
+        { type: "file", data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), mediaType: "image/png", filename: "shot.png" },
+      ] },
     ]
     const rest = await drain((await model.doStream(followUp)).stream)
     expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
     const steers = (await fixture.log()).filter((message) => message.method === "turn/steer").map((message) => message.params)
     expect(steers.map((params) => [params.clientUserMessageId, params.input[0].text])).toEqual([["inbox-1", "plain"], ["inbox-2", "with attachment"]])
+    const image: { type: string; path: string } = steers[1].input[1]
+    expect(image.type).toBe("localImage")
+    expect(image.path).toEndWith("shot.png")
+    expect([...await readFile(image.path)]).toEqual([0x89, 0x50, 0x4e, 0x47])
   } finally {
     await bridge.dispose()
     await fixture.dispose()
