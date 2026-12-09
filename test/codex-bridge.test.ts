@@ -905,10 +905,13 @@ test("compact runs thread/compact/start on the live thread, or resumes and unsub
 })
 
 test("Codex's own compaction threshold sits just above OpenCode's default trigger, on thread start and resume", async () => {
-  // OpenCode's default trigger is the window less max(15%, 16k); Codex's is 2% of the window above it.
-  expect(autoCompactLimit(26_000)).toBe(10_520)
+  // OpenCode's default trigger is the window less 15%, or less 16k when that is more and the window
+  // is at least 32k; Codex's is 2% of the window above it.
+  expect(autoCompactLimit(26_000)).toBe(26_000 - 3_900 + 520)
+  expect(autoCompactLimit(40_000)).toBe(40_000 - 16_000 + 800)
   expect(autoCompactLimit(258_400)).toBe(258_400 - 38_760 + 5_168)
-  expect(autoCompactLimit(16_000)).toBeUndefined()
+  expect(autoCompactLimit(16_000)).toBe(16_000 - 2_400 + 320)
+  expect(autoCompactLimit(0)).toBeUndefined()
   expect(autoCompactLimit(undefined)).toBeUndefined()
   const fixture = await serverFixture({})
   const bridge = new CodexBridge(fixture.manager, {
@@ -922,7 +925,7 @@ test("Codex's own compaction threshold sits just above OpenCode's default trigge
     await drain((await model.doStream(call("second", "u2"))).stream)
     const log = await fixture.log()
     for (const method of ["thread/start", "thread/resume"]) {
-      expect(log.find((message) => message.method === method)?.params.config).toMatchObject({ model_auto_compact_token_limit: 10_520 })
+      expect(log.find((message) => message.method === method)?.params.config).toMatchObject({ model_auto_compact_token_limit: 22_620 })
     }
     expect(log.filter((message) => message.method === "turn/start").every((message) => !("config" in message.params))).toBe(true)
   } finally {

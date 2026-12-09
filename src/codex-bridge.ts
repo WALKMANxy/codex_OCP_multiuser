@@ -1750,13 +1750,14 @@ export function chatTitle(text: string): string {
 
 /**
  * Codex's own compaction threshold for a thread: just above OpenCode's default auto-compaction
- * trigger (the window less a 15% buffer of at least 16k tokens), so OpenCode compacts first when the
- * chat is idle and Codex covers growth within a turn. Plugins can't read OpenCode's compaction
+ * trigger, so OpenCode compacts first when the chat is idle and Codex covers growth within a turn.
+ * OpenCode's trigger (2.4.5 calculateCeiling, no buffer set) is the window less 15% of it, or less
+ * 16k when that is more and the window is at least 32k. Plugins can't read OpenCode's compaction
  * settings, so its defaults are assumed.
  */
 export function autoCompactLimit(window?: number): number | undefined {
   if (!window || !Number.isSafeInteger(window) || window <= 0) return
-  const trigger = window - Math.max(Math.ceil(window * 0.15), 16_000)
+  const trigger = window - Math.max(Math.floor(window * 0.15), window >= 32_000 ? 16_000 : 0)
   if (trigger <= 0) return
   return Math.min(trigger + Math.ceil(window * 0.02), window - 1)
 }
