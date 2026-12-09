@@ -1626,13 +1626,12 @@ export class CodexBridge {
     // over a reply; a turn that arrives during compaction waits for it (see execute).
     if (this.compacting.has(key)) throw new Error("This chat is already being compacted")
     if (this.active.has(key) || this.continuations.has(key)) throw new Error("Wait for the current reply to finish first")
-    const pending = this.runCompaction(profile, sessionId, key, timeoutMs)
+    // The chat stays held until Codex reports the compaction done (or exits), even when the caller
+    // stops waiting at the timeout: a turn started meanwhile would collide with it.
+    const pending = this.runCompaction(profile, sessionId, key)
     this.compacting.set(key, pending)
-    try {
-      await pending
-    } finally {
-      if (this.compacting.get(key) === pending) this.compacting.delete(key)
-    }
+    void pending.catch(() => {}).then(() => { if (this.compacting.get(key) === pending) this.compacting.delete(key) })
+    await settledWithin(pending, timeoutMs)
   }
 
   /**
@@ -1643,23 +1642,20 @@ export class CodexBridge {
   async compactIdle(profile: ProfileInfo, sessionId: string): Promise<void> {
     const key = this.key(profile.id, sessionId)
     const running = this.compacting.get(key)
-    if (running) return running.catch(() => {})
+    if (running) return settledWithin(running, COMPACTION_TIMEOUT_MS).catch(() => {})
     if (this.active.has(key) || this.continuations.has(key)) return
     await this.compact(profile, sessionId).catch(() => {})
   }
 
-  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number): Promise<void> {
+  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string): Promise<void> {
     const stored = await this.threads.get(profile.id, sessionId)
     if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
     const { threadId } = stored
     const lease = await this.servers.acquire(profile)
     const { client } = lease
-    let timer: ReturnType<typeof setTimeout> | undefined
     let unsubscribe = () => {}
     try {
       const done = new Promise<void>((resolve, reject) => {
-        timer = setTimeout(resolve, timeoutMs)
-        timer.unref?.()
         unsubscribe = this.servers.subscribe({
           notification: (_profile, from, method, params) => {
             if (from !== client || params?.threadId !== threadId) return
@@ -1687,7 +1683,6 @@ export class CodexBridge {
         if (!client.closed) await client.request("thread/unsubscribe", { threadId }, { timeoutMs: 5_000 }).catch(() => {})
       }
     } finally {
-      clearTimeout(timer)
       unsubscribe()
       lease.release()
     }
@@ -1759,6 +1754,16 @@ export class CodexBridge {
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()
   }
+}
+
+/** Waits for a promise, or until a timeout (then resolves): its failure still rejects before that. */
+function settledWithin(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 export function chatTitle(text: string): string {

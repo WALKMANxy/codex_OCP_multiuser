@@ -1123,3 +1123,30 @@ test("a message delivered with a steered one, but not steered itself (it has an 
     await fixture.dispose()
   }
 })
+
+test("a compaction that outlasts its timeout still holds the chat until Codex reports it done", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ sleep: 400 }, { notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+  })
+  const seen: string[] = []
+  fixture.manager.subscribe({
+    notification: (_, __, method) => { if (method === "thread/compacted" || method === "turn/started") seen.push(method) },
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    seen.length = 0
+    const started = Date.now()
+    await bridge.compact(fixture.profile, "chat", 50)
+    expect(Date.now() - started).toBeLessThan(300)
+    // The caller stopped waiting, but Codex is still compacting: the next turn waits for it.
+    await drain((await model.doStream(call("next", "u2"))).stream)
+    expect(seen).toEqual(["thread/compacted", "turn/started"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
