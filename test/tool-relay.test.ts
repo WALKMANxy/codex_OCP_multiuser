@@ -330,6 +330,10 @@ describe("a compaction that drops the tool results from the next prompt never le
       { status: "running", input: {}, metadata: {} },
       { success: false, contentItems: [{ type: "inputText", text: TOOL_RESULT_LOST }] }],
   ]
+  test("the failure warns that the tool may already have run, so Codex doesn't blindly run it again", () => {
+    expect(TOOL_RESULT_LOST).toMatch(/may already have run/)
+    expect(TOOL_RESULT_LOST).not.toMatch(/run the tool again if/i)
+  })
   for (const [name, state, reply] of cases) {
     test(name, async () => {
       const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })

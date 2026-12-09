@@ -86,7 +86,7 @@ export function trailingUserMessages(prompt: LanguageModelV3Prompt) {
   return prompt.slice(last + 1).filter((message) => message.role === "user")
 }
 
-export const TOOL_RESULT_LOST = "OpenCode compacted the conversation and this tool's result could not be recovered. Run the tool again if you still need it."
+export const TOOL_RESULT_LOST = "OpenCode compacted the conversation and this tool's result was lost. The tool may already have run: check its effects before running it again, above all if it changes anything."
 
 /**
  * Finished tool results from OpenCode's stored session messages, by tool call ID: a compaction can
