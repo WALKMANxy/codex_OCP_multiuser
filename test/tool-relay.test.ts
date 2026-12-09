@@ -543,6 +543,35 @@ test("an OpenCode tool call reaches OpenCode while a native command runs, and th
   }
 })
 
+test("a turn that ends while a continuation reads the session for lost results still starts its message", async () => {
+  const fixture = await serverFixture({ turns: [
+    [request("execute", "tool-1", true), { sleep: 300 }, { complete: "completed" }],
+    [delta("follow-up"), { complete: "completed" }],
+  ] })
+  // The session read (for a result the prompt lacks) outlasts the turn.
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    stepUsageWaitMs: 0, history: async () => { await new Promise((resolve) => setTimeout(resolve, 600)); return [] },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tool")
+    await drain((await model.doStream(initial)).stream)
+    const next: LanguageModelV3CallOptions = {
+      ...initial,
+      headers: { ...initial.headers, "x-opencode-user-message-id": "u2" },
+      prompt: [...initial.prompt, { role: "user", content: [{ type: "text", text: "and then this" }], providerOptions: { codexMultiuser: { messageId: "u2" } } }],
+    }
+    const rest = await drain((await model.doStream(next)).stream)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["follow-up"])
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+    expect(turns.map((message) => message.params.clientUserMessageId)).toEqual(["u1", "u2"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a message delivered after a compaction dropped the tool results still reaches Codex", async () => {
   const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {

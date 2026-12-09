@@ -107,9 +107,13 @@ interface Run {
   continuationTimer?: ReturnType<typeof setTimeout>
   followUp?: PromptInput
   cleanEnd?: boolean
-  lateContinuation?: boolean
-  /** Messages from the current step being handed to Codex (see admit). */
-  admission?: Promise<void>
+  /**
+   * Orders what moves the run between OpenCode requests: a continuation taking over the run (with
+   * the input its request delivered) and the turn's end run one at a time, in arrival order.
+   */
+  queue: Promise<void>
+  /** The turn's end ran (see finalize): a continuation attached later starts its input itself. */
+  finalized?: boolean
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
   detached?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
@@ -466,7 +470,7 @@ export class CodexBridge {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
       early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
-      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(),
+      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(), queue: Promise.resolve(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
   }
@@ -510,48 +514,70 @@ export class CodexBridge {
   private continueToolStep(
     run: Run, options: LanguageModelV3CallOptions, results: Map<string, LanguageModelV3ToolResultOutput>,
   ) {
-    let step: Step
+    let step: Step | undefined
+    let cancelled = false
     const stream = new ReadableStream<Part>({
       start: (controller) => {
-        this.clearContinuation(run)
-        const delivered = new Set(run.deliveredTools)
-        run.deliveredTools.clear()
+        // Taken at once, so no other request continues it; attached in turn (see Run.queue).
+        if (this.continuations.get(run.key) === run) this.continuations.delete(run.key)
+        clearTimeout(run.continuationTimer)
         for (const [callId, output] of run.capturedResults ?? []) if (!results.has(callId)) results.set(callId, output)
         run.capturedResults = undefined
-        step = this.attach(run, controller, options)
-        // Steered messages up to this request's own are delivered now.
-        const seen = latestInput(options).id
-        if (seen && run.steerPending.has(seen)) {
-          for (const id of run.steerPending.keys()) {
-            run.steerPending.delete(id)
-            if (id === seen) break
-          }
-        }
-        const late = run.cleanEnd ? this.followingInput(run, options) : []
-        for (const { id } of late) if (id) run.admitted.add(id)
-        if (late.length) run.followUp = { messages: late.map(({ message }) => message), id: late.at(-1)?.id }
-        for (const part of run.buffered.splice(0)) {
-          if (!run.followUp || part.type !== "finish") controller.enqueue(part)
-        }
-        run.bufferedSize = 0
-        if (run.finishing) {
-          run.lateContinuation = true
-          void run.done.promise.then(() => {
-            if (run.step && run.followUp && !options.abortSignal?.aborted) this.forward(run, run.followUp)
-            else this.closeStep(run)
-          })
-          return
-        }
-        if (options.abortSignal?.aborted) this.interrupt(run)
-        void this.returnToolResults(run, options, delivered, results).catch((error) => {
+        void this.serial(run, async () => {
+          if (cancelled) return
+          step = await this.resumeStep(run, controller, options, results)
+        }).catch((error) => {
           this.options.onBackgroundError?.(error)
           this.emit(run, { type: "error", error })
           this.interrupt(run)
         })
       },
-      cancel: () => this.cancelStep(step),
+      cancel: () => {
+        cancelled = true
+        if (step) this.cancelStep(step)
+        else this.interrupt(run)
+      },
     })
     return { stream }
+  }
+
+  private async resumeStep(
+    run: Run, controller: Controller, options: LanguageModelV3CallOptions, results: Map<string, LanguageModelV3ToolResultOutput>,
+  ) {
+    this.clearContinuation(run)
+    const delivered = new Set(run.deliveredTools)
+    run.deliveredTools.clear()
+    const step = this.attach(run, controller, options)
+    // Steered messages up to this request's own are delivered now.
+    const seen = latestInput(options).id
+    if (seen && run.steerPending.has(seen)) {
+      for (const id of run.steerPending.keys()) {
+        run.steerPending.delete(id)
+        if (id === seen) break
+      }
+    }
+    if (run.finalized) {
+      // The turn ended before this request came: what it delivered starts the follow-up turn.
+      const late = run.cleanEnd ? this.followingInput(run, options) : []
+      for (const { id } of late) if (id) run.admitted.add(id)
+      for (const part of run.buffered.splice(0)) if (!late.length || part.type !== "finish") controller.enqueue(part)
+      run.bufferedSize = 0
+      if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id })
+      else this.closeStep(run)
+      return step
+    }
+    for (const part of run.buffered.splice(0)) controller.enqueue(part)
+    run.bufferedSize = 0
+    if (options.abortSignal?.aborted) this.interrupt(run)
+    await this.returnToolResults(run, options, delivered, results)
+    return step
+  }
+
+  /** Runs a task after the run's earlier ones (see Run.queue). */
+  private serial(run: Run, task: () => Promise<void> | void): Promise<void> {
+    const next = run.queue.then(task)
+    run.queue = next.catch(() => {})
+    return next
   }
 
   private async returnToolResults(
@@ -577,22 +603,18 @@ export class CodexBridge {
 
   /**
    * Hands the messages OpenCode delivered with a step to Codex: steered into the running turn, or
-   * kept as the follow-up turn when it can't take them. The turn's end waits for this (finish), so
-   * a turn that ends meanwhile still starts the follow-up instead of losing the messages.
+   * kept as the follow-up turn when it can't take them. Runs in the run's queue before the turn's
+   * end (see finish), so a turn that ends meanwhile still starts the follow-up.
    */
-  private admit(run: Run, options: LanguageModelV3CallOptions) {
-    const admission = (async () => {
-      const queued: { input: UserInput[]; id?: string }[] = []
-      for (const { message, id } of this.followingInput(run, options)) {
-        if (run.interrupted) return
-        if (id) run.admitted.add(id)
-        const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
-        if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
-      }
-      if (queued.length) run.followUp = this.mergeFollowUps(queued)
-    })()
-    run.admission = admission.catch(() => {})
-    return admission
+  private async admit(run: Run, options: LanguageModelV3CallOptions) {
+    const queued: { input: UserInput[]; id?: string }[] = []
+    for (const { message, id } of this.followingInput(run, options)) {
+      if (run.interrupted) return
+      if (id) run.admitted.add(id)
+      const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
+      if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
+    }
+    if (queued.length) run.followUp = this.mergeFollowUps(queued)
   }
 
   /**
@@ -1474,12 +1496,16 @@ export class CodexBridge {
     this.emit(run, { type: `${type}-end`, id, providerMetadata })
   }
 
-  private async finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
-    if (run.finishing) return
+  private finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
+    if (run.finishing) return Promise.resolve()
     run.finishing = true
     run.started.resolve(false)
-    // Messages being handed over now become the follow-up (steering fails from here on).
-    await run.admission
+    // After a continuation already attached (its messages become the follow-up: steering fails
+    // from here on); one attaching later finds the run finalized.
+    return this.serial(run, () => this.finalize(run, turn, error))
+  }
+
+  private async finalize(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
     clearTimeout(run.interruptTimer)
@@ -1554,10 +1580,9 @@ export class CodexBridge {
         await this.attachments.remove(run.profile.id, this.attachmentKey(run)).catch(this.options.onBackgroundError ?? (() => {}))
       }
       run.lease?.release()
-      if (!run.lateContinuation) {
-        if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
-        else if (run.step) this.closeStep(run)
-      }
+      run.finalized = true
+      if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
+      else if (run.step) this.closeStep(run)
       if (this.continuations.get(run.key) === run) {
         clearTimeout(run.continuationTimer)
         run.continuationTimer = setTimeout(() => this.clearContinuation(run), this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
