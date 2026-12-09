@@ -1282,6 +1282,28 @@ test("a compaction whose start Codex never answers is watched by the same deadli
   }
 })
 
+test("a compaction ends with its own turn, not with a late end of another turn", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, turn: true, steps: [
+      notify("turn/completed", { turn: { id: "turn-old", status: "interrupted", error: null, items: [] } }),
+      { sleep: 200 }, notify("thread/compacted", { turnId: "$TURN" }), { complete: "completed" },
+    ] } },
+  })
+  const seen: string[] = []
+  fixture.manager.subscribe({ notification: (_, __, method) => { if (method === "thread/compacted") seen.push(method) } })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("hi", "u1"))).stream)
+    await bridge.compact(fixture.profile, "chat")
+    expect(seen).toEqual(["thread/compacted"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("Reset moves a chat whose Codex thread has an unconfirmed compaction to a new thread at once", async () => {
   const fixture = await serverFixture({
     handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ sleep: 3_000 }, { complete: "completed" }] } },

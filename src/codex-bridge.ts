@@ -1830,6 +1830,9 @@ export class CodexBridge {
               turnId = params.turn.id
               if (stopping) interruptTurn()
             }
+            // Only this compaction's own end counts, not a late one from another turn of the thread.
+            const ours = turnId ? (method === "turn/completed" ? params.turn?.id : params.turnId) === turnId : method === "thread/compacted"
+            if (!ours) return
             if (method === "thread/compacted") compacted = true
             if (method === "thread/compacted" || method === "turn/completed") resolve()
           },
