@@ -634,6 +634,33 @@ test("Stop frees a run whose continuation waits on a session read that never end
   }
 })
 
+test("a long approval leaves the native tool's fallback no wait, so the OpenCode result still beats its timeout", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "hangs", commandActions: [], cwd: "." }
+  const fixture = await serverFixture({ turns: [[
+    { notify: { method: "item/started", params: { threadId: "$THREAD", turnId: "$TURN", item: command } } },
+    request("execute", "tool-1"), delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "ask" as const }),
+    // Production ratio: the approval takes most of the tool timeout.
+    stepUsageWaitMs: 0, toolTimeoutMs: 1_000,
+    assertPermission: () => new Promise((resolve) => setTimeout(resolve, 800)),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tools")
+    const first = await drain((await model.doStream(initial)).stream)
+    expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId, part.isError]))
+      .toEqual([["tool-call", "cmd-1", undefined], ["tool-call", "tool-1", undefined], ["tool-result", "cmd-1", true]])
+    await drain((await model.doStream(resume(initial, "tool-1", "relayed output"))).stream)
+    expect((await fixture.log()).filter((message) => message.result?.contentItems).map((message) => message.result))
+      .toEqual([{ success: true, contentItems: [{ type: "inputText", text: "relayed output" }] }])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a turn that ends while a continuation reads the session for lost results still starts its message", async () => {
   const fixture = await serverFixture({ turns: [
     [request("execute", "tool-1", true), { sleep: 300 }, { complete: "completed" }],

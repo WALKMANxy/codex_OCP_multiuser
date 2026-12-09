@@ -127,7 +127,7 @@ interface Run {
   /** When a step that showed OpenCode tool calls may end at the latest for want of its usage. */
   toolStepEnd?: number
   toolStepTimer?: ReturnType<typeof setTimeout>
-  /** When a step that showed OpenCode tool calls stops waiting for its native tools. */
+  /** When a step that showed OpenCode tool calls stops waiting for its native tools (see scheduleToolFlush). */
   toolStepLimit?: number
   /** Gives up a hand-over that waits too long for native tools (see handOver). */
   handOverTimer?: ReturnType<typeof setTimeout>
@@ -200,6 +200,8 @@ interface PendingTool {
   resolve(output: LanguageModelV3ToolResultOutput | undefined): unknown
   cancel(message: string): unknown
   timer: ReturnType<typeof setTimeout>
+  /** When the call times out (see enqueueTool), counted from when Codex asked for it. */
+  deadline: number
   emitted?: boolean
   /** Waiting for OpenCode's codex.tool permission; not shown to OpenCode as a tool call yet. */
   awaiting?: { approvalId: string }
@@ -778,7 +780,7 @@ export class CodexBridge {
   }
 
   /** Ask and Plan: a relayed tool that can change state runs only after a codex.tool grant. */
-  private gateTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer" | "awaiting">) {
+  private gateTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer" | "deadline" | "awaiting">) {
     const client = run.handle?.client
     const { assertPermission } = this.options
     if (!client || !run.sessionId || !assertPermission) {
@@ -810,11 +812,11 @@ export class CodexBridge {
     })
   }
 
-  private enqueueTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer">) {
-    const timer = setTimeout(() => this.completeTool(run, id, call.cancel("The OpenCode tool timed out.")),
-      this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
+  private enqueueTool(run: Run, id: RequestId, call: Omit<PendingTool, "timer" | "deadline">) {
+    const timeout = this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS
+    const timer = setTimeout(() => this.completeTool(run, id, call.cancel("The OpenCode tool timed out.")), timeout)
     timer.unref?.()
-    run.pendingTools.set(id, { ...call, timer })
+    run.pendingTools.set(id, { ...call, timer, deadline: Date.now() + timeout })
     this.scheduleToolFlush(run)
   }
 
@@ -841,9 +843,13 @@ export class CodexBridge {
       if (!toEmit.length) return
       // Shown at once: OpenCode runs a tool as soon as its call arrives, while the step streams on.
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+      // The step waits for its native tools no later than half the tool timeout before the first of
+      // these calls times out: the other half is OpenCode's to run it and send the next request.
+      const margin = (this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS) / 2
       for (const call of toEmit) {
         call.emitted = true
         run.deliveredTools.add(call.callId)
+        run.toolStepLimit = Math.min(run.toolStepLimit ?? Infinity, call.deadline - margin)
         const input = JSON.stringify(call.input)
         this.emit(run, { type: "tool-input-start", id: call.callId, toolName: call.toolName })
         this.emit(run, { type: "tool-input-delta", id: call.callId, delta: input })
@@ -867,10 +873,9 @@ export class CodexBridge {
     if (run.toolStepEnd === undefined || !run.step || run.finishing || run.interrupted) return
     if (run.translator?.hasOpenTools()) {
       // Bounded: a native tool whose end Codex never reports gets a failed result in this step (a
-      // later one is dropped), so the step still ends and its OpenCode results reach Codex. Half the
-      // tool timeout, counted from when the calls showed: their own timeout (from when Codex asked)
-      // leaves OpenCode the other half to run them and send the next request.
-      const left = (run.toolStepLimit ??= Date.now() + (this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS) / 2) - Date.now()
+      // later one is dropped), so the step still ends and its OpenCode results reach Codex before
+      // their calls time out (see scheduleToolFlush). With no time left (a long approval), at once.
+      const left = (run.toolStepLimit ?? Date.now()) - Date.now()
       if (left > 0) {
         run.toolStepTimer = setTimeout(() => this.endToolStep(run), left)
         run.toolStepTimer.unref?.()
