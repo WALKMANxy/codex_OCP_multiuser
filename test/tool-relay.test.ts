@@ -579,6 +579,34 @@ test("a step whose native tool never reports its end still ends after a bound, a
   }
 })
 
+test("a continuation cancelled while it reads the session for lost results still ends its run", async () => {
+  const fixture = await serverFixture({ turns: [
+    [request("execute", "tool-1", true), { waitInterrupt: true }, { complete: "interrupted" }],
+    [delta("next"), { complete: "completed" }],
+  ] })
+  let release = () => {}
+  const held = new Promise<unknown[]>((resolve) => { release = () => resolve([]) })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    stepUsageWaitMs: 0, history: () => held,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tool")
+    await drain((await model.doStream(initial)).stream)
+    // The result is missing from this request: the continuation reads the session for it.
+    const reader = (await model.doStream({ ...initial, headers: { ...initial.headers } })).stream.getReader()
+    expect((await reader.read()).value?.type).toBe("stream-start")
+    await reader.cancel()
+    release()
+    const next = await drain((await model.doStream(call("u2", "go on"))).stream)
+    expect(next.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["next"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a turn that ends while a continuation reads the session for lost results still starts its message", async () => {
   const fixture = await serverFixture({ turns: [
     [request("execute", "tool-1", true), { sleep: 300 }, { complete: "completed" }],

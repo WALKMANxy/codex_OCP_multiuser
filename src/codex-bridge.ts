@@ -500,7 +500,9 @@ export class CodexBridge {
     this.clearStepWaits(run)
     step.cleanupAbort()
     run.step = undefined
-    step.controller.close()
+    try {
+      step.controller.close()
+    } catch {}
   }
 
   private clearStepWaits(run: Run) {
@@ -534,7 +536,7 @@ export class CodexBridge {
         run.capturedResults = undefined
         void this.serial(run, async () => {
           if (cancelled) return
-          step = await this.resumeStep(run, controller, options, results)
+          await this.resumeStep(run, controller, options, results, (attached) => { step = attached })
         }).catch((error) => {
           this.options.onBackgroundError?.(error)
           this.emit(run, { type: "error", error })
@@ -552,11 +554,13 @@ export class CodexBridge {
 
   private async resumeStep(
     run: Run, controller: Controller, options: LanguageModelV3CallOptions, results: Map<string, LanguageModelV3ToolResultOutput>,
+    attached: (step: Step) => void,
   ) {
     this.clearContinuation(run)
     const delivered = new Set(run.deliveredTools)
     run.deliveredTools.clear()
-    const step = this.attach(run, controller, options)
+    // Known to the stream at once: a cancel from here on detaches this step (see cancelStep).
+    attached(this.attach(run, controller, options))
     // Steered messages up to this request's own are delivered now.
     const seen = latestInput(options).id
     if (seen && run.steerPending.has(seen)) {
@@ -569,17 +573,16 @@ export class CodexBridge {
       // The turn ended before this request came: what it delivered starts the follow-up turn.
       const late = run.cleanEnd ? this.followingInput(run, options) : []
       for (const { id } of late) if (id) run.admitted.add(id)
-      for (const part of run.buffered.splice(0)) if (!late.length || part.type !== "finish") controller.enqueue(part)
+      for (const part of run.buffered.splice(0)) if (!late.length || part.type !== "finish") this.enqueue(run, part)
       run.bufferedSize = 0
       if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id })
       else this.closeStep(run)
-      return step
+      return
     }
-    for (const part of run.buffered.splice(0)) controller.enqueue(part)
+    for (const part of run.buffered.splice(0)) this.enqueue(run, part)
     run.bufferedSize = 0
     if (options.abortSignal?.aborted) this.interrupt(run)
     await this.returnToolResults(run, options, delivered, results)
-    return step
   }
 
   /** Runs a task after the run's earlier ones (see Run.queue). */
@@ -1483,9 +1486,8 @@ export class CodexBridge {
 
   private emit(run: Run, part: Part) {
     const push = (value: Part) => {
-      if (run.step) {
-        run.step.controller.enqueue(value)
-      } else if (run.deliveredTools.size > 0 || run.detached) {
+      if (run.step) this.enqueue(run, value)
+      else if (run.deliveredTools.size > 0 || run.detached) {
         const terminal = value.type === "finish" || value.type === "error"
         const size = JSON.stringify(value).length
         if (terminal || run.bufferedSize + size <= MAX_BUFFERED_TOOL_STEP) {
@@ -1504,6 +1506,18 @@ export class CodexBridge {
       const phase = typeof codexPhase?.phase === "string" ? { phase: codexPhase.phase } : {}
       push({ ...part, providerMetadata: { ...metadata, [run.profile.id]: { ...own, ...phase, codexMultiuser: true } } } as Part)
     } else push(part)
+  }
+
+  /** Hands a part to the open step. A stream OpenCode already closed or cancelled takes nothing more: the step is left behind. */
+  private enqueue(run: Run, part: Part) {
+    const step = run.step
+    if (!step) return
+    try {
+      step.controller.enqueue(part)
+    } catch {
+      step.cleanupAbort()
+      if (run.step === step) run.step = undefined
+    }
   }
 
   private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
@@ -1526,35 +1540,36 @@ export class CodexBridge {
   private async finalize(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
-    clearTimeout(run.interruptTimer)
-    clearTimeout(run.toolFlush)
+    // Everything up to the cleanup below may fail (a stream gone, a store error): the run still ends.
     const handle = run.handle
-    if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
-    if (handle) for (const id of run.children.keys()) this.routes.get(handle.client)?.delete(id)
-    for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
-    for (const request of run.early.splice(0)) {
-      if (request.id !== undefined && handle) this.rejectRequest(handle.client, request.id, request.method, request.params)
-    }
-    for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn ended."))
-    // Subagents this turn still follows: a line saying so, and out of the live status.
-    const ended = run.translator?.endTurn() ?? []
-    const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
-    if (activityKey && run.activityOwner && this.activityOwners.get(activityKey) === run.activityOwner) this.activityOwners.delete(activityKey)
-    if (run.step || run.deliveredTools.size || run.detached) {
-      for (const part of ended) this.emit(run, part)
-      for (const part of run.translator?.finish() ?? []) this.emit(run, part)
-      const info = turn?.error?.codexErrorInfo
-      if (info === "unauthorized") this.options.unauthorized?.(run.profile)
-      if (error || (turn?.status === "failed" && !run.errorReported)) {
-        const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
-        this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
-      }
-      if (!next) this.emit(run, {
-        type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
-        finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
-      })
-    }
     try {
+      clearTimeout(run.interruptTimer)
+      clearTimeout(run.toolFlush)
+      if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
+      if (handle) for (const id of run.children.keys()) this.routes.get(handle.client)?.delete(id)
+      for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
+      for (const request of run.early.splice(0)) {
+        if (request.id !== undefined && handle) this.rejectRequest(handle.client, request.id, request.method, request.params)
+      }
+      for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn ended."))
+      // Subagents this turn still follows: a line saying so, and out of the live status.
+      const ended = run.translator?.endTurn() ?? []
+      const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
+      if (activityKey && run.activityOwner && this.activityOwners.get(activityKey) === run.activityOwner) this.activityOwners.delete(activityKey)
+      if (run.step || run.deliveredTools.size || run.detached) {
+        for (const part of ended) this.emit(run, part)
+        for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+        const info = turn?.error?.codexErrorInfo
+        if (info === "unauthorized") this.options.unauthorized?.(run.profile)
+        if (error || (turn?.status === "failed" && !run.errorReported)) {
+          const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
+          this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
+        }
+        if (!next) this.emit(run, {
+          type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+          finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
+        })
+      }
       // The started turn ID also counts when no turn/completed came (crash, abandoned turn): it is
       // now the thread's newest turn, so the next resume must not report it as made elsewhere.
       const lastTurnId = turn?.id ?? run.turnId
