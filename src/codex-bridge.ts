@@ -100,6 +100,8 @@ interface Run {
   lateContinuation?: boolean
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
   detached?: boolean
+  /** A steered message waits for the step's native tools to settle before the step ends. */
+  handOverDue?: boolean
   /** Steered inbox messages not yet seen in a request; true once a step was ended again for one. */
   readonly steerPending: Map<string, boolean>
   readonly started: ReturnType<typeof deferred<boolean>>
@@ -565,7 +567,12 @@ export class CodexBridge {
       if (run.steerPending.size > 64) run.steerPending.delete(run.steerPending.keys().next().value!)
     }
     if (!run.step || run.pendingTools.size) return
-    if (steered) run.steerPending.set(steered, true)
+    // A native tool shown in this step must get its result in it too (OpenCode rejects a result
+    // without its call): the step ends once the step's tools have settled.
+    run.handOverDue = !!run.translator?.hasOpenTools()
+    if (run.handOverDue) return
+    // Everything steered so far reaches OpenCode at this boundary.
+    for (const id of run.steerPending.keys()) run.steerPending.set(id, true)
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
       type: "finish", finishReason: { unified: "tool-calls", raw: "steer" },
@@ -749,6 +756,7 @@ export class CodexBridge {
     if (this.continuations.get(run.key) === run) this.continuations.delete(run.key)
     clearTimeout(run.continuationTimer)
     run.detached = false
+    run.handOverDue = false
   }
 
   private attachmentKey(run: Run): string {
@@ -1243,6 +1251,7 @@ export class CodexBridge {
         if (part.type === "error") run.errorReported = true
         this.emit(run, part)
       }
+      if (run.handOverDue && !run.translator?.hasOpenTools()) this.handOver(run)
     }
   }
 

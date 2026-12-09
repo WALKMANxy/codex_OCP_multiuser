@@ -568,6 +568,12 @@ export class TurnTranslator {
     }
   }
 
+  /** A tool call shown to OpenCode is still waiting for its result. */
+  hasOpenTools(): boolean {
+    for (const tool of this.emittedTools.values()) if (!tool.resolved) return true
+    return false
+  }
+
   /** Closes any open text/reasoning blocks and flushes queued progress lines. */
   finish(): LanguageModelV3StreamPart[] {
     const out: LanguageModelV3StreamPart[] = []

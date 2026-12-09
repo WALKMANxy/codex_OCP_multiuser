@@ -1048,3 +1048,40 @@ describe("a message steered into a running turn is shown in place, and its reque
     }
   })
 })
+
+test("a steer during a native command ends the step only after the command's result, never splitting it", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "ls", commandActions: [], cwd: "." }
+  const fixture = await serverFixture({ turns: [[
+    delta("before"), notify("item/started", { item: command }), { sleep: 300 },
+    notify("item/completed", { item: { ...command, status: "completed", exitCode: 0, aggregatedOutput: "a.txt" } }),
+    delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    const first: LanguageModelV3StreamPart[] = []
+    while (!first.some((part) => part.type === "tool-call")) first.push((await reader.read()).value!)
+    // Codex takes the message while the command runs.
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      first.push(value)
+    }
+    expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId]))
+      .toEqual([["tool-call", "cmd-1"], ["tool-result", "cmd-1"]])
+    expect(first.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["before"])
+    const followUp = call("start", "u1")
+    followUp.headers = { ...followUp.headers, "x-opencode-user-message-id": "inbox-1" }
+    followUp.prompt = [...followUp.prompt, { role: "assistant", content: [{ type: "text", text: "before" }] }, { role: "user", content: [{ type: "text", text: "also this" }] }]
+    const rest = await drain((await model.doStream(followUp)).stream)
+    expect(rest.some((part) => part.type === "tool-result")).toBe(false)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
