@@ -74,6 +74,8 @@ interface BridgeOptions {
   toolTimeoutMs?: number
   /** How long a tool step waits for its model request's usage (tests). */
   stepUsageWaitMs?: number
+  /** How long a continuation reads OpenCode's session for tool results its request lacks (tests). */
+  historyReadMs?: number
   /** How long Codex has to confirm it stopped a compaction past its deadline (tests). */
   compactionStopMs?: number
   /** How long a steer waits for native tools to settle before the step ends for it (tests). */
@@ -602,7 +604,7 @@ export class CodexBridge {
     // Bounded and given up when the run stops or ends: the turn's end waits for this (Run.queue).
     // Results it can't find in time are answered as lost.
     const stored = missing.size && run.sessionId && this.options.history
-      ? await within(this.options.history(run.sessionId), HISTORY_READ_MS, run.stopped.signal) : undefined
+      ? await within(this.options.history(run.sessionId), this.options.historyReadMs ?? HISTORY_READ_MS, run.stopped.signal) : undefined
     const recovered = stored ? storedToolResults(stored, missing) : undefined
     await this.admit(run, options)
     for (const [id, call] of run.pendingTools) {

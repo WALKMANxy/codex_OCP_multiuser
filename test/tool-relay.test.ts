@@ -661,6 +661,27 @@ test("a long approval leaves the native tool's fallback no wait, so the OpenCode
   }
 })
 
+test("a session read for lost results that never ends times out, and Codex gets the result as lost", async () => {
+  const fixture = await serverFixture({ turns: [[request("execute", "tool-1"), delta("after"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    stepUsageWaitMs: 0, historyReadMs: 300, history: () => new Promise(() => {}),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tool")
+    await drain((await model.doStream(initial)).stream)
+    // The result is missing from this request, and no Stop comes.
+    const rest = await drain((await model.doStream({ ...initial, headers: { ...initial.headers } })).stream)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+    expect((await fixture.log()).filter((message) => message.result?.contentItems).map((message) => message.result))
+      .toEqual([{ success: false, contentItems: [{ type: "inputText", text: TOOL_RESULT_LOST }] }])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a turn that ends while a continuation reads the session for lost results still starts its message", async () => {
   const fixture = await serverFixture({ turns: [
     [request("execute", "tool-1", true), { sleep: 300 }, { complete: "completed" }],
