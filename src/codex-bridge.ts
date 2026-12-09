@@ -16,7 +16,7 @@ import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, threadNamed, type StoredThread } from "./thread-store.js"
 import {
   availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, storedToolResults, TOOL_NAMESPACE, TOOL_RESULT_LOST, TOOL_TIMEOUT_MS,
-  TOOL_UNAVAILABLE, toolFailure, toolResponse,
+  TOOL_UNAVAILABLE, toolFailure, toolResponse, transcriptToolResults,
 } from "./tool-relay.js"
 import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
@@ -86,6 +86,8 @@ interface Run {
   step?: Step
   readonly pendingTools: Map<RequestId, PendingTool>
   readonly deliveredTools: Set<string>
+  /** Results of delivered tool calls taken from a compaction's transcript (see captureToolResults). */
+  capturedResults?: Map<string, LanguageModelV3ToolResultOutput>
   readonly buffered: Part[]
   bufferedSize: number
   tools?: Set<string>
@@ -484,6 +486,8 @@ export class CodexBridge {
         this.clearContinuation(run)
         const delivered = new Set(run.deliveredTools)
         run.deliveredTools.clear()
+        for (const [callId, output] of run.capturedResults ?? []) if (!results.has(callId)) results.set(callId, output)
+        run.capturedResults = undefined
         step = this.attach(run, controller, options)
         // Steered messages up to this request's own are delivered now.
         const seen = latestInput(options).id
@@ -1539,6 +1543,19 @@ export class CodexBridge {
   async threadCodeMode(profileId: string, sessionId: string): Promise<boolean | undefined> {
     const stored = await this.threads.get(profileId, sessionId)
     return stored && !!stored.codeMode && Object.keys(stored.toolNames ?? {}).length > 0
+  }
+
+  /**
+   * OpenCode is compacting a chat whose Codex turn waits for OpenCode tool results: the results in
+   * the transcript being summarized are kept, since the next request's prompt may no longer have them
+   * (and the session's context then starts at the checkpoint).
+   */
+  captureToolResults(profileId: string, sessionId: string, messages: readonly unknown[]): void {
+    const run = this.continuations.get(this.key(profileId, sessionId))
+    if (!run || run.step || !run.deliveredTools.size) return
+    const found = transcriptToolResults(messages, run.deliveredTools)
+    if (!found.size) return
+    run.capturedResults = new Map([...run.capturedResults ?? [], ...found])
   }
 
   async compactionCoverage(profileId: string, sessionId: string) {

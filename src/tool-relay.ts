@@ -106,7 +106,12 @@ function storedOutput(state: any): LanguageModelV3ToolResultOutput | undefined {
     return { type: "error-text", value: message }
   }
   if (state?.status !== "completed" || !Array.isArray(state.content)) return
-  const value = state.content.flatMap((part: any): Extract<LanguageModelV3ToolResultOutput, { type: "content" }>["value"] => {
+  return contentOutput(state.content)
+}
+
+/** OpenCode tool content (text and file parts) as a tool result. */
+function contentOutput(parts: readonly any[]): LanguageModelV3ToolResultOutput {
+  const value = parts.flatMap((part: any): Extract<LanguageModelV3ToolResultOutput, { type: "content" }>["value"] => {
     if (part?.type === "text" && typeof part.text === "string") return [{ type: "text", text: part.text }]
     if (part?.type !== "file" || typeof part.uri !== "string") return []
     return typeof part.mime === "string" && part.mime.startsWith("image/")
@@ -114,6 +119,36 @@ function storedOutput(state: any): LanguageModelV3ToolResultOutput | undefined {
       : [{ type: "file-url", url: part.uri }]
   })
   return { type: "content", value: value.length ? value : [{ type: "text", text: "" }] }
+}
+
+/**
+ * Tool results in the transcript an OpenCode compaction summarizes (its hook's model messages), by
+ * tool call ID: OpenCode's `{ id, result }` parts, or AI SDK `{ toolCallId, output }` ones.
+ */
+export function transcriptToolResults(messages: readonly unknown[], ids: ReadonlySet<string>) {
+  const results = new Map<string, LanguageModelV3ToolResultOutput>()
+  for (let index = messages.length - 1; index >= 0 && results.size < ids.size; index--) {
+    const content = (messages[index] as { content?: unknown } | null)?.content
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      if (part?.type !== "tool-result") continue
+      const id = typeof part.toolCallId === "string" ? part.toolCallId : part.id
+      if (typeof id !== "string" || !ids.has(id) || results.has(id)) continue
+      const output = transcriptOutput(part)
+      if (output) results.set(id, output)
+    }
+  }
+  return results
+}
+
+function transcriptOutput(part: any): LanguageModelV3ToolResultOutput | undefined {
+  if (part.output && typeof part.output.type === "string") return part.output
+  const result = part.result
+  const text = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value) ?? ""
+  if (result?.type === "json") return { type: "json", value: result.value ?? null }
+  if (result?.type === "text") return { type: "text", value: text(result.value) }
+  if (result?.type === "error") return { type: "error-text", value: text(result.value) || "The OpenCode tool failed." }
+  if (result?.type === "content" && Array.isArray(result.value)) return contentOutput(result.value)
 }
 
 export function toolFailure(text: string) {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge } from "../src/codex-bridge.js"
 import { mcpQuestions } from "../src/question-bridge.js"
-import { snapshotTools, TOOL_RESULT_LOST } from "../src/tool-relay.js"
+import { snapshotTools, TOOL_RESULT_LOST, transcriptToolResults } from "../src/tool-relay.js"
 import { serverFixture } from "./server-fixture.js"
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
@@ -414,4 +414,20 @@ test("a message steered while the turn waits for a tool result arrives with the 
     await bridge.dispose()
     await fixture.dispose()
   }
+})
+
+test("a compaction transcript's tool results are read in OpenCode's and the AI SDK's shapes", () => {
+  const messages = [
+    { role: "tool", content: [
+      { type: "tool-result", id: "a", name: "skill", result: { type: "content", value: [{ type: "text", text: "body" }, { type: "file", uri: "file:///x.png", mime: "image/png" }] } },
+      { type: "tool-result", id: "b", name: "skill", result: { type: "error", value: "denied" } },
+      { type: "tool-result", toolCallId: "c", toolName: "skill", output: { type: "json", value: { ok: true } } },
+      { type: "tool-result", id: "other", name: "skill", result: { type: "text", value: "not ours" } },
+    ] },
+  ]
+  expect(Object.fromEntries(transcriptToolResults(messages, new Set(["a", "b", "c", "missing"])))).toEqual({
+    a: { type: "content", value: [{ type: "text", text: "body" }, { type: "image-url", url: "file:///x.png" }] },
+    b: { type: "error-text", value: "denied" },
+    c: { type: "json", value: { ok: true } },
+  })
 })

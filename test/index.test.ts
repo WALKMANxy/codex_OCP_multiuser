@@ -225,3 +225,72 @@ test("OpenCode's compaction also compacts the Codex thread when the chat is idle
     await fixture.dispose()
   }
 })
+
+test("a compaction at a tool step keeps the tool results it summarizes for the waiting Codex turn", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+    turns: [[
+      { request: { method: "item/tool/call", params: { threadId: "$THREAD", turnId: "$TURN", callId: "tool-1", namespace: "opencode", tool: "skill", arguments: { name: "x" } } } },
+      { notify: { method: "item/agentMessage/delta", params: { threadId: "$THREAD", turnId: "$TURN", itemId: "reply", delta: "continued" } } },
+      { complete: "completed" },
+    ]],
+  })
+  const registrations = new Map<string, any>()
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const profileId = fixture.profile.id
+    const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
+    registrations.get("language")(binding)
+    const headers = { "x-opencode-session-id": "chat", "x-opencode-user-message-id": "u1", "x-opencode-request-kind": "primary" }
+    const tools = [{ type: "function", name: "skill", inputSchema: { type: "object" } }]
+    const first: any[] = []
+    for await (const part of (await (binding as any).language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "use tool" }] }], headers, tools,
+    })).stream) first.push(part)
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+
+    // OpenCode compacts at the tool step boundary: the hook's transcript still has the result.
+    const input: any = {
+      model: { providerID: profileId }, sessionID: "chat",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "use tool" }] },
+        { role: "assistant", content: [{ type: "tool-call", id: "tool-1", name: "skill", input: { name: "x" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "tool-1", name: "skill", result: { type: "text", value: "skill body" } }] },
+      ],
+    }
+    await registrations.get("compaction")(input)
+    expect(input.result.summary).toBeTruthy()
+
+    // The next request has only the checkpoint.
+    const rest: any[] = []
+    for await (const part of (await (binding as any).language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "<conversation-checkpoint>summary</conversation-checkpoint>" }] }], headers, tools,
+    })).stream) rest.push(part)
+    expect(rest.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["continued"])
+    const log = await fixture.log()
+    expect(log.filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([
+      { success: true, contentItems: [{ type: "inputText", text: "skill body" }] },
+    ])
+    // A continuation was waiting: Codex's compaction would have interrupted the turn.
+    expect(log.some((message) => message.method === "thread/compact/start")).toBe(false)
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})
