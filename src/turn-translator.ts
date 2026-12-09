@@ -574,6 +574,13 @@ export class TurnTranslator {
     return false
   }
 
+  /** Fails the tool calls still waiting for their results; results arriving later are dropped. */
+  failOpenTools(text: string): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    for (const [id, tool] of this.emittedTools) if (!tool.resolved) this.emitToolResult(id, tool.name, text, true, out)
+    return out
+  }
+
   /** Closes any open text/reasoning blocks and flushes queued progress lines. */
   finish(): LanguageModelV3StreamPart[] {
     const out: LanguageModelV3StreamPart[] = []

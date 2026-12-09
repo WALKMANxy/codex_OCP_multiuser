@@ -517,7 +517,7 @@ test("an OpenCode tool call reaches OpenCode while a native command runs, and th
   const fixture = await serverFixture({ turns: [[
     item("item/started", command), request("execute", "tool-1", true), { waitFile: done },
     item("item/completed", { ...command, status: "completed", exitCode: 0, aggregatedOutput: "done" }),
-    { waitInterrupt: true }, { complete: "interrupted" },
+    { sleep: 500 }, delta("after"), { complete: "completed" },
   ]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
@@ -536,8 +536,44 @@ test("an OpenCode tool call reaches OpenCode while a native command runs, and th
     expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId]))
       .toEqual([["tool-call", "cmd-1"], ["tool-call", "tool-1"], ["tool-result", "cmd-1"]])
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+    // OpenCode's next request carries the tool's result, which Codex gets.
+    await drain((await bridge.model(fixture.profile, "gpt-test").doStream(resume(call("u1", "use tools"), "tool-1", "relayed output"))).stream)
+    expect((await fixture.log()).filter((message) => message.result?.contentItems).map((message) => message.result))
+      .toEqual([{ success: true, contentItems: [{ type: "inputText", text: "relayed output" }] }])
   } finally {
     await rm(done, { force: true })
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a step whose native tool never reports its end still ends after a bound, and its OpenCode result reaches Codex", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "hangs", commandActions: [], cwd: "." }
+  const fixture = await serverFixture({ turns: [[
+    { notify: { method: "item/started", params: { threadId: "$THREAD", turnId: "$TURN", item: command } } },
+    request("execute", "tool-1"),
+    // Its end comes only after the bound: a result in a later step would have no call there.
+    { notify: { method: "item/completed", params: { threadId: "$THREAD", turnId: "$TURN", item: { ...command, status: "completed", exitCode: 0, aggregatedOutput: "" } } } },
+    delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    stepUsageWaitMs: 0, nativeStepWaitMs: 200,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tools")
+    const first = await drain((await model.doStream(initial)).stream)
+    // The native call gets a failed result in the same step: never a call without its result.
+    expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId, part.isError]))
+      .toEqual([["tool-call", "cmd-1", undefined], ["tool-call", "tool-1", undefined], ["tool-result", "cmd-1", true]])
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+    const rest = await drain((await model.doStream(resume(initial, "tool-1", "relayed output"))).stream)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+    expect(rest.some((part) => part.type === "tool-result")).toBe(false)
+    expect((await fixture.log()).filter((message) => message.result?.contentItems).map((message) => message.result))
+      .toEqual([{ success: true, contentItems: [{ type: "inputText", text: "relayed output" }] }])
+  } finally {
     await bridge.dispose()
     await fixture.dispose()
   }

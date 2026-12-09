@@ -24,6 +24,7 @@ const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
 /** Compacting a long thread can take minutes. */
 const COMPACTION_TIMEOUT_MS = 10 * 60_000
+const NATIVE_TOOL_LOST = "Codex didn't report the end of this tool in time, so its result isn't shown here. It may still be running in Codex."
 /** How long Codex has to confirm it stopped a compaction past its deadline. */
 const COMPACTION_STOP_MS = 30_000
 const COMPACTION_HELD = "Codex didn't stop a compaction of this chat that ran out of time. The chat can't take messages until " +
@@ -70,6 +71,8 @@ interface BridgeOptions {
   toolTimeoutMs?: number
   /** How long a tool step waits for its model request's usage (tests). */
   stepUsageWaitMs?: number
+  /** How long a step with OpenCode tool calls waits for its native tools' results (tests). */
+  nativeStepWaitMs?: number
   /** How long Codex has to confirm it stopped a compaction past its deadline (tests). */
   compactionStopMs?: number
   /** How long a steer waits for native tools to settle before the step ends for it (tests). */
@@ -121,6 +124,8 @@ interface Run {
   /** When a step that showed OpenCode tool calls may end at the latest for want of its usage. */
   toolStepEnd?: number
   toolStepTimer?: ReturnType<typeof setTimeout>
+  /** When a step that showed OpenCode tool calls stops waiting for its native tools. */
+  toolStepLimit?: number
   /** Gives up a hand-over that waits too long for native tools (see handOver). */
   handOverTimer?: ReturnType<typeof setTimeout>
   /** Steered inbox messages not yet seen in a request; true once a step was ended again for one. */
@@ -498,6 +503,7 @@ export class CodexBridge {
   private clearStepWaits(run: Run) {
     clearTimeout(run.toolStepTimer)
     run.toolStepEnd = undefined
+    run.toolStepLimit = undefined
     clearTimeout(run.handOverTimer)
     run.handOverDue = false
   }
@@ -850,7 +856,17 @@ export class CodexBridge {
   private endToolStep(run: Run) {
     clearTimeout(run.toolStepTimer)
     if (run.toolStepEnd === undefined || !run.step || run.finishing || run.interrupted) return
-    if (run.translator?.hasOpenTools()) return
+    if (run.translator?.hasOpenTools()) {
+      // Bounded: a native tool whose end Codex never reports gets a failed result in this step (a
+      // later one is dropped), so the step still ends and its OpenCode results reach Codex.
+      const left = (run.toolStepLimit ??= Date.now() + (this.options.nativeStepWaitMs ?? TOOL_TIMEOUT_MS)) - Date.now()
+      if (left > 0) {
+        run.toolStepTimer = setTimeout(() => this.endToolStep(run), left)
+        run.toolStepTimer.unref?.()
+        return
+      }
+      for (const part of run.translator.failOpenTools(NATIVE_TOOL_LOST)) this.emit(run, part)
+    }
     const wait = run.toolStepEnd - Date.now()
     if (!run.usageFresh && wait > 0) {
       run.toolStepTimer = setTimeout(() => this.endToolStep(run), wait)
