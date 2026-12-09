@@ -584,6 +584,15 @@ export class CodexBridge {
     run.usageFresh = false
     run.detached = true
     this.continuations.set(run.key, run)
+    // OpenCode ends its run after a step without tool calls unless it has a message to deliver:
+    // a turn no request comes back for is stopped (OpenCode's own end of the run stops it sooner).
+    clearTimeout(run.continuationTimer)
+    run.continuationTimer = setTimeout(() => {
+      if (this.continuations.get(run.key) !== run || run.step) return
+      this.clearContinuation(run)
+      this.interrupt(run)
+    }, this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
+    run.continuationTimer.unref?.()
     this.closeStep(run)
   }
 
@@ -1463,6 +1472,7 @@ export class CodexBridge {
         else if (run.step) this.closeStep(run)
       }
       if (this.continuations.get(run.key) === run) {
+        clearTimeout(run.continuationTimer)
         run.continuationTimer = setTimeout(() => this.clearContinuation(run), this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
         run.continuationTimer.unref?.()
       }

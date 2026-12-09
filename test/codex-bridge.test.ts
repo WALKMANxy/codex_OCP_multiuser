@@ -1150,3 +1150,31 @@ test("a compaction that outlasts its timeout still holds the chat until Codex re
     await fixture.dispose()
   }
 })
+
+test("a step ended for a steer that no request comes back for stops the turn after a bound", async () => {
+  const fixture = await serverFixture({ turns: [
+    [delta("before"), { waitInterrupt: true }, { complete: "interrupted" }],
+    [delta("next turn"), { complete: "completed" }],
+  ] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), toolTimeoutMs: 200,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    while ((await reader.read()).value?.type !== "text-delta") {}
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (!(await reader.read()).done) {}
+    // OpenCode treats the step as the end of its run and sends nothing more.
+    const started = Date.now()
+    while (!(await fixture.log()).some((message) => message.method === "turn/interrupt")) {
+      if (Date.now() - started > 3_000) throw new Error("the detached turn was never stopped")
+      await sleep(20)
+    }
+    const next = await drain((await model.doStream(call("new request", "u2"))).stream)
+    expect(next.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["next turn"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
