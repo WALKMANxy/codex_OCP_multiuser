@@ -260,7 +260,7 @@ test("a failed first turn leaves the thread to be named by the retry", async () 
 test("an admitted follow-up steers the active turn and is not resubmitted", async () => {
   const fixture = await serverFixture({
     turns: [[delta("partial"), { sleep: 200 }, { complete: "completed" }]],
-    steers: [[delta(" follow-up")]],
+    steers: [[{ sleep: 100 }, delta(" follow-up")]],
   })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
@@ -270,9 +270,16 @@ test("an admitted follow-up steers the active turn and is not resubmitted", asyn
     const first = drain((await model.doStream(call("start", "u1"))).stream)
     expect(await bridge.steerSession("chat", "u2", "continue")).toBe(true)
     // The step ends for the steered message; OpenCode's request for it continues the same turn.
-    const steps = [...await first, ...await drain((await model.doStream(call("continue", "u2"))).stream)]
-    expect(steps.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["partial", " follow-up"])
-    expect(steps.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    // (Codex answers it after the step ended: that output belongs to the next step.)
+    const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+    const firstStep = await first
+    expect(texts(firstStep)).toEqual(["partial"])
+    expect(firstStep.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
+    const next = call("continue", "u2")
+    next.prompt.splice(-1, 0, { role: "assistant", content: [{ type: "text", text: "partial" }] })
+    const secondStep = await drain((await model.doStream(next)).stream)
+    expect(texts(secondStep)).toEqual([" follow-up"])
+    expect(secondStep.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "completed" } })
     const log = await fixture.log()
     expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
     expect(log.find((message) => message.method === "turn/steer")?.params).toMatchObject({

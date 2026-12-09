@@ -408,6 +408,8 @@ describe("a tool step reports its own model request's usage as the context size"
   }
 })
 
+// Regression guard (passes on dev too): with no step open there is nothing to hand over, and the
+// message must not be sent twice when it arrives after the tool result.
 test("a message steered while the turn waits for a tool result arrives with the result and isn't steered twice", async () => {
   const fixture = await serverFixture({ turns: [[request(), delta("after"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
