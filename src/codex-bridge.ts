@@ -1884,7 +1884,7 @@ export class CodexBridge {
     } finally {
       run.compaction = undefined
     }
-    run.stored = { ...run.stored, compactedCheckpoint: checkpoint }
+    run.stored = { ...run.stored, compactionAttemptedFor: checkpoint }
     await this.threads.set(run.profile.id, run.sessionId, run.stored)
   }
 

@@ -115,7 +115,7 @@ export function checkpointToCompact(prompt: readonly HistoryMessage[], history: 
   const applied = prompt.findLast((message) => message.role === "checkpoint")
   const made = history.findLast((message) => message.role === "checkpoint")
   if (!applied || !made?.id || !stored?.threadId || made.text.trim() !== applied.text.trim()) return
-  if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactedCheckpoint) return
+  if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactionAttemptedFor) return
   return made.id
 }
 
