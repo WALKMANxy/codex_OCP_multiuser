@@ -43,7 +43,7 @@ function localStatus(text: unknown) {
   return text === "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread."
 }
 
-function checkpointSummary(text: string): string | undefined {
+export function checkpointSummary(text: string): string | undefined {
   if (!text.startsWith("<conversation-checkpoint>") || !text.endsWith("</conversation-checkpoint>") ||
       !text.includes("The following is a summary and serialized record of earlier conversation.")) return
   return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() || undefined

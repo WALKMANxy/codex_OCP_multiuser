@@ -946,12 +946,19 @@ describe("a message steered into a running turn is shown in place, and its reque
     }
   }
   // OpenCode's next request after the step ends: the steered message is its last user message.
+  // As OpenCode sends it: every user message carries its ID (inbox-1, inbox-2, ... for the steered).
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
   const delivered = (id: string, ...steered: string[]): LanguageModelV3CallOptions => {
     const base = call("start", "u1")
     return {
       ...base,
       headers: { ...base.headers, "x-opencode-user-message-id": id },
-      prompt: [...base.prompt, ...steered.map((text) => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))],
+      prompt: [
+        ...base.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+        ...steered.map((text, index) => user(text, `inbox-${index + 1}`)),
+      ],
     }
   }
   const setup = async (scenario: unknown) => {
@@ -1080,6 +1087,37 @@ test("a steer during a native command ends the step only after the command's res
     const rest = await drain((await model.doStream(followUp)).stream)
     expect(rest.some((part) => part.type === "tool-result")).toBe(false)
     expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a message delivered with a steered one, but not steered itself (it has an attachment), still reaches Codex", async () => {
+  const fixture = await serverFixture({ turns: [[delta("before"), { sleep: 300 }, delta("after"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    while ((await reader.read()).value?.type !== "text-delta") {}
+    // Only the text-only steer goes through the inbox hook; OpenCode delivers both at the boundary.
+    expect(await bridge.steerSession("chat", "inbox-1", "plain")).toBe(true)
+    while (!(await reader.read()).done) {}
+    const followUp = call("start", "u1")
+    followUp.headers = { ...followUp.headers, "x-opencode-user-message-id": "inbox-2" }
+    followUp.prompt = [
+      ...followUp.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+      user("plain", "inbox-1"), user("with attachment", "inbox-2"),
+    ]
+    const rest = await drain((await model.doStream(followUp)).stream)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+    const steers = (await fixture.log()).filter((message) => message.method === "turn/steer").map((message) => message.params)
+    expect(steers.map((params) => [params.clientUserMessageId, params.input[0].text])).toEqual([["inbox-1", "plain"], ["inbox-2", "with attachment"]])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

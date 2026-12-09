@@ -49,7 +49,13 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     const title = { model: { providerID: profileId }, messages }
     registrations.get("title")(title)
     expect(title).toMatchObject({ result: "Write a short title" })
-    registrations.get("context")({ model: { providerID: profileId }, sessionID, messages })
+    const contextInput = {
+      model: { providerID: profileId }, sessionID,
+      messages: [{ role: "user", id: "earlier", content: [{ type: "text", text: "Earlier" }] }, { role: "assistant", content: [] }, ...messages],
+    }
+    registrations.get("context")(contextInput)
+    // Every user message carries its ID, not just the latest.
+    expect(contextInput.messages.map((message: any) => message.providerMetadata?.codexMultiuser?.messageId)).toEqual(["earlier", undefined, "message"])
     const headers = {}
     registrations.get("model.request")({ model: { providerID: profileId, variant: "ultra" }, sessionID, agent: "build", kind: "primary", headers })
     const binding = { model: { package: provid[0].info.package, providerID: profileId, modelID: "gpt-test" } }

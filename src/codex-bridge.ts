@@ -7,7 +7,7 @@ import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
-import { buildHandoff, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
+import { buildHandoff, checkpointSummary, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
@@ -590,13 +590,18 @@ export class CodexBridge {
   private followingInput(
     run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
+    const ids = following.map((message, index) => latestInput({
+      ...options,
+      headers: index === following.length - 1 ? options.headers : undefined,
+      prompt: [message],
+    }).id)
+    // The turn's own message and anything before it are old; steered messages Codex already has.
+    const own = run.userMessageId ? ids.lastIndexOf(run.userMessageId) : -1
     return following.flatMap((message, index) => {
-      const { id } = latestInput({
-        ...options,
-        headers: index === following.length - 1 ? options.headers : undefined,
-        prompt: [message],
-      })
-      if (!message.content.length || (id && (run.userMessageId === id || this.steeredMessages.get(run.key)?.has(id)))) return []
+      const id = ids[index]
+      if (index <= own || !message.content.length || (id && this.steeredMessages.get(run.key)?.has(id))) return []
+      const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").trim()
+      if (checkpointSummary(text)) return []
       return [{ message, id }]
     })
   }

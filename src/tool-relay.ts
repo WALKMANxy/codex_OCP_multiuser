@@ -66,18 +66,24 @@ export function availableTools(options: LanguageModelV3CallOptions): Set<string>
 
 export function resultFromPrompt(prompt: LanguageModelV3Prompt, expected: ReadonlySet<string>) {
   const results = new Map<string, LanguageModelV3ToolResultOutput>()
-  let latest = -1
-  for (let index = prompt.length - 1; index >= 0; index--) {
+  for (let index = prompt.length - 1; index >= 0 && results.size < expected.size; index--) {
     const message = prompt[index]
     if (message.role !== "tool" && message.role !== "assistant") continue
     for (const part of message.content) {
       if (part.type !== "tool-result" || !expected.has(part.toolCallId) || results.has(part.toolCallId)) continue
-      latest = Math.max(latest, index)
       results.set(part.toolCallId, part.output)
     }
-    if (results.size === expected.size) break
   }
-  return { results, following: latest < 0 ? [] : prompt.slice(latest + 1).filter((message) => message.role === "user") }
+  return { results, following: trailingUserMessages(prompt) }
+}
+
+/**
+ * The user messages after the model's last output: what OpenCode delivered since, whether or not
+ * tool results are there too (a compaction may have dropped them, a steer step has none).
+ */
+export function trailingUserMessages(prompt: LanguageModelV3Prompt) {
+  const last = prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+  return prompt.slice(last + 1).filter((message) => message.role === "user")
 }
 
 export const TOOL_RESULT_LOST = "OpenCode compacted the conversation and this tool's result could not be recovered. Run the tool again if you still need it."

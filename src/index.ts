@@ -231,14 +231,13 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     registrations.push(await ctx.session.hook("context", (input) => {
       if (!available(input.model.providerID)) return
       const user = input.messages.findLast((message) => message.role === "user")
-      if (user?.id) {
-        latestUser.set(input.sessionID, user.id)
-        const index = input.messages.lastIndexOf(user)
-        input.messages[index] = {
-          ...user,
-          providerMetadata: { ...user.providerMetadata, codexMultiuser: { messageId: user.id } },
-        }
-      } else latestUser.delete(input.sessionID)
+      if (user?.id) latestUser.set(input.sessionID, user.id)
+      else latestUser.delete(input.sessionID)
+      // Every user message carries its ID, so a request's newly delivered messages can be told
+      // apart from ones Codex already has.
+      input.messages = input.messages.map((message) => message.role === "user" && message.id ? {
+        ...message, providerMetadata: { ...message.providerMetadata, codexMultiuser: { messageId: message.id } },
+      } : message)
       input.system = []
       input.tools = Object.fromEntries(Object.entries(input.tools ?? {}).filter(([name]) => isRelayedTool(name)))
     }))

@@ -454,3 +454,29 @@ test("an OpenCode tool call waits for a native command running in parallel to se
     await fixture.dispose()
   }
 })
+
+test("a message delivered after a compaction dropped the tool results still reaches Codex", async () => {
+  const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tool")
+    await drain((await model.doStream(initial)).stream)
+    const next: LanguageModelV3CallOptions = {
+      ...initial,
+      headers: { ...initial.headers, "x-opencode-user-message-id": "u2" },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "<conversation-checkpoint>The following is a summary and serialized record of earlier conversation.<summary>s</summary></conversation-checkpoint>" }] },
+        { role: "user", content: [{ type: "text", text: "and then this" }], providerOptions: { codexMultiuser: { messageId: "u2" } } },
+      ],
+    }
+    await drain((await model.doStream(next)).stream)
+    const steers = (await fixture.log()).filter((message) => message.method === "turn/steer").map((message) => message.params)
+    expect(steers.map((params) => [params.clientUserMessageId, params.input.map((part: any) => part.text)])).toEqual([["u2", ["and then this"]]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
