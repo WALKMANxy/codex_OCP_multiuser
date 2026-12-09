@@ -558,7 +558,8 @@ test("a step whose native tool never reports its end still ends after a bound, a
   ]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0, nativeStepWaitMs: 200,
+    // Production ratios: the step gives up on the native tool well before the OpenCode tool times out.
+    stepUsageWaitMs: 0, toolTimeoutMs: 1_000,
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")

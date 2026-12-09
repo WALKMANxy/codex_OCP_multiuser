@@ -74,8 +74,6 @@ interface BridgeOptions {
   toolTimeoutMs?: number
   /** How long a tool step waits for its model request's usage (tests). */
   stepUsageWaitMs?: number
-  /** How long a step with OpenCode tool calls waits for its native tools' results (tests). */
-  nativeStepWaitMs?: number
   /** How long Codex has to confirm it stopped a compaction past its deadline (tests). */
   compactionStopMs?: number
   /** How long a steer waits for native tools to settle before the step ends for it (tests). */
@@ -869,8 +867,10 @@ export class CodexBridge {
     if (run.toolStepEnd === undefined || !run.step || run.finishing || run.interrupted) return
     if (run.translator?.hasOpenTools()) {
       // Bounded: a native tool whose end Codex never reports gets a failed result in this step (a
-      // later one is dropped), so the step still ends and its OpenCode results reach Codex.
-      const left = (run.toolStepLimit ??= Date.now() + (this.options.nativeStepWaitMs ?? TOOL_TIMEOUT_MS)) - Date.now()
+      // later one is dropped), so the step still ends and its OpenCode results reach Codex. Half the
+      // tool timeout, counted from when the calls showed: their own timeout (from when Codex asked)
+      // leaves OpenCode the other half to run them and send the next request.
+      const left = (run.toolStepLimit ??= Date.now() + (this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS) / 2) - Date.now()
       if (left > 0) {
         run.toolStepTimer = setTimeout(() => this.endToolStep(run), left)
         run.toolStepTimer.unref?.()
