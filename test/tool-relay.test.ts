@@ -226,6 +226,33 @@ test("a message delivered as the turn ends is started as a follow-up, even when 
   }
 })
 
+test("a message delivered at a tool step reaches Codex though OpenCode's last-step reminder follows it", async () => {
+  const fixture = await serverFixture({ turns: [[request(), { sleep: 100 }, delta("done"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+  })
+  const tag = (id: string) => ({ codexMultiuser: { messageId: id } })
+  try {
+    const initial = call("u1", "use tool")
+    initial.prompt = [{ ...initial.prompt[0], providerOptions: tag("u1") } as typeof initial.prompt[number]]
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(initial)).stream)
+    const next = resume(initial, "tool-1")
+    next.headers = { ...next.headers, "x-opencode-user-message-id": "u2" }
+    next.prompt.push(
+      { role: "user", content: [{ type: "text", text: "also this" }], providerOptions: tag("u2") },
+      // OpenCode's reminder on a run's last step comes after everything else (llm.ts).
+      { role: "assistant", content: [{ type: "text", text: "CRITICAL - MAXIMUM STEPS REACHED" }] },
+    )
+    await drain((await model.doStream(next)).stream)
+    const steers = (await fixture.log()).filter((message) => message.method === "turn/steer")
+    expect(steers.map((message) => [message.params.clientUserMessageId, message.params.input])).toEqual([["u2", [{ type: "text", text: "also this", text_elements: [] }]]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("MCP forms translate labels, multiselect and primitive values back into typed answers", () => {
   const plan = mcpQuestions({
     type: "object", required: ["choice", "many", "count", "enabled"],

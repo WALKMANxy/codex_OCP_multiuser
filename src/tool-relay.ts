@@ -74,16 +74,7 @@ export function resultFromPrompt(prompt: LanguageModelV3Prompt, expected: Readon
       results.set(part.toolCallId, part.output)
     }
   }
-  return { results, following: trailingUserMessages(prompt) }
-}
-
-/**
- * The user messages after the model's last output: what OpenCode delivered since, whether or not
- * tool results are there too (a compaction may have dropped them, a steer step has none).
- */
-export function trailingUserMessages(prompt: LanguageModelV3Prompt) {
-  const last = prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
-  return prompt.slice(last + 1).filter((message) => message.role === "user")
+  return results
 }
 
 export const TOOL_RESULT_LOST = "OpenCode compacted the conversation and this tool's result was lost. The tool may already have run: check its effects before running it again, above all if it changes anything."

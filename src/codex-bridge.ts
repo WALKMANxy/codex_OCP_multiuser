@@ -115,6 +115,8 @@ interface Run {
   handOverTimer?: ReturnType<typeof setTimeout>
   /** Steered inbox messages not yet seen in a request; true once a step was ended again for one. */
   readonly steerPending: Map<string, boolean>
+  /** IDs of the messages OpenCode delivered for this turn that were handed to Codex (see admit). */
+  readonly admitted: Set<string>
   readonly started: ReturnType<typeof deferred<boolean>>
   readonly done: ReturnType<typeof deferred<void>>
   readonly steered: Map<string, Promise<boolean>>
@@ -437,8 +439,7 @@ export class CodexBridge {
     // While a Codex turn waits for OpenCode tool results, the chat's next request continues it, even
     // when a compaction dropped the results from its prompt (they're then read from the session).
     if (waiting && !waiting.step && waiting.profile.codexHome === profile.codexHome && kind !== "title" && kind !== "compaction") {
-      const { results, following } = resultFromPrompt(options.prompt, waiting.deliveredTools)
-      return this.continueToolStep(waiting, options, results, following)
+      return this.continueToolStep(waiting, options, resultFromPrompt(options.prompt, waiting.deliveredTools))
     }
     let step: Step
     const stream = new ReadableStream<Part>({
@@ -457,7 +458,7 @@ export class CodexBridge {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
       early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
-      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(),
+      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
   }
@@ -500,7 +501,6 @@ export class CodexBridge {
 
   private continueToolStep(
     run: Run, options: LanguageModelV3CallOptions, results: Map<string, LanguageModelV3ToolResultOutput>,
-    following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
     let step: Step
     const stream = new ReadableStream<Part>({
@@ -519,7 +519,8 @@ export class CodexBridge {
             if (id === seen) break
           }
         }
-        const late = run.cleanEnd ? this.followingInput(run, options, following) : []
+        const late = run.cleanEnd ? this.followingInput(run, options) : []
+        for (const { id } of late) if (id) run.admitted.add(id)
         if (late.length) run.followUp = { messages: late.map(({ message }) => message), id: late.at(-1)?.id }
         for (const part of run.buffered.splice(0)) {
           if (!run.followUp || part.type !== "finish") controller.enqueue(part)
@@ -534,7 +535,7 @@ export class CodexBridge {
           return
         }
         if (options.abortSignal?.aborted) this.interrupt(run)
-        void this.returnToolResults(run, options, delivered, results, following).catch((error) => {
+        void this.returnToolResults(run, options, delivered, results).catch((error) => {
           this.options.onBackgroundError?.(error)
           this.emit(run, { type: "error", error })
           this.interrupt(run)
@@ -548,12 +549,11 @@ export class CodexBridge {
   private async returnToolResults(
     run: Run, options: LanguageModelV3CallOptions, delivered: ReadonlySet<string>,
     results: ReadonlyMap<string, LanguageModelV3ToolResultOutput>,
-    following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
     const missing = new Set([...delivered].filter((callId) => !results.has(callId)))
     const recovered = missing.size && run.sessionId && this.options.history
       ? storedToolResults(await this.options.history(run.sessionId).catch(() => []), missing) : undefined
-    await this.admit(run, options, following)
+    await this.admit(run, options)
     for (const [id, call] of run.pendingTools) {
       if (!delivered.has(call.callId)) continue
       // Never left waiting: a result that can't be found is answered as a failure.
@@ -572,11 +572,12 @@ export class CodexBridge {
    * kept as the follow-up turn when it can't take them. The turn's end waits for this (finish), so
    * a turn that ends meanwhile still starts the follow-up instead of losing the messages.
    */
-  private admit(run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[]) {
+  private admit(run: Run, options: LanguageModelV3CallOptions) {
     const admission = (async () => {
       const queued: { input: UserInput[]; id?: string }[] = []
-      for (const { message, id } of this.followingInput(run, options, following)) {
+      for (const { message, id } of this.followingInput(run, options)) {
         if (run.interrupted) return
+        if (id) run.admitted.add(id)
         const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
         if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
       }
@@ -641,21 +642,30 @@ export class CodexBridge {
     this.closeStep(run)
   }
 
-  private followingInput(
-    run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
-  ) {
-    const ids = following.map((message, index) => latestInput({
-      ...options,
-      headers: index === following.length - 1 ? options.headers : undefined,
-      prompt: [message],
-    }).id)
-    // The turn's own message and anything before it are old; steered messages Codex already has.
-    const own = run.userMessageId ? ids.lastIndexOf(run.userMessageId) : -1
-    return following.flatMap((message, index) => {
-      const id = ids[index]
-      if (index <= own || !message.content.length || (id && this.steeredMessages.get(run.key)?.has(id))) return []
+  /**
+   * The user messages OpenCode delivered for this turn that Codex doesn't have yet. Told apart by
+   * their IDs (tagged in the context hook), not by their place: OpenCode can add its own assistant
+   * message after them (the reminder on a run's last step).
+   */
+  private followingInput(run: Run, options: LanguageModelV3CallOptions) {
+    const { prompt } = options
+    const last = prompt.findLastIndex((message) => message.role === "user")
+    const users = prompt.flatMap((message, index) => {
+      if (message.role !== "user") return []
+      const tagged = message.providerOptions?.codexMultiuser?.messageId
+      const id = typeof tagged === "string" ? tagged : index === last ? options.headers?.["x-opencode-user-message-id"] : undefined
       const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").trim()
-      if (checkpointSummary(text)) return []
+      return [{ message, index, id, summary: !!checkpointSummary(text) }]
+    })
+    // The turn's own message and anything before it are old. Without it in the prompt, a checkpoint
+    // replaced it (what is kept after one is newer); otherwise only what follows the model's output.
+    const own = run.userMessageId ? users.findLastIndex(({ id }) => id === run.userMessageId) : -1
+    const output = own < 0 && users.some(({ summary }) => summary) ? -1
+      : prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+    const steered = this.steeredMessages.get(run.key)
+    return users.flatMap(({ message, index, id, summary }, position) => {
+      if (position <= own || summary || !message.content.length) return []
+      if (id ? run.admitted.has(id) || steered?.has(id) || (own < 0 && index < output) : index < output) return []
       return [{ message, id }]
     })
   }
