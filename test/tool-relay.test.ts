@@ -365,27 +365,41 @@ describe("a tool step reports its own model request's usage as the context size"
     tokenUsage: { last: { inputTokens, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 }, modelContextWindow: null },
   })
   const compaction = (method: string) => event(method, { item: { type: "contextCompaction", id: "cc" } })
-  const cases: [string, unknown[]][] = [
+  const tool = request("execute", "tool-1", true)
+  const cases: [string, unknown[], number | undefined][] = [
     // Codex sends the request's usage just after the tool call.
-    ["usage that arrives after the tool call", [request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+    ["usage that arrives after the tool call", [tool, { sleep: 80 }, usage(300)], 300],
     // An earlier request in the same step (a native command, say) isn't the tool call's request.
     ["usage after an earlier request in the step", [
       usage(100), event("item/started", { item: { type: "dynamicToolCall", id: "tool-1", namespace: "opencode", tool: "execute" } }),
-      request("execute", "tool-1", true), { sleep: 80 }, usage(300),
-    ]],
-    // The compaction's own request measures the old context, during or right after the compaction.
-    ["a compaction's usage during it", [compaction("item/started"), usage(26_467), compaction("item/completed"), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
-    ["a compaction's usage right after it", [compaction("item/started"), compaction("item/completed"), usage(26_467), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+      tool, { sleep: 80 }, usage(300),
+    ], 300],
+    // ... and when the step's own usage never comes, the earlier one isn't reported as the step's.
+    ["no usage of the step's own", [
+      usage(100), event("item/started", { item: { type: "dynamicToolCall", id: "tool-1", namespace: "opencode", tool: "execute" } }), tool,
+    ], undefined],
+    // Codex 0.174 reports the compaction request's usage (the old context), then a recomputed snapshot
+    // with no input tokens, both before the compaction item completes.
+    ["a compaction's usage and recomputed snapshot", [
+      compaction("item/started"), usage(26_467), usage(0), compaction("item/completed"), tool, { sleep: 80 }, usage(300),
+    ], 300],
+    ["a zero-input snapshot after a compaction", [
+      compaction("item/started"), usage(26_467), compaction("item/completed"), usage(0), tool, { sleep: 80 }, usage(300),
+    ], 300],
+    // A skipped compaction completes its item without reporting any usage of its own.
+    ["a compaction that reports no usage", [compaction("item/started"), compaction("item/completed"), tool, { sleep: 80 }, usage(300)], 300],
   ]
-  for (const [name, steps] of cases) {
+  for (const [name, steps, total] of cases) {
     test(name, async () => {
       const fixture = await serverFixture({ turns: [[...steps, { waitInterrupt: true }, { complete: "interrupted" }]] })
       const bridge = new CodexBridge(fixture.manager, {
         cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+        stepUsageWaitMs: 300,
       })
       try {
         const first = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tool"))).stream)
-        expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" }, usage: { inputTokens: { total: 300 } } })
+        expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+        expect((first.at(-1) as any).usage.inputTokens.total).toBe(total)
       } finally {
         await bridge.dispose()
         await fixture.dispose()

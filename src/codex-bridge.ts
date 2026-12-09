@@ -144,8 +144,8 @@ interface Run {
   reasoningTokens?: number
   /** `usage` came from a model request since the last tool step ended. */
   usageFresh?: boolean
-  /** A compaction started: its own request's usage (the old context size) is still to come. */
-  compactionUsage?: boolean
+  /** Codex is compacting: usage reported meanwhile is the compaction's, not the context size. */
+  compacting?: boolean
   finishing?: boolean
   /** Codex already reported this turn's failure through an `error` notification. */
   errorReported?: boolean
@@ -576,7 +576,7 @@ export class CodexBridge {
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
       type: "finish", finishReason: { unified: "tool-calls", raw: "steer" },
-      usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+      usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
     })
     run.usage = undefined
     run.outputTokens = undefined
@@ -735,7 +735,6 @@ export class CodexBridge {
       // The step reports its own model request's usage, which Codex can send just after the call.
       const now = Date.now()
       if (!run.usageFresh && now < (usageDeadline ??= now + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS))) return this.scheduleToolFlush(run, usageDeadline)
-      run.usageFresh = false
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       for (const call of toEmit) {
         call.emitted = true
@@ -748,11 +747,12 @@ export class CodexBridge {
       }
       this.emit(run, {
         type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
-        usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+        usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
       })
       run.usage = undefined
       run.outputTokens = undefined
       run.reasoningTokens = undefined
+      run.usageFresh = false
       this.continuations.set(run.key, run)
       this.closeStep(run)
     }, 20)
@@ -1235,9 +1235,9 @@ export class CodexBridge {
       if (usage?.last) {
         run.outputTokens = (run.outputTokens ?? 0) + usage.last.outputTokens
         run.reasoningTokens = (run.reasoningTokens ?? 0) + usage.last.reasoningOutputTokens
-        // A compaction's own request measures the old context, not the context from now on.
-        if (run.compactionUsage) run.compactionUsage = false
-        else {
+        // Only a model request's usage is the context size: not a compaction's own request (the old
+        // context) nor Codex's recomputed snapshot, which has no input tokens.
+        if (!run.compacting && usage.last.inputTokens > 0) {
           run.usage = usage.last
           run.usageFresh = true
         }
@@ -1249,10 +1249,11 @@ export class CodexBridge {
       // Its model request's usage comes after it: earlier usage isn't this tool step's.
       if (method === "item/started") run.usageFresh = false
     } else {
-      if (method === "item/started" && params.item?.type === "contextCompaction") {
-        // The context size is unknown until the next model request reports it.
-        run.compactionUsage = true
+      if (params.item?.type === "contextCompaction") {
+        // The context size is unknown until the next model request after it reports it.
+        run.compacting = method === "item/started"
         run.usage = undefined
+        run.usageFresh = false
       }
       for (const part of run.translator?.handle(method, params) ?? []) {
         if (part.type === "error") run.errorReported = true
