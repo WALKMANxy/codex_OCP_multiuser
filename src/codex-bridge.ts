@@ -31,8 +31,6 @@ const COMPACTION_NOT_SENT = "The compaction was stopped before it started."
 const COMPACTION_HELD = "Codex didn't stop a compaction of this chat's Codex thread that ran out of time, so the thread can't " +
   "take messages until it ends. Reset the chat to go on in a new thread."
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
-/** How long a tool step waits for its model request's usage, which can arrive just after the call. */
-const STEP_USAGE_WAIT_MS = 1_000
 /** How long a continuation reads OpenCode's session for tool results its request lacks. */
 const HISTORY_READ_MS = 5_000
 /** How long a steered message waits for the step's native tools before its hand-over is dropped. */
@@ -72,8 +70,6 @@ interface BridgeOptions {
   /** Running subagents of a chat changed (throttled; an empty list once nothing runs). */
   onActivity?(profileId: string, sessionId: string, items: readonly SubagentActivity[]): void
   toolTimeoutMs?: number
-  /** How long a tool step waits for its model request's usage (tests). */
-  stepUsageWaitMs?: number
   /** How long a continuation reads OpenCode's session for tool results its request lacks (tests). */
   historyReadMs?: number
   /** How long Codex has to confirm it stopped a compaction past its deadline (tests). */
@@ -126,8 +122,8 @@ interface Run {
   detached?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
   handOverDue?: boolean
-  /** When a step that showed OpenCode tool calls may end at the latest for want of its usage. */
-  toolStepEnd?: number
+  /** The step showed OpenCode tool calls: it ends once its native tools settle (see endToolStep). */
+  toolStepDue?: boolean
   toolStepTimer?: ReturnType<typeof setTimeout>
   /** When a step that showed OpenCode tool calls stops waiting for its native tools (see scheduleToolFlush). */
   toolStepLimit?: number
@@ -175,7 +171,11 @@ interface Run {
   usage?: ThreadTokenUsage["last"]
   outputTokens?: number
   reasoningTokens?: number
-  /** `usage` came from a model request since the last tool step ended. */
+  /**
+   * `usage` wasn't reported by a step yet. A request that calls an OpenCode tool reports its usage
+   * only once the tool's result is back, so in OpenCode's next step: each step reports the newest
+   * usage it hasn't, and the turn's last step its own request's.
+   */
   usageFresh?: boolean
   /** Codex is compacting: usage reported meanwhile is the compaction's, not the context size. */
   compacting?: boolean
@@ -511,7 +511,7 @@ export class CodexBridge {
 
   private clearStepWaits(run: Run) {
     clearTimeout(run.toolStepTimer)
-    run.toolStepEnd = undefined
+    run.toolStepDue = undefined
     run.toolStepLimit = undefined
     clearTimeout(run.handOverTimer)
     run.handOverDue = false
@@ -858,7 +858,7 @@ export class CodexBridge {
         this.emit(run, { type: "tool-input-end", id: call.callId })
         this.emit(run, { type: "tool-call", toolCallId: call.callId, toolName: call.toolName, input })
       }
-      run.toolStepEnd ??= Date.now() + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS)
+      run.toolStepDue = true
       this.endToolStep(run)
     }, 20)
     run.toolFlush.unref?.()
@@ -872,7 +872,7 @@ export class CodexBridge {
    */
   private endToolStep(run: Run) {
     clearTimeout(run.toolStepTimer)
-    if (run.toolStepEnd === undefined || !run.step || run.finishing || run.interrupted) return
+    if (!run.toolStepDue || !run.step || run.finishing || run.interrupted) return
     if (run.translator?.hasOpenTools()) {
       // Bounded: a native tool whose end Codex never reports gets a failed result in this step (a
       // later one is dropped), so the step still ends and its OpenCode results reach Codex before
@@ -885,14 +885,9 @@ export class CodexBridge {
       }
       for (const part of run.translator.failOpenTools(NATIVE_TOOL_LOST)) this.emit(run, part)
     }
-    // The usage wait ends by the same deadline: without usage, the step ends then with none.
-    const wait = Math.min(run.toolStepEnd, run.toolStepLimit ?? Infinity) - Date.now()
-    if (!run.usageFresh && wait > 0) {
-      run.toolStepTimer = setTimeout(() => this.endToolStep(run), wait)
-      run.toolStepTimer.unref?.()
-      return
-    }
-    run.toolStepEnd = undefined
+    // No wait for this step's own request's usage: Codex sends it only after the tool result,
+    // which comes with OpenCode's next request.
+    run.toolStepDue = undefined
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
       type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
@@ -1395,8 +1390,7 @@ export class CodexBridge {
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
     } else if (params.item?.type === "dynamicToolCall" && params.item.namespace === TOOL_NAMESPACE) {
-      // Its model request's usage comes after it: earlier usage isn't this tool step's.
-      if (method === "item/started") run.usageFresh = false
+      // Shown as OpenCode tool calls by the bridge itself (see scheduleToolFlush).
     } else {
       if (params.item?.type === "contextCompaction") {
         // The context size is unknown until the next model request after it reports it.
@@ -1410,7 +1404,7 @@ export class CodexBridge {
       }
       if (run.handOverDue && !run.translator?.hasOpenTools()) this.handOver(run)
     }
-    if (run.toolStepEnd !== undefined) this.endToolStep(run)
+    if (run.toolStepDue) this.endToolStep(run)
   }
 
   private approve(run: Run, id: RequestId, method: ApprovalMethod, raw: unknown): void {

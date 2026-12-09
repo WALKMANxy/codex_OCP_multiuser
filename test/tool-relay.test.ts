@@ -150,7 +150,7 @@ test("a tool timeout settles the server request; a late continuation receives bu
   const fixture = await serverFixture({ turns: [[request(), delta("after timeout"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    toolTimeoutMs: 120, stepUsageWaitMs: 0,
+    toolTimeoutMs: 120,
   })
   const ended = Promise.withResolvers<void>()
   fixture.manager.subscribe({
@@ -416,47 +416,61 @@ describe("a compaction that drops the tool results from the next prompt never le
   }
 })
 
-describe("a tool step reports its own model request's usage as the context size", () => {
+describe("tool steps report the usage Codex sends once their call's result is back", () => {
   const event = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } } })
-  const usage = (inputTokens: number) => event("thread/tokenUsage/updated", {
-    tokenUsage: { last: { inputTokens, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 }, modelContextWindow: null },
+  const usage = (inputTokens: number, outputTokens = 1) => event("thread/tokenUsage/updated", {
+    tokenUsage: { last: { inputTokens, cachedInputTokens: 0, outputTokens, reasoningOutputTokens: 0 }, modelContextWindow: null },
   })
+  const dynamic = (id: string) => event("item/started", { item: { type: "dynamicToolCall", id, namespace: "opencode", tool: "execute" } })
   const compaction = (method: string) => event(method, { item: { type: "contextCompaction", id: "cc" } })
-  const tool = request("execute", "tool-1", true)
+  const total = (parts: LanguageModelV3StreamPart[]) => (parts.at(-1) as any).usage.inputTokens.total
+
+  // What codex-cli 0.174 does: the request that calls a tool reports its usage only after the
+  // tool's result is back, which is in OpenCode's next step. Each step reports the newest usage
+  // not reported yet; the last step has its own request's.
+  test("each tool step reports the usage that came in during it, and the last step its own", async () => {
+    const fixture = await serverFixture({ turns: [[
+      dynamic("tool-1"), request("execute", "tool-1"), usage(21_901, 43),
+      dynamic("tool-2"), request("execute", "tool-2"), usage(21_974, 24),
+      delta("done"), usage(22_028, 5), { complete: "completed" },
+    ]] })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const initial = call("u1", "use tools")
+      const first = await drain((await model.doStream(initial)).stream)
+      const secondOptions = resume(initial, "tool-1")
+      const second = await drain((await model.doStream(secondOptions)).stream)
+      const third = await drain((await model.doStream(resume(secondOptions, "tool-2"))).stream)
+      expect([first, second, third].map((parts) => parts.at(-1)?.type === "finish" && (parts.at(-1) as any).finishReason.unified))
+        .toEqual(["tool-calls", "tool-calls", "stop"])
+      expect([first, second, third].map(total)).toEqual([undefined, 21_901, 22_028])
+      // Every request's output is counted once.
+      expect([first, second, third].map((parts) => (parts.at(-1) as any).usage.outputTokens.total)).toEqual([undefined, 43, 29])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  // A compaction's own usage (the old context) and its zero-input snapshot are never a step's.
   const cases: [string, unknown[], number | undefined][] = [
-    // Codex sends the request's usage just after the tool call.
-    ["usage that arrives after the tool call", [tool, { sleep: 80 }, usage(300)], 300],
-    // An earlier request in the same step (a native command, say) isn't the tool call's request.
-    ["usage after an earlier request in the step", [
-      usage(100), event("item/started", { item: { type: "dynamicToolCall", id: "tool-1", namespace: "opencode", tool: "execute" } }),
-      tool, { sleep: 80 }, usage(300),
-    ], 300],
-    // ... and when the step's own usage never comes, the earlier one isn't reported as the step's.
-    ["no usage of the step's own", [
-      usage(100), event("item/started", { item: { type: "dynamicToolCall", id: "tool-1", namespace: "opencode", tool: "execute" } }), tool,
-    ], undefined],
-    // Codex 0.174 reports the compaction request's usage (the old context), then a recomputed snapshot
-    // with no input tokens, both before the compaction item completes.
-    ["a compaction's usage and recomputed snapshot", [
-      compaction("item/started"), usage(26_467), usage(0), compaction("item/completed"), tool, { sleep: 80 }, usage(300),
-    ], 300],
-    ["a zero-input snapshot after a compaction", [
-      compaction("item/started"), usage(26_467), compaction("item/completed"), usage(0), tool, { sleep: 80 }, usage(300),
-    ], 300],
-    // A skipped compaction completes its item without reporting any usage of its own.
-    ["a compaction that reports no usage", [compaction("item/started"), compaction("item/completed"), tool, { sleep: 80 }, usage(300)], 300],
+    ["an earlier request's usage in the step", [usage(100), dynamic("tool-1")], 100],
+    ["a compaction's usage and recomputed snapshot", [compaction("item/started"), usage(26_467), usage(0), compaction("item/completed"), dynamic("tool-1")], undefined],
+    ["a zero-input snapshot after a compaction", [compaction("item/started"), usage(26_467), compaction("item/completed"), usage(0), dynamic("tool-1")], undefined],
   ]
-  for (const [name, steps, total] of cases) {
+  for (const [name, steps, expected] of cases) {
     test(name, async () => {
-      const fixture = await serverFixture({ turns: [[...steps, { waitInterrupt: true }, { complete: "interrupted" }]] })
+      const fixture = await serverFixture({ turns: [[...steps, request("execute", "tool-1", true), { waitInterrupt: true }, { complete: "interrupted" }]] })
       const bridge = new CodexBridge(fixture.manager, {
         cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-        stepUsageWaitMs: 300,
       })
       try {
         const first = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tool"))).stream)
         expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
-        expect((first.at(-1) as any).usage.inputTokens.total).toBe(total)
+        expect(total(first)).toBe(expected)
       } finally {
         await bridge.dispose()
         await fixture.dispose()
@@ -521,7 +535,6 @@ test("an OpenCode tool call reaches OpenCode while a native command runs, and th
   ]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0,
   })
   try {
     const reader = (await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tools"))).stream.getReader()
@@ -559,7 +572,7 @@ test("a step whose native tool never reports its end still ends after a bound, a
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
     // Production ratios: the step gives up on the native tool well before the OpenCode tool times out.
-    stepUsageWaitMs: 0, toolTimeoutMs: 1_000,
+    toolTimeoutMs: 1_000,
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -589,7 +602,7 @@ test("a continuation cancelled while it reads the session for lost results still
   const held = new Promise<unknown[]>((resolve) => { release = () => resolve([]) })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0, history: () => held,
+    history: () => held,
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -615,7 +628,7 @@ test("Stop frees a run whose continuation waits on a session read that never end
   ] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0, history: () => new Promise(() => {}),
+    history: () => new Promise(() => {}),
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -665,7 +678,7 @@ test("a session read for lost results that never ends times out, and Codex gets 
   const fixture = await serverFixture({ turns: [[request("execute", "tool-1"), delta("after"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0, historyReadMs: 300, history: () => new Promise(() => {}),
+    historyReadMs: 300, history: () => new Promise(() => {}),
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
@@ -690,7 +703,7 @@ test("a turn that ends while a continuation reads the session for lost results s
   // The session read (for a result the prompt lacks) outlasts the turn.
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    stepUsageWaitMs: 0, history: async () => { await new Promise((resolve) => setTimeout(resolve, 600)); return [] },
+    history: async () => { await new Promise((resolve) => setTimeout(resolve, 600)); return [] },
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
