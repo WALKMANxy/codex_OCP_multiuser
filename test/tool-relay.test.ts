@@ -147,7 +147,7 @@ test("a tool timeout settles the server request; a late continuation receives bu
   const fixture = await serverFixture({ turns: [[request(), delta("after timeout"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {
     cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
-    toolTimeoutMs: 120,
+    toolTimeoutMs: 120, stepUsageWaitMs: 0,
   })
   const ended = Promise.withResolvers<void>()
   fixture.manager.subscribe({
@@ -347,6 +347,36 @@ describe("a compaction that drops the tool results from the next prompt never le
         const log = await fixture.log()
         expect(log.filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([reply])
         expect(log.filter((message) => message.method === "turn/start" || message.method === "turn/steer")).toHaveLength(1)
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
+  }
+})
+
+describe("a tool step reports its own model request's usage as the context size", () => {
+  const event = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } } })
+  const usage = (inputTokens: number) => event("thread/tokenUsage/updated", {
+    tokenUsage: { last: { inputTokens, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 }, modelContextWindow: null },
+  })
+  const compaction = (method: string) => event(method, { item: { type: "contextCompaction", id: "cc" } })
+  const cases: [string, unknown[]][] = [
+    // Codex sends the request's usage just after the tool call.
+    ["usage that arrives after the tool call", [request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+    // The compaction's own request measures the old context, during or right after the compaction.
+    ["a compaction's usage during it", [compaction("item/started"), usage(26_467), compaction("item/completed"), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+    ["a compaction's usage right after it", [compaction("item/started"), compaction("item/completed"), usage(26_467), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+  ]
+  for (const [name, steps] of cases) {
+    test(name, async () => {
+      const fixture = await serverFixture({ turns: [[...steps, { waitInterrupt: true }, { complete: "interrupted" }]] })
+      const bridge = new CodexBridge(fixture.manager, {
+        cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+      })
+      try {
+        const first = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tool"))).stream)
+        expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" }, usage: { inputTokens: { total: 300 } } })
       } finally {
         await bridge.dispose()
         await fixture.dispose()

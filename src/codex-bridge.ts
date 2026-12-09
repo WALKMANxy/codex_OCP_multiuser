@@ -23,6 +23,8 @@ import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
+/** How long a tool step waits for its model request's usage, which can arrive just after the call. */
+const STEP_USAGE_WAIT_MS = 1_000
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
@@ -54,6 +56,8 @@ interface BridgeOptions {
   /** Running subagents of a chat changed (throttled; an empty list once nothing runs). */
   onActivity?(profileId: string, sessionId: string, items: readonly SubagentActivity[]): void
   toolTimeoutMs?: number
+  /** How long a tool step waits for its model request's usage (tests). */
+  stepUsageWaitMs?: number
   /** How long a request from a not-yet-adopted thread waits (tests). */
   heldRequestMs?: number
   interruptTimeoutMs?: number
@@ -124,6 +128,10 @@ interface Run {
   usage?: ThreadTokenUsage["last"]
   outputTokens?: number
   reasoningTokens?: number
+  /** `usage` came from a model request since the last tool step ended. */
+  usageFresh?: boolean
+  /** A compaction started: its own request's usage (the old context size) is still to come. */
+  compactionUsage?: boolean
   finishing?: boolean
   /** Codex already reported this turn's failure through an `error` notification. */
   errorReported?: boolean
@@ -643,7 +651,7 @@ export class CodexBridge {
     if (call.awaiting && run.sessionId) void this.options.cancelPermission?.(run.sessionId, call.awaiting.approvalId).catch(() => {})
   }
 
-  private scheduleToolFlush(run: Run) {
+  private scheduleToolFlush(run: Run, usageDeadline?: number) {
     if (run.toolFlush || !run.step || run.finishing || run.interrupted || !run.pendingTools.size) return
     run.toolFlush = setTimeout(() => {
       run.toolFlush = undefined
@@ -655,6 +663,10 @@ export class CodexBridge {
         else this.completeTool(run, id, call.cancel(TOOL_UNAVAILABLE))
       }
       if (!toEmit.length) return
+      // The step reports its own model request's usage, which Codex can send just after the call.
+      const now = Date.now()
+      if (!run.usageFresh && now < (usageDeadline ??= now + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS))) return this.scheduleToolFlush(run, usageDeadline)
+      run.usageFresh = false
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       for (const call of toEmit) {
         call.emitted = true
@@ -1146,14 +1158,24 @@ export class CodexBridge {
     if (method === "thread/tokenUsage/updated") {
       const usage = params.tokenUsage as ThreadTokenUsage | undefined
       if (usage?.last) {
-        run.usage = usage.last
         run.outputTokens = (run.outputTokens ?? 0) + usage.last.outputTokens
         run.reasoningTokens = (run.reasoningTokens ?? 0) + usage.last.reasoningOutputTokens
+        // A compaction's own request measures the old context, not the context from now on.
+        if (run.compactionUsage) run.compactionUsage = false
+        else {
+          run.usage = usage.last
+          run.usageFresh = true
+        }
       }
       if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
     } else if (params.item?.type !== "dynamicToolCall" || params.item.namespace !== TOOL_NAMESPACE) {
+      if (method === "item/started" && params.item?.type === "contextCompaction") {
+        // The context size is unknown until the next model request reports it.
+        run.compactionUsage = true
+        run.usage = undefined
+      }
       for (const part of run.translator?.handle(method, params) ?? []) {
         if (part.type === "error") run.errorReported = true
         this.emit(run, part)
