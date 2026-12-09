@@ -172,3 +172,56 @@ test("signing out drops the account's rate limits and announces the empty snapsh
     await fixture.dispose()
   }
 })
+
+test("OpenCode's compaction also compacts the Codex thread when the chat is idle, never over a running turn", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+    turns: [[{ complete: "completed" }], [{ waitInterrupt: true }, { complete: "interrupted" }]],
+  })
+  const registrations = new Map<string, any>()
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const profileId = fixture.profile.id
+    const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
+    registrations.get("language")(binding)
+    const send = (id: string) => (binding as any).language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: id }] }],
+      headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
+    })
+    const compaction = async () => {
+      const input: any = { model: { providerID: profileId }, sessionID: "chat", messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] }
+      await registrations.get("compaction")(input)
+      expect(input.result.summary).toContain("hello")
+    }
+    const compactions = async () => (await fixture.log()).filter((message) => message.method === "thread/compact/start").length
+    for await (const _ of (await send("u1")).stream) {}
+    await compaction()
+    expect(await compactions()).toBe(1)
+
+    const { stream } = await send("u2")
+    const reader = stream.getReader()
+    while ((await fixture.log()).filter((message) => message.method === "turn/start").length < 2) await new Promise((r) => setTimeout(r, 10))
+    await compaction()
+    expect(await compactions()).toBe(1)
+    await reader.cancel()
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})

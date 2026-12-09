@@ -22,6 +22,8 @@ import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
+/** Compacting a long thread can take minutes. */
+const COMPACTION_TIMEOUT_MS = 10 * 60_000
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a tool step waits for its model request's usage, which can arrive just after the call. */
 const STEP_USAGE_WAIT_MS = 1_000
@@ -1531,7 +1533,7 @@ export class CodexBridge {
    * Asks Codex to compact the chat's thread (`thread/compact/start`). A live thread is compacted in
    * place; otherwise it is resumed for the duration of the compaction and unsubscribed afterwards.
    */
-  async compact(profile: ProfileInfo, sessionId: string, timeoutMs = 120_000): Promise<void> {
+  async compact(profile: ProfileInfo, sessionId: string, timeoutMs = COMPACTION_TIMEOUT_MS): Promise<void> {
     const key = this.key(profile.id, sessionId)
     // Same rule as the turn side: a chat runs one thing at a time. Compaction refuses to start
     // over a reply; a turn that arrives during compaction waits for it (see execute).
@@ -1544,6 +1546,19 @@ export class CodexBridge {
     } finally {
       if (this.compacting.get(key) === pending) this.compacting.delete(key)
     }
+  }
+
+  /**
+   * OpenCode compacts the chat: Codex compacts its thread too, but only while the chat is idle, since
+   * `thread/compact/start` interrupts a running turn (Codex's own threshold covers that case). Never
+   * throws; a timeout or failure leaves OpenCode's compaction to go ahead on its own.
+   */
+  async compactIdle(profile: ProfileInfo, sessionId: string): Promise<void> {
+    const key = this.key(profile.id, sessionId)
+    const running = this.compacting.get(key)
+    if (running) return running.catch(() => {})
+    if (this.active.has(key) || this.continuations.has(key)) return
+    await this.compact(profile, sessionId).catch(() => {})
   }
 
   private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number): Promise<void> {

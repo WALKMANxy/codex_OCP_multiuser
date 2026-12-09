@@ -258,7 +258,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       input.result = chatTitle(text)
     }))
     registrations.push(await ctx.session.hook("compaction", async (input) => {
-      if (!available(input.model.providerID) || input.result) return
+      const profile = available(input.model.providerID)
+      if (!profile || input.result) return
+      await bridge.compactIdle(profile, input.sessionID)
       const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
       const coverage = await bridge.compactionCoverage(input.model.providerID, input.sessionID).catch(() => undefined)
       input.result = {
