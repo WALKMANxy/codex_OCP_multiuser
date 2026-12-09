@@ -995,15 +995,15 @@ describe("TurnTranslator", () => {
         startedAtMs: 3,
         item: { type: "contextCompaction", id: "cc-1" },
       })
-      expect((compact[1] as any).delta).toBe("Context compacted\n")
-      // Duplicate on completed suppressed
-      expect(
-        tr.handle("item/completed", {
-          ...base(),
-          completedAtMs: 4,
-          item: { type: "contextCompaction", id: "cc-1" },
-        }),
-      ).toEqual([])
+      // Shown when it starts (a long compaction must not look frozen), then once when it ends.
+      expect((compact[1] as any).delta).toBe("Compacting context…\n")
+      const compacted = () => tr.handle("item/completed", {
+        ...base(),
+        completedAtMs: 4,
+        item: { type: "contextCompaction", id: "cc-1" },
+      })
+      expect((compacted()[1] as any).delta).toBe("Context compacted\n")
+      expect(compacted()).toEqual([])
 
       const reviewIn = tr.handle("item/started", {
         ...base(),

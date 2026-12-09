@@ -901,9 +901,10 @@ export class TurnTranslator {
         return
 
       case "contextCompaction":
+        // Shown as soon as it starts, so a long compaction doesn't look frozen.
         if (!this.seenItemIds.has(id)) {
           this.seenItemIds.add(id)
-          this.queueProgress("Context compacted", out)
+          this.queueProgress("Compacting context…", out)
         }
         return
 
@@ -1182,8 +1183,9 @@ export class TurnTranslator {
         return
 
       case "contextCompaction":
-        if (!this.seenItemIds.has(id)) {
+        if (!this.seenItemIds.has(`${id}:done`)) {
           this.seenItemIds.add(id)
+          this.seenItemIds.add(`${id}:done`)
           this.queueProgress("Context compacted", out)
         }
         return
