@@ -554,8 +554,9 @@ export class CodexBridge {
   }
 
   /**
-   * Codex took a steered message into the running turn: the OpenCode step ends now (with no tool
-   * call), so OpenCode shows the message in place instead of after the reply. OpenCode's next request
+   * Codex took a steered message into the running turn: the OpenCode step ends now (as a plain stop:
+   * OpenCode then delivers its pending inbox), so the message shows in place instead of after the
+   * reply. OpenCode's next request
    * continues this same turn, like a tool continuation; the output waits for it meanwhile. A step
    * about to end for tool calls, or one whose request already has the message, is left alone.
    */
@@ -575,7 +576,7 @@ export class CodexBridge {
     for (const id of run.steerPending.keys()) run.steerPending.set(id, true)
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
-      type: "finish", finishReason: { unified: "tool-calls", raw: "steer" },
+      type: "finish", finishReason: { unified: "stop", raw: "steer" },
       usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
     })
     run.usage = undefined
