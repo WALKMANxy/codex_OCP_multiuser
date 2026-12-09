@@ -364,6 +364,11 @@ describe("a tool step reports its own model request's usage as the context size"
   const cases: [string, unknown[]][] = [
     // Codex sends the request's usage just after the tool call.
     ["usage that arrives after the tool call", [request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
+    // An earlier request in the same step (a native command, say) isn't the tool call's request.
+    ["usage after an earlier request in the step", [
+      usage(100), event("item/started", { item: { type: "dynamicToolCall", id: "tool-1", namespace: "opencode", tool: "execute" } }),
+      request("execute", "tool-1", true), { sleep: 80 }, usage(300),
+    ]],
     // The compaction's own request measures the old context, during or right after the compaction.
     ["a compaction's usage during it", [compaction("item/started"), usage(26_467), compaction("item/completed"), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],
     ["a compaction's usage right after it", [compaction("item/started"), compaction("item/completed"), usage(26_467), request("execute", "tool-1", true), { sleep: 80 }, usage(300)]],

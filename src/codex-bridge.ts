@@ -1226,7 +1226,10 @@ export class CodexBridge {
       if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
-    } else if (params.item?.type !== "dynamicToolCall" || params.item.namespace !== TOOL_NAMESPACE) {
+    } else if (params.item?.type === "dynamicToolCall" && params.item.namespace === TOOL_NAMESPACE) {
+      // Its model request's usage comes after it: earlier usage isn't this tool step's.
+      if (method === "item/started") run.usageFresh = false
+    } else {
       if (method === "item/started" && params.item?.type === "contextCompaction") {
         // The context size is unknown until the next model request reports it.
         run.compactionUsage = true
