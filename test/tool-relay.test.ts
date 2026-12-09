@@ -3,6 +3,9 @@ import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-
 import { CodexBridge } from "../src/codex-bridge.js"
 import { mcpQuestions } from "../src/question-bridge.js"
 import { snapshotTools, TOOL_RESULT_LOST, transcriptToolResults } from "../src/tool-relay.js"
+import { rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { serverFixture } from "./server-fixture.js"
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
@@ -452,12 +455,14 @@ test("a compaction transcript's tool results are read in OpenCode's and the AI S
   })
 })
 
-test("an OpenCode tool call waits for a native command running in parallel to settle before its step ends", async () => {
-  const command = { type: "commandExecution", id: "cmd-1", command: "ls", commandActions: [], cwd: "." }
+test("an OpenCode tool call reaches OpenCode while a native command runs, and the step ends once that command settles", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "wait-for-done", commandActions: [], cwd: "." }
   const item = (method: string, value: unknown) => ({ notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", item: value } } })
+  // The native command only finishes after OpenCode ran the relayed tool (it needs that tool's work).
+  const done = join(tmpdir(), `codex-relay-done-${process.pid}-${Date.now()}`)
   const fixture = await serverFixture({ turns: [[
-    item("item/started", command), request("execute", "tool-1", true), { sleep: 200 },
-    item("item/completed", { ...command, status: "completed", exitCode: 0, aggregatedOutput: "a.txt" }),
+    item("item/started", command), request("execute", "tool-1", true), { waitFile: done },
+    item("item/completed", { ...command, status: "completed", exitCode: 0, aggregatedOutput: "done" }),
     { waitInterrupt: true }, { complete: "interrupted" },
   ]] })
   const bridge = new CodexBridge(fixture.manager, {
@@ -465,11 +470,20 @@ test("an OpenCode tool call waits for a native command running in parallel to se
     stepUsageWaitMs: 0,
   })
   try {
-    const first = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tools"))).stream)
+    const reader = (await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tools"))).stream.getReader()
+    const first: LanguageModelV3StreamPart[] = []
+    for (;;) {
+      const { done: end, value } = await reader.read()
+      if (end) break
+      first.push(value)
+      // What OpenCode does on a tool call: it runs the tool at once, while the step streams on.
+      if (value.type === "tool-call" && value.toolCallId === "tool-1") await writeFile(done, "")
+    }
     expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId]))
-      .toEqual([["tool-call", "cmd-1"], ["tool-result", "cmd-1"], ["tool-call", "tool-1"]])
+      .toEqual([["tool-call", "cmd-1"], ["tool-call", "tool-1"], ["tool-result", "cmd-1"]])
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
   } finally {
+    await rm(done, { force: true })
     await bridge.dispose()
     await fixture.dispose()
   }

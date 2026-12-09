@@ -1100,6 +1100,38 @@ test("a steer during a native command ends the step only after the command's res
   }
 })
 
+test("a steer hand-over gives up after a bound when a native command runs long, and the step streams on", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "sleep", commandActions: [], cwd: "." }
+  const fixture = await serverFixture({ turns: [[
+    delta("before"), notify("item/started", { item: command }), { sleep: 300 },
+    notify("item/completed", { item: { ...command, status: "completed", exitCode: 0, aggregatedOutput: "" } }),
+    delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), handOverWaitMs: 50,
+  })
+  try {
+    const reader = (await bridge.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream.getReader()
+    const parts: LanguageModelV3StreamPart[] = []
+    while (!parts.some((part) => part.type === "tool-call")) parts.push((await reader.read()).value!)
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      parts.push(value)
+    }
+    // Codex has the message; the step wasn't cut at the command's end once the wait was over.
+    expect(parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["before", "after"])
+    expect(parts.filter((part) => part.type === "finish")).toHaveLength(1)
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    expect((parts.at(-1) as any).finishReason.raw).not.toBe("steer")
+    expect((await fixture.log()).filter((message) => message.method === "turn/steer")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a message delivered with a steered one, but not steered itself (it has an attachment), still reaches Codex", async () => {
   const fixture = await serverFixture({ turns: [[delta("before"), { sleep: 300 }, delta("after"), { complete: "completed" }]] })
   const bridge = new CodexBridge(fixture.manager, {

@@ -9,10 +9,10 @@
 //     turns?: [ steps[] ]   // one entry consumed per turn/start, in order
 //     steers?: [ steps[] ] } // one entry consumed per turn/steer
 // Steps: { notify: { method, params } } | { request: { method, params } } (waits for the answer)
-//        | { sleep: ms } | { complete: "completed" | "interrupted" | "failed", error? } | { exit: code }
+//        | { sleep: ms } | { waitFile: path } (until it exists) | { complete: "completed" | "interrupted" | "failed", error? } | { exit: code }
 //        | { waitInterrupt: true } (pauses until turn/interrupt arrives)
 // Strings "$THREAD" and "$TURN" in params are replaced with the current ids.
-import { appendFileSync, readFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync } from "node:fs"
 import { basename } from "node:path"
 
 const scenario = process.env.FAKE_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_SCENARIO, "utf8")) : {}
@@ -46,6 +46,7 @@ async function runSteps(steps, ctx) {
       send({ id, method: step.request.method, params: fill(step.request.params ?? {}, ctx) })
       if (!step.request.background) await answer
     } else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep))
+    else if (step.waitFile) while (!existsSync(step.waitFile)) await new Promise((r) => setTimeout(r, 10))
     else if (step.waitInterrupt && !ctx.interrupted) await new Promise((r) => (ctx.interruptWaiter = r))
     else if (step.complete) {
       send({ method: "turn/completed", params: { threadId: ctx.thread, turn: { id: ctx.turn, status: step.complete, error: step.error ?? null, items: [] } } })

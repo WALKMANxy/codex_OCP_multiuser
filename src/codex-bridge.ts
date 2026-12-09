@@ -27,6 +27,8 @@ const COMPACTION_TIMEOUT_MS = 10 * 60_000
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a tool step waits for its model request's usage, which can arrive just after the call. */
 const STEP_USAGE_WAIT_MS = 1_000
+/** How long a steered message waits for the step's native tools before its hand-over is dropped. */
+const HANDOVER_WAIT_MS = 30_000
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
@@ -64,6 +66,8 @@ interface BridgeOptions {
   toolTimeoutMs?: number
   /** How long a tool step waits for its model request's usage (tests). */
   stepUsageWaitMs?: number
+  /** How long a steer waits for native tools to settle before the step ends for it (tests). */
+  handOverWaitMs?: number
   /** How long a request from a not-yet-adopted thread waits (tests). */
   heldRequestMs?: number
   interruptTimeoutMs?: number
@@ -102,6 +106,11 @@ interface Run {
   detached?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
   handOverDue?: boolean
+  /** When a step that showed OpenCode tool calls may end at the latest for want of its usage. */
+  toolStepEnd?: number
+  toolStepTimer?: ReturnType<typeof setTimeout>
+  /** Gives up a hand-over that waits too long for native tools (see handOver). */
+  handOverTimer?: ReturnType<typeof setTimeout>
   /** Steered inbox messages not yet seen in a request; true once a step was ended again for one. */
   readonly steerPending: Map<string, boolean>
   readonly started: ReturnType<typeof deferred<boolean>>
@@ -465,15 +474,24 @@ export class CodexBridge {
   private closeStep(run: Run) {
     const step = run.step
     if (!step) return
+    this.clearStepWaits(run)
     step.cleanupAbort()
     run.step = undefined
     step.controller.close()
+  }
+
+  private clearStepWaits(run: Run) {
+    clearTimeout(run.toolStepTimer)
+    run.toolStepEnd = undefined
+    clearTimeout(run.handOverTimer)
+    run.handOverDue = false
   }
 
   private cancelStep(step: Step) {
     const run = step.owner
     if (run.step !== step) return
     step.cleanupAbort()
+    this.clearStepWaits(run)
     run.step = undefined
     this.interrupt(run)
   }
@@ -570,8 +588,19 @@ export class CodexBridge {
     if (!run.step || run.pendingTools.size) return
     // A native tool shown in this step must get its result in it too (OpenCode rejects a result
     // without its call): the step ends once the step's tools have settled.
-    run.handOverDue = !!run.translator?.hasOpenTools()
-    if (run.handOverDue) return
+    const due = !!run.translator?.hasOpenTools()
+    if (due) {
+      // Bounded: a long command keeps the message for the next boundary (the turn's end or a tool
+      // step) rather than holding it here; the step itself streams on and stays interruptible.
+      if (!run.handOverDue) {
+        run.handOverTimer = setTimeout(() => { run.handOverDue = false }, this.options.handOverWaitMs ?? HANDOVER_WAIT_MS)
+        run.handOverTimer.unref?.()
+      }
+      run.handOverDue = true
+      return
+    }
+    run.handOverDue = false
+    clearTimeout(run.handOverTimer)
     // Everything steered so far reaches OpenCode at this boundary.
     for (const id of run.steerPending.keys()) run.steerPending.set(id, true)
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
@@ -728,7 +757,7 @@ export class CodexBridge {
     if (call.awaiting && run.sessionId) void this.options.cancelPermission?.(run.sessionId, call.awaiting.approvalId).catch(() => {})
   }
 
-  private scheduleToolFlush(run: Run, usageDeadline?: number) {
+  private scheduleToolFlush(run: Run) {
     if (run.toolFlush || !run.step || run.finishing || run.interrupted || !run.pendingTools.size) return
     run.toolFlush = setTimeout(() => {
       run.toolFlush = undefined
@@ -740,11 +769,7 @@ export class CodexBridge {
         else this.completeTool(run, id, call.cancel(TOOL_UNAVAILABLE))
       }
       if (!toEmit.length) return
-      // A native tool running in parallel gets its result in this step before the step ends.
-      if (run.translator?.hasOpenTools()) return this.scheduleToolFlush(run, usageDeadline)
-      // The step reports its own model request's usage, which Codex can send just after the call.
-      const now = Date.now()
-      if (!run.usageFresh && now < (usageDeadline ??= now + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS))) return this.scheduleToolFlush(run, usageDeadline)
+      // Shown at once: OpenCode runs a tool as soon as its call arrives, while the step streams on.
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       for (const call of toEmit) {
         call.emitted = true
@@ -755,18 +780,40 @@ export class CodexBridge {
         this.emit(run, { type: "tool-input-end", id: call.callId })
         this.emit(run, { type: "tool-call", toolCallId: call.callId, toolName: call.toolName, input })
       }
-      this.emit(run, {
-        type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
-        usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
-      })
-      run.usage = undefined
-      run.outputTokens = undefined
-      run.reasoningTokens = undefined
-      run.usageFresh = false
-      this.continuations.set(run.key, run)
-      this.closeStep(run)
+      run.toolStepEnd ??= Date.now() + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS)
+      this.endToolStep(run)
     }, 20)
     run.toolFlush.unref?.()
+  }
+
+  /**
+   * Ends a step whose OpenCode tool calls were shown, once the native tools shown in it have their
+   * results (OpenCode rejects a result without its call in the same step) and its model request's
+   * usage is in, or the wait for that usage is over. Rechecked as Codex reports progress. The
+   * OpenCode tools already run meanwhile, so a native tool that needs their work can finish.
+   */
+  private endToolStep(run: Run) {
+    clearTimeout(run.toolStepTimer)
+    if (run.toolStepEnd === undefined || !run.step || run.finishing || run.interrupted) return
+    if (run.translator?.hasOpenTools()) return
+    const wait = run.toolStepEnd - Date.now()
+    if (!run.usageFresh && wait > 0) {
+      run.toolStepTimer = setTimeout(() => this.endToolStep(run), wait)
+      run.toolStepTimer.unref?.()
+      return
+    }
+    run.toolStepEnd = undefined
+    for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+    this.emit(run, {
+      type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
+      usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
+    })
+    run.usage = undefined
+    run.outputTokens = undefined
+    run.reasoningTokens = undefined
+    run.usageFresh = false
+    this.continuations.set(run.key, run)
+    this.closeStep(run)
   }
 
   private clearContinuation(run: Run) {
@@ -1271,6 +1318,7 @@ export class CodexBridge {
       }
       if (run.handOverDue && !run.translator?.hasOpenTools()) this.handOver(run)
     }
+    if (run.toolStepEnd !== undefined) this.endToolStep(run)
   }
 
   private approve(run: Run, id: RequestId, method: ApprovalMethod, raw: unknown): void {
