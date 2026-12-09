@@ -725,6 +725,8 @@ export class CodexBridge {
         else this.completeTool(run, id, call.cancel(TOOL_UNAVAILABLE))
       }
       if (!toEmit.length) return
+      // A native tool running in parallel gets its result in this step before the step ends.
+      if (run.translator?.hasOpenTools()) return this.scheduleToolFlush(run, usageDeadline)
       // The step reports its own model request's usage, which Codex can send just after the call.
       const now = Date.now()
       if (!run.usageFresh && now < (usageDeadline ??= now + (this.options.stepUsageWaitMs ?? STEP_USAGE_WAIT_MS))) return this.scheduleToolFlush(run, usageDeadline)

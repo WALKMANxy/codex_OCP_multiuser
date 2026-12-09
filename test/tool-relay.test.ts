@@ -431,3 +431,26 @@ test("a compaction transcript's tool results are read in OpenCode's and the AI S
     c: { type: "json", value: { ok: true } },
   })
 })
+
+test("an OpenCode tool call waits for a native command running in parallel to settle before its step ends", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "ls", commandActions: [], cwd: "." }
+  const item = (method: string, value: unknown) => ({ notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", item: value } } })
+  const fixture = await serverFixture({ turns: [[
+    item("item/started", command), request("execute", "tool-1", true), { sleep: 200 },
+    item("item/completed", { ...command, status: "completed", exitCode: 0, aggregatedOutput: "a.txt" }),
+    { waitInterrupt: true }, { complete: "interrupted" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    stepUsageWaitMs: 0,
+  })
+  try {
+    const first = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("u1", "use tools"))).stream)
+    expect(first.filter((part) => part.type === "tool-call" || part.type === "tool-result").map((part: any) => [part.type, part.toolCallId]))
+      .toEqual([["tool-call", "cmd-1"], ["tool-result", "cmd-1"], ["tool-call", "tool-1"]])
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
