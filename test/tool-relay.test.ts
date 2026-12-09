@@ -199,6 +199,33 @@ test("input admitted at a tool boundary falls back to one follow-up when Codex r
   }
 })
 
+test("a message delivered as the turn ends is started as a follow-up, even when the turn ends before Codex answers its steer", async () => {
+  const fixture = await serverFixture({
+    // The turn completes first, then the steer is refused for want of an active turn.
+    handlers: { "turn/steer": { before: [{ complete: "completed" }], error: { code: -32600, message: "no active turn matching expected turn" } } },
+    turns: [[request()], [delta("follow-up"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+  })
+  try {
+    const initial = call("u1", "use tool")
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(initial)).stream)
+    const next = resume(initial, "tool-1")
+    next.headers = { ...next.headers, "x-opencode-user-message-id": "u2" }
+    next.prompt.push({ role: "user", content: [{ type: "text", text: "follow up" }] })
+    const final = await drain((await model.doStream(next)).stream)
+    expect(final.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["follow-up"])
+    expect(final.filter((part) => part.type === "finish")).toHaveLength(1)
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+    expect(turns.map((message) => [message.params.threadId, message.params.clientUserMessageId])).toEqual([["thread-1", "u1"], ["thread-1", "u2"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("MCP forms translate labels, multiselect and primitive values back into typed answers", () => {
   const plan = mcpQuestions({
     type: "object", required: ["choice", "many", "count", "enabled"],

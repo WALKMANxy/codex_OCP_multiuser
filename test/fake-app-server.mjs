@@ -5,7 +5,7 @@
 //   FAKE_LOG       path to append every received message as JSONL (optional)
 //
 // Scenario shape:
-//   { userAgent?, codexHome?, exitOnStart?, handlers?: { [method]: { result?, error?, steps? } },
+//   { userAgent?, codexHome?, exitOnStart?, handlers?: { [method]: { before?, result?, error?, steps? } },
 //     turns?: [ steps[] ]   // one entry consumed per turn/start, in order
 //     steers?: [ steps[] ] } // one entry consumed per turn/steer
 // Steps: { notify: { method, params } } | { request: { method, params } } (waits for the answer)
@@ -59,6 +59,7 @@ async function handle(msg) {
   const current = threads.get(thread)
   const custom = scenario.handlers?.[msg.method]
   if (custom) {
+    await runSteps(custom.before, current ?? { thread })
     if (custom.error) send({ id: msg.id, error: custom.error })
     else send({ id: msg.id, result: fill(custom.result ?? {}, current ?? { thread }) })
     await runSteps(custom.steps, current ?? { thread })

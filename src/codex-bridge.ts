@@ -102,6 +102,8 @@ interface Run {
   followUp?: PromptInput
   cleanEnd?: boolean
   lateContinuation?: boolean
+  /** Messages from the current step being handed to Codex (see admit). */
+  admission?: Promise<void>
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
   detached?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
@@ -551,13 +553,7 @@ export class CodexBridge {
     const missing = new Set([...delivered].filter((callId) => !results.has(callId)))
     const recovered = missing.size && run.sessionId && this.options.history
       ? storedToolResults(await this.options.history(run.sessionId).catch(() => []), missing) : undefined
-    const queued: { input: UserInput[]; id?: string }[] = []
-    for (const { message, id } of this.followingInput(run, options, following)) {
-      if (run.interrupted || run.finishing) break
-      const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
-      if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
-    }
-    if (queued.length) run.followUp = this.mergeFollowUps(queued)
+    await this.admit(run, options, following)
     for (const [id, call] of run.pendingTools) {
       if (!delivered.has(call.callId)) continue
       // Never left waiting: a result that can't be found is answered as a failure.
@@ -569,6 +565,25 @@ export class CodexBridge {
     for (const [id] of undelivered) run.steerPending.set(id, true)
     if (undelivered.length) this.handOver(run)
     this.scheduleToolFlush(run)
+  }
+
+  /**
+   * Hands the messages OpenCode delivered with a step to Codex: steered into the running turn, or
+   * kept as the follow-up turn when it can't take them. The turn's end waits for this (finish), so
+   * a turn that ends meanwhile still starts the follow-up instead of losing the messages.
+   */
+  private admit(run: Run, options: LanguageModelV3CallOptions, following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[]) {
+    const admission = (async () => {
+      const queued: { input: UserInput[]; id?: string }[] = []
+      for (const { message, id } of this.followingInput(run, options, following)) {
+        if (run.interrupted) return
+        const input = await this.attachments.inputs(run.profile.id, this.attachmentKey(run), [message])
+        if (input.length && !await this.steerRun(run, input, id)) queued.push({ input, id })
+      }
+      if (queued.length) run.followUp = this.mergeFollowUps(queued)
+    })()
+    run.admission = admission.catch(() => {})
+    return admission
   }
 
   /**
@@ -1441,9 +1456,11 @@ export class CodexBridge {
   private async finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     if (run.finishing) return
     run.finishing = true
+    run.started.resolve(false)
+    // Messages being handed over now become the follow-up (steering fails from here on).
+    await run.admission
     run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
-    run.started.resolve(false)
     clearTimeout(run.interruptTimer)
     clearTimeout(run.toolFlush)
     const handle = run.handle
