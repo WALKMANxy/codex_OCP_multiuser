@@ -123,6 +123,89 @@ test("a foreign compaction checkpoint is handed off once even after older messag
   }
 })
 
+test("the compaction before a turn shows, and Stop interrupts it without starting the turn", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ waitInterrupt: true }, { complete: "interrupted" }] } },
+    turns: [[{ complete: "completed" }], [{ complete: "completed" }]],
+  })
+  const profileId = fixture.profile.id
+  let history: Message[] = []
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    history: async () => history,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    history = [user("u1", "Start")]
+    for await (const _ of (await model.doStream(call(history))).stream) {}
+    history.push(assistant("a1", profileId, "Codex answer"))
+    const coverage = await bridge.compactionCoverage(profileId, "chat")
+    history = [checkpoint("c1", "Already in Codex", coverage), user("u2", "After the checkpoint")]
+    const reader = (await model.doStream(call(history))).stream.getReader()
+    let shown = ""
+    while (!shown.includes("Compacting context…")) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error("the stream ended before the compaction showed")
+      if (value.type === "reasoning-delta") shown += value.delta
+    }
+    // Stopped once Codex is compacting (its turn ID known).
+    while (!(await fixture.log()).some((entry) => entry.method === "thread/compact/start")) await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const started = Date.now()
+    await reader.cancel()
+    while (!(await fixture.log()).some((entry) => entry.method === "turn/interrupt")) {
+      if (Date.now() - started > 2_000) throw new Error("the compaction was never interrupted")
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    // The chat is free again at once; the stopped request started no turn.
+    history.push(user("u3", "Next"))
+    for await (const _ of (await model.doStream(call(history))).stream) {}
+    expect(Date.now() - started).toBeLessThan(2_000)
+    const log = await fixture.log()
+    expect(log.filter((entry) => entry.method === "turn/start").map((entry) => entry.params.clientUserMessageId)).toEqual(["u1", "u3"])
+    expect(log.filter((entry) => entry.method === "thread/compact/start")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a chat stopped while its session is read starts no compaction, and the next turn still compacts", async () => {
+  const fixture = await serverFixture({ turns: [[{ complete: "completed" }], [{ complete: "completed" }]] })
+  const profileId = fixture.profile.id
+  let history: Message[] = []
+  let slow = false
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    history: async () => {
+      if (slow) await new Promise((resolve) => setTimeout(resolve, 300))
+      return history
+    },
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    history = [user("u1", "Start")]
+    for await (const _ of (await model.doStream(call(history))).stream) {}
+    history.push(assistant("a1", profileId, "Codex answer"))
+    const coverage = await bridge.compactionCoverage(profileId, "chat")
+    history = [checkpoint("c1", "Already in Codex", coverage), user("u2", "After the checkpoint")]
+    slow = true
+    const reader = (await model.doStream(call(history))).stream.getReader()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await reader.cancel()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const compactions = async () => (await fixture.log()).filter((entry) => entry.method === "thread/compact/start").length
+    expect(await compactions()).toBe(0)
+    slow = false
+    history.push(user("u3", "Next"))
+    for await (const _ of (await model.doStream(call(history))).stream) {}
+    expect(await compactions()).toBe(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("handoff is bounded plain text; large history keeps the newest exchange and an available checkpoint", () => {
   const summarized = call([
     checkpoint("c1", "pinned summary"),

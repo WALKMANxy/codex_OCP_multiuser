@@ -27,6 +27,7 @@ const COMPACTION_TIMEOUT_MS = 10 * 60_000
 const NATIVE_TOOL_LOST = "Codex didn't report the end of this tool in time, so its result isn't shown here. It may still be running in Codex."
 /** How long Codex has to confirm it stopped a compaction past its deadline. */
 const COMPACTION_STOP_MS = 30_000
+const COMPACTION_NOT_SENT = "The compaction was stopped before it started."
 const COMPACTION_HELD = "Codex didn't stop a compaction of this chat's Codex thread that ran out of time, so the thread can't " +
   "take messages until it ends. Reset the chat to go on in a new thread."
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
@@ -115,6 +116,8 @@ interface Run {
    * the input its request delivered) and the turn's end run one at a time, in arrival order.
    */
   queue: Promise<void>
+  /** Stops the compaction run before the turn starts (see compactForCheckpoint). */
+  compaction?: AbortController
   /** The turn's end ran (see finalize): a continuation attached later starts its input itself. */
   finalized?: boolean
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
@@ -1650,6 +1653,7 @@ export class CodexBridge {
   private interrupt(run: Run) {
     if (run.interrupted || run.finishing) return
     run.interrupted = true
+    run.compaction?.abort()
     for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn was interrupted."))
     for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     if (run.turnId) this.sendInterrupt(run)
@@ -1776,7 +1780,7 @@ export class CodexBridge {
    * Without Codex confirming the stop in time, the thread's state is unknown, so the chat takes no
    * turn on it while that app-server runs (see execute), until Codex reports the compaction over.
    */
-  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number): Promise<void> {
+  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
     const stored = await this.threads.get(profile.id, sessionId)
     if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
     const { threadId } = stored
@@ -1788,6 +1792,11 @@ export class CodexBridge {
     let compacted = false
     let cold = false
     let held = false
+    // Once stopping, the compaction's turn is interrupted as soon as its ID is known.
+    let stopping = false
+    const interruptTurn = () => {
+      if (turnId) void client.request("turn/interrupt", { threadId, turnId }, { timeoutMs: 5_000 }).catch(() => {})
+    }
     const unsubscribeThread = async () => {
       if (cold && !client.closed) await client.request("thread/unsubscribe", { threadId }, { timeoutMs: 5_000 }).catch(() => {})
     }
@@ -1796,7 +1805,10 @@ export class CodexBridge {
         unsubscribe = this.servers.subscribe({
           notification: (_profile, from, method, params) => {
             if (from !== client || params?.threadId !== threadId) return
-            if (method === "turn/started" && typeof params.turn?.id === "string") turnId ??= params.turn.id
+            if (method === "turn/started" && typeof params.turn?.id === "string" && !turnId) {
+              turnId = params.turn.id
+              if (stopping) interruptTurn()
+            }
             if (method === "thread/compacted") compacted = true
             if (method === "thread/compacted" || method === "turn/completed") resolve()
           },
@@ -1813,17 +1825,20 @@ export class CodexBridge {
         cold = true
         if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       }
+      if (signal?.aborted) throw new Error(COMPACTION_NOT_SENT)
       try {
         // The deadline covers the request too. A refusal is final; without an answer, Codex may
         // have started compacting, so it is watched (and stopped) like a compaction that runs.
         const submitted = client.request("thread/compact/start", { threadId }).catch((error: unknown) => {
           if (error instanceof AppServerError && error.code !== undefined) throw error
         })
-        if (await settles(submitted.then(() => done), timeoutMs)) return
-        if (turnId) await client.request("turn/interrupt", { threadId, turnId }, { timeoutMs: 5_000 }).catch(() => {})
+        // Stopping (the chat's Stop or Reset) ends the wait like the deadline does.
+        if (await settles(submitted.then(() => done), timeoutMs, signal)) return
+        stopping = true
+        interruptTurn()
         if (await settles(done, this.options.compactionStopMs ?? COMPACTION_STOP_MS)) {
           if (compacted) return
-          throw new Error("Codex took too long to compact this chat, so the compaction was stopped.")
+          throw new Error(signal?.aborted ? "The compaction was stopped." : "Codex took too long to compact this chat, so the compaction was stopped.")
         }
         held = true
         const thread = `${profile.id}\0${threadId}`
@@ -1854,12 +1869,20 @@ export class CodexBridge {
    * the thread too, once, before the next turn (a run waiting for tool results never gets here).
    */
   private async compactForCheckpoint(run: Run, checkpoint: string) {
-    if (!run.sessionId || !run.stored) return
+    // Rechecked after the session read: a chat stopped meanwhile doesn't start one.
+    if (!run.sessionId || !run.stored || run.interrupted || this.disposed) return
+    this.localText(run, "Compacting context…", "reasoning")
+    run.compaction = new AbortController()
     try {
-      await this.runCompaction(run.profile, run.sessionId, run.key, COMPACTION_TIMEOUT_MS)
+      await this.runCompaction(run.profile, run.sessionId, run.key, COMPACTION_TIMEOUT_MS, run.compaction.signal)
+      this.localText(run, "Context compacted", "reasoning")
     } catch (error) {
       if (error instanceof Error && error.message === COMPACTION_HELD) throw error
+      // Nothing reached Codex: the next turn still compacts for this checkpoint.
+      if (error instanceof Error && error.message === COMPACTION_NOT_SENT) return
       this.options.onBackgroundError?.(error)
+    } finally {
+      run.compaction = undefined
     }
     run.stored = { ...run.stored, compactedCheckpoint: checkpoint }
     await this.threads.set(run.profile.id, run.sessionId, run.stored)
@@ -1933,14 +1956,21 @@ export class CodexBridge {
   }
 }
 
-/** Whether a promise settles within a time (true) or not (false): its failure still rejects. */
-function settles(promise: Promise<void>, ms: number): Promise<boolean> {
+/** Whether a promise settles within a time, unless aborted (true), or not (false): its failure still rejects. */
+function settles(promise: Promise<void>, ms: number, signal?: AbortSignal): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
+  let stop = () => {}
   const timeout = new Promise<boolean>((resolve) => {
     timer = setTimeout(() => resolve(false), ms)
     timer.unref?.()
+    stop = () => resolve(false)
+    if (signal?.aborted) stop()
+    else signal?.addEventListener("abort", stop, { once: true })
   })
-  return Promise.race([promise.then(() => true), timeout]).finally(() => clearTimeout(timer))
+  return Promise.race([promise.then(() => true), timeout]).finally(() => {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", stop)
+  })
 }
 
 export function chatTitle(text: string): string {
