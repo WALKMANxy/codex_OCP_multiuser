@@ -1163,7 +1163,7 @@ test("a message delivered with a steered one, but not steered itself (it has an 
   }
 })
 
-test("a compaction that outlasts its timeout still holds the chat until Codex reports it done", async () => {
+test("a compaction Codex reports done just past its deadline counts, and the chat waits for it", async () => {
   const fixture = await serverFixture({
     handlers: { "thread/compact/start": { result: {}, steps: [{ sleep: 400 }, { notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
   })
@@ -1172,18 +1172,70 @@ test("a compaction that outlasts its timeout still holds the chat until Codex re
     notification: (_, __, method) => { if (method === "thread/compacted" || method === "turn/started") seen.push(method) },
   })
   const bridge = new CodexBridge(fixture.manager, {
-    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), compactionStopMs: 2_000,
   })
   try {
     const model = bridge.model(fixture.profile, "gpt-test")
     await drain((await model.doStream(call("hi", "u1"))).stream)
     seen.length = 0
-    const started = Date.now()
-    await bridge.compact(fixture.profile, "chat", 50)
-    expect(Date.now() - started).toBeLessThan(300)
-    // The caller stopped waiting, but Codex is still compacting: the next turn waits for it.
-    await drain((await model.doStream(call("next", "u2"))).stream)
+    const compaction = bridge.compact(fixture.profile, "chat", 50)
+    // A turn sent meanwhile waits for the compaction's end.
+    const turn = drain((await model.doStream(call("next", "u2"))).stream)
+    await compaction
+    await turn
     expect(seen).toEqual(["thread/compacted", "turn/started"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a compaction past its deadline is interrupted, and the chat goes on once Codex confirms the stop", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ waitInterrupt: true }, { complete: "interrupted" }] } },
+    turns: [[delta("first"), { complete: "completed" }], [delta("next"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), compactionStopMs: 1_000,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    const outcome = await bridge.compact(fixture.profile, "chat", 50).then(() => new Error("resolved"), (e: Error) => e)
+    expect(outcome.message).toMatch(/took too long to compact this chat, so the compaction was stopped/)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/interrupt").map((message) => message.params.turnId)).toEqual(["turn-2"])
+    const next = await drain((await model.doStream(call("next", "u2"))).stream)
+    expect(next.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["next"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a compaction Codex doesn't confirm stopped fails clearly, holds no turn on the thread, and frees the chat when it ends", async () => {
+  const fixture = await serverFixture({
+    // Codex ignores the interrupt and only ends the compaction later.
+    handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ sleep: 800 }, { complete: "completed" }] } },
+    turns: [[delta("first"), { complete: "completed" }], [delta("later"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), compactionStopMs: 100,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    const started = Date.now()
+    const outcome = await bridge.compact(fixture.profile, "chat", 50).then(() => new Error("resolved"), (e: Error) => e)
+    expect(outcome.message).toMatch(/didn't stop a compaction of this chat/)
+    expect(Date.now() - started).toBeLessThan(700)
+    const refused = await drain((await model.doStream(call("next", "u2"))).stream)
+    expect(refused.find((part) => part.type === "error")).toMatchObject({ error: { message: expect.stringMatching(/didn't stop a compaction/) } })
+    expect((await fixture.log()).filter((message) => message.method === "turn/start")).toHaveLength(1)
+    // Codex ends the compaction: the chat takes turns again.
+    await sleep(900)
+    const later = await drain((await model.doStream(call("again", "u3"))).stream)
+    expect(later.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["later"])
   } finally {
     await bridge.dispose()
     await fixture.dispose()

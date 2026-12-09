@@ -24,6 +24,10 @@ const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
 /** Compacting a long thread can take minutes. */
 const COMPACTION_TIMEOUT_MS = 10 * 60_000
+/** How long Codex has to confirm it stopped a compaction past its deadline. */
+const COMPACTION_STOP_MS = 30_000
+const COMPACTION_HELD = "Codex didn't stop a compaction of this chat that ran out of time. The chat can't take messages until " +
+  "that compaction ends or Codex's app-server restarts (restarting OpenCode does it)."
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a tool step waits for its model request's usage, which can arrive just after the call. */
 const STEP_USAGE_WAIT_MS = 1_000
@@ -66,6 +70,8 @@ interface BridgeOptions {
   toolTimeoutMs?: number
   /** How long a tool step waits for its model request's usage (tests). */
   stepUsageWaitMs?: number
+  /** How long Codex has to confirm it stopped a compaction past its deadline (tests). */
+  compactionStopMs?: number
   /** How long a steer waits for native tools to settle before the step ends for it (tests). */
   handOverWaitMs?: number
   /** How long a request from a not-yet-adopted thread waits (tests). */
@@ -329,6 +335,8 @@ export class CodexBridge {
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
   private readonly steeredMessages = new Map<string, Set<string>>()
   private readonly compacting = new Map<string, Promise<void>>()
+  /** Chats whose timed-out compaction Codex didn't confirm stopped, by the app-server running it. */
+  private readonly heldCompactions = new Map<string, AppServerClient>()
   private readonly unsubscribe: () => void
   private disposed = false
   /** Live subagent status per chat ("<profile>|<session>"), from that chat's newest turn only. */
@@ -902,6 +910,8 @@ export class CodexBridge {
       await active.done.promise
       if (run.interrupted) return this.finish(run)
     }
+    const held = this.heldCompactions.get(run.key)
+    if (held && !held.closed) throw new Error(COMPACTION_HELD)
     this.active.set(run.key, run)
     const prepared = async () => {
       try {
@@ -1713,12 +1723,11 @@ export class CodexBridge {
     // over a reply; a turn that arrives during compaction waits for it (see execute).
     if (this.compacting.has(key)) throw new Error("This chat is already being compacted")
     if (this.active.has(key) || this.continuations.has(key)) throw new Error("Wait for the current reply to finish first")
-    // The chat stays held until Codex reports the compaction done (or exits), even when the caller
-    // stops waiting at the timeout: a turn started meanwhile would collide with it.
-    const pending = this.runCompaction(profile, sessionId, key)
+    // The chat stays held until the compaction settles, which runCompaction bounds.
+    const pending = this.runCompaction(profile, sessionId, key, timeoutMs)
     this.compacting.set(key, pending)
     void pending.catch(() => {}).then(() => { if (this.compacting.get(key) === pending) this.compacting.delete(key) })
-    await settledWithin(pending, timeoutMs)
+    await pending
   }
 
   /**
@@ -1729,23 +1738,37 @@ export class CodexBridge {
   async compactIdle(profile: ProfileInfo, sessionId: string): Promise<void> {
     const key = this.key(profile.id, sessionId)
     const running = this.compacting.get(key)
-    if (running) return settledWithin(running, COMPACTION_TIMEOUT_MS).catch(() => {})
+    if (running) return running.catch(() => {})
     if (this.active.has(key) || this.continuations.has(key)) return
     await this.compact(profile, sessionId).catch(() => {})
   }
 
-  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string): Promise<void> {
+  /**
+   * Runs a compaction to its end, with a deadline: past it the compaction's turn is interrupted.
+   * Without Codex confirming the stop in time, the thread's state is unknown, so the chat takes no
+   * turn on it while that app-server runs (see execute), until Codex reports the compaction over.
+   */
+  private async runCompaction(profile: ProfileInfo, sessionId: string, key: string, timeoutMs: number): Promise<void> {
     const stored = await this.threads.get(profile.id, sessionId)
     if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
     const { threadId } = stored
     const lease = await this.servers.acquire(profile)
     const { client } = lease
     let unsubscribe = () => {}
+    let turnId: string | undefined
+    let compacted = false
+    let cold = false
+    let held = false
+    const unsubscribeThread = async () => {
+      if (cold && !client.closed) await client.request("thread/unsubscribe", { threadId }, { timeoutMs: 5_000 }).catch(() => {})
+    }
     try {
       const done = new Promise<void>((resolve, reject) => {
         unsubscribe = this.servers.subscribe({
           notification: (_profile, from, method, params) => {
             if (from !== client || params?.threadId !== threadId) return
+            if (method === "turn/started" && typeof params.turn?.id === "string") turnId ??= params.turn.id
+            if (method === "thread/compacted") compacted = true
             if (method === "thread/compacted" || method === "turn/completed") resolve()
           },
           exit: (_profile, from) => {
@@ -1756,21 +1779,32 @@ export class CodexBridge {
       done.catch(() => {})
       if (client.closed) throw new Error("Codex app-server exited during the compaction")
       const live = this.handles.get(key)
-      if (live?.client === client && live.threadId === threadId) {
-        await client.request("thread/compact/start", { threadId })
-        await done
-        return
+      if (live?.client !== client || live.threadId !== threadId) {
+        const resumed = await client.request("thread/resume", { threadId, excludeTurns: true })
+        cold = true
+        if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       }
-      const resumed = await client.request("thread/resume", { threadId, excludeTurns: true })
-      if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       try {
         await client.request("thread/compact/start", { threadId })
-        await done
+        if (await settles(done, timeoutMs)) return
+        if (turnId) await client.request("turn/interrupt", { threadId, turnId }, { timeoutMs: 5_000 }).catch(() => {})
+        if (await settles(done, this.options.compactionStopMs ?? COMPACTION_STOP_MS)) {
+          if (compacted) return
+          throw new Error("Codex took too long to compact this chat, so the compaction was stopped.")
+        }
+        held = true
+        this.heldCompactions.set(key, client)
+        void done.catch(() => {}).then(() => {
+          if (this.heldCompactions.get(key) === client) this.heldCompactions.delete(key)
+          unsubscribe()
+          return unsubscribeThread()
+        })
+        throw new Error(COMPACTION_HELD)
       } finally {
-        if (!client.closed) await client.request("thread/unsubscribe", { threadId }, { timeoutMs: 5_000 }).catch(() => {})
+        if (!held) await unsubscribeThread()
       }
     } finally {
-      unsubscribe()
+      if (!held) unsubscribe()
       lease.release()
     }
   }
@@ -1843,14 +1877,14 @@ export class CodexBridge {
   }
 }
 
-/** Waits for a promise, or until a timeout (then resolves): its failure still rejects before that. */
-function settledWithin(promise: Promise<void>, ms: number): Promise<void> {
+/** Whether a promise settles within a time (true) or not (false): its failure still rejects. */
+function settles(promise: Promise<void>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms)
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
     timer.unref?.()
   })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+  return Promise.race([promise.then(() => true), timeout]).finally(() => clearTimeout(timer))
 }
 
 export function chatTitle(text: string): string {

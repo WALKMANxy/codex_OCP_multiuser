@@ -5,7 +5,7 @@
 //   FAKE_LOG       path to append every received message as JSONL (optional)
 //
 // Scenario shape:
-//   { userAgent?, codexHome?, exitOnStart?, handlers?: { [method]: { before?, result?, error?, steps? } },
+//   { userAgent?, codexHome?, exitOnStart?, handlers?: { [method]: { before?, turn?, result?, error?, steps? } },
 //     turns?: [ steps[] ]   // one entry consumed per turn/start, in order
 //     steers?: [ steps[] ] } // one entry consumed per turn/steer
 // Steps: { notify: { method, params } } | { request: { method, params } } (waits for the answer)
@@ -60,9 +60,14 @@ async function handle(msg) {
   const custom = scenario.handlers?.[msg.method]
   if (custom) {
     await runSteps(custom.before, current ?? { thread })
+    // turn: the steps run as a turn of their own (as a compaction does), which turn/interrupt reaches.
+    const ctx = custom.turn ? { thread, turn: `turn-${++turnSeq}`, interrupted: false, interruptWaiter: null } : current ?? { thread }
+    if (custom.turn) threads.set(thread, ctx)
     if (custom.error) send({ id: msg.id, error: custom.error })
-    else send({ id: msg.id, result: fill(custom.result ?? {}, current ?? { thread }) })
-    await runSteps(custom.steps, current ?? { thread })
+    else send({ id: msg.id, result: fill(custom.result ?? {}, ctx) })
+    if (custom.turn) send({ method: "turn/started", params: { threadId: thread, turn: { id: ctx.turn, status: "inProgress", error: null, items: [] } } })
+    await runSteps(custom.steps, ctx)
+    if (custom.turn && threads.get(thread) === ctx) threads.delete(thread)
     return
   }
   switch (msg.method) {
