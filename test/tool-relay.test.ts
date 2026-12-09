@@ -384,3 +384,29 @@ describe("a tool step reports its own model request's usage as the context size"
     })
   }
 })
+
+test("a message steered while the turn waits for a tool result arrives with the result and isn't steered twice", async () => {
+  const fixture = await serverFixture({ turns: [[request(), delta("after"), { complete: "completed" }]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const initial = call("u1", "use tool")
+    await drain((await model.doStream(initial)).stream)
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    // OpenCode delivers the message at the tool step boundary, after the tool result.
+    const next = resume(initial, "tool-1")
+    next.headers = { ...next.headers, "x-opencode-user-message-id": "inbox-1" }
+    next.prompt.push({ role: "user", content: [{ type: "text", text: "also this" }] })
+    const rest = await drain((await model.doStream(next)).stream)
+    expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+    expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/steer")).toHaveLength(1)
+    expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})

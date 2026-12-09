@@ -96,6 +96,10 @@ interface Run {
   followUp?: PromptInput
   cleanEnd?: boolean
   lateContinuation?: boolean
+  /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
+  detached?: boolean
+  /** Steered inbox messages not yet seen in a request; true once a step was ended again for one. */
+  readonly steerPending: Map<string, boolean>
   readonly started: ReturnType<typeof deferred<boolean>>
   readonly done: ReturnType<typeof deferred<void>>
   readonly steered: Map<string, Promise<boolean>>
@@ -438,7 +442,7 @@ export class CodexBridge {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
       early: [], steered: new Map(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
-      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0,
+      pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
   }
@@ -481,6 +485,14 @@ export class CodexBridge {
         const delivered = new Set(run.deliveredTools)
         run.deliveredTools.clear()
         step = this.attach(run, controller, options)
+        // Steered messages up to this request's own are delivered now.
+        const seen = latestInput(options).id
+        if (seen && run.steerPending.has(seen)) {
+          for (const id of run.steerPending.keys()) {
+            run.steerPending.delete(id)
+            if (id === seen) break
+          }
+        }
         const late = run.cleanEnd ? this.followingInput(run, options, following) : []
         if (late.length) run.followUp = { messages: late.map(({ message }) => message), id: late.at(-1)?.id }
         for (const part of run.buffered.splice(0)) {
@@ -528,7 +540,40 @@ export class CodexBridge {
       const output = results.get(call.callId) ?? recovered?.get(call.callId)
       this.completeTool(run, id, output ? call.resolve(output) : call.cancel(TOOL_RESULT_LOST))
     }
+    // A message steered while no step was open and not delivered yet: end this step too, once.
+    const undelivered = [...run.steerPending].filter(([, ended]) => !ended)
+    for (const [id] of undelivered) run.steerPending.set(id, true)
+    if (undelivered.length) this.handOver(run)
     this.scheduleToolFlush(run)
+  }
+
+  /**
+   * Codex took a steered message into the running turn: the OpenCode step ends now (with no tool
+   * call), so OpenCode shows the message in place instead of after the reply. OpenCode's next request
+   * continues this same turn, like a tool continuation; the output waits for it meanwhile. A step
+   * about to end for tool calls, or one whose request already has the message, is left alone.
+   */
+  private handOver(run: Run, steered?: string) {
+    if (run.finishing || run.interrupted) return
+    if (steered) {
+      if (run.step && latestInput(run.step.options).id === steered) return
+      run.steerPending.set(steered, false)
+      if (run.steerPending.size > 64) run.steerPending.delete(run.steerPending.keys().next().value!)
+    }
+    if (!run.step || run.pendingTools.size) return
+    if (steered) run.steerPending.set(steered, true)
+    for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+    this.emit(run, {
+      type: "finish", finishReason: { unified: "tool-calls", raw: "steer" },
+      usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+    })
+    run.usage = undefined
+    run.outputTokens = undefined
+    run.reasoningTokens = undefined
+    run.usageFresh = false
+    run.detached = true
+    this.continuations.set(run.key, run)
+    this.closeStep(run)
   }
 
   private followingInput(
@@ -699,6 +744,7 @@ export class CodexBridge {
   private clearContinuation(run: Run) {
     if (this.continuations.get(run.key) === run) this.continuations.delete(run.key)
     clearTimeout(run.continuationTimer)
+    run.detached = false
   }
 
   private attachmentKey(run: Run): string {
@@ -1281,7 +1327,7 @@ export class CodexBridge {
     const push = (value: Part) => {
       if (run.step) {
         run.step.controller.enqueue(value)
-      } else if (run.deliveredTools.size > 0) {
+      } else if (run.deliveredTools.size > 0 || run.detached) {
         const terminal = value.type === "finish" || value.type === "error"
         const size = JSON.stringify(value).length
         if (terminal || run.bufferedSize + size <= MAX_BUFFERED_TOOL_STEP) {
@@ -1330,7 +1376,7 @@ export class CodexBridge {
     const ended = run.translator?.endTurn() ?? []
     const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
     if (activityKey && run.activityOwner && this.activityOwners.get(activityKey) === run.activityOwner) this.activityOwners.delete(activityKey)
-    if (run.step || run.deliveredTools.size) {
+    if (run.step || run.deliveredTools.size || run.detached) {
       for (const part of ended) this.emit(run, part)
       for (const part of run.translator?.finish() ?? []) this.emit(run, part)
       const info = turn?.error?.codexErrorInfo
@@ -1433,7 +1479,11 @@ export class CodexBridge {
   steerSession(sessionId: string, id: string, text: string, signal?: AbortSignal): Promise<boolean> {
     const active = [...this.active.values()].filter((candidate) => candidate.sessionId === sessionId && !candidate.finishing)
     const run = active.length === 1 ? active[0] : undefined
-    return run && run.userMessageId !== id && text.trim() ? this.steerRun(run, [textInput(text)], id, undefined, signal) : Promise.resolve(false)
+    if (!run || run.userMessageId === id || !text.trim()) return Promise.resolve(false)
+    return this.steerRun(run, [textInput(text)], id, undefined, signal).then((steered) => {
+      if (steered) this.handOver(run, id)
+      return steered
+    })
   }
 
   private interrupt(run: Run) {

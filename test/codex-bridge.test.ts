@@ -269,8 +269,10 @@ test("an admitted follow-up steers the active turn and is not resubmitted", asyn
   try {
     const first = drain((await model.doStream(call("start", "u1"))).stream)
     expect(await bridge.steerSession("chat", "u2", "continue")).toBe(true)
-    expect((await first).some((part) => part.type === "text-delta" && part.delta === " follow-up")).toBe(true)
-    await drain((await model.doStream(call("continue", "u2"))).stream)
+    // The step ends for the steered message; OpenCode's request for it continues the same turn.
+    const steps = [...await first, ...await drain((await model.doStream(call("continue", "u2"))).stream)]
+    expect(steps.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["partial", " follow-up"])
+    expect(steps.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
     const log = await fixture.log()
     expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
     expect(log.find((message) => message.method === "turn/steer")?.params).toMatchObject({
@@ -927,4 +929,119 @@ test("Codex's own compaction threshold sits just above OpenCode's default trigge
     await bridge.dispose()
     await fixture.dispose()
   }
+})
+
+describe("a message steered into a running turn is shown in place, and its request continues the same turn", () => {
+  const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+  const readUntil = async (reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart>, done: (part: LanguageModelV3StreamPart) => boolean) => {
+    const parts: LanguageModelV3StreamPart[] = []
+    while (true) {
+      const { value, done: ended } = await reader.read()
+      if (ended) return parts
+      parts.push(value)
+      if (done(value)) return parts
+    }
+  }
+  // OpenCode's next request after the step ends: the steered message is its last user message.
+  const delivered = (id: string, ...steered: string[]): LanguageModelV3CallOptions => {
+    const base = call("start", "u1")
+    return {
+      ...base,
+      headers: { ...base.headers, "x-opencode-user-message-id": id },
+      prompt: [...base.prompt, ...steered.map((text) => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))],
+    }
+  }
+  const setup = async (scenario: unknown) => {
+    const fixture = await serverFixture(scenario)
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    return { fixture, bridge, model: bridge.model(fixture.profile, "gpt-test") }
+  }
+
+  test("the step ends when Codex takes the message, and the follow-up request streams the rest of the turn", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 300 }, delta("after"), { complete: "completed" }]] })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      const first = await readUntil(reader, (part) => part.type === "text-delta")
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      first.push(...await readUntil(reader, () => false))
+      expect(texts(first)).toEqual(["before"])
+      expect(first.some((part) => part.type === "tool-call")).toBe(false)
+      expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+      const rest = await drain((await model.doStream(delivered("inbox-1", "also this"))).stream)
+      expect(texts(rest)).toEqual(["after"])
+      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      const log = await fixture.log()
+      expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+      expect(log.filter((message) => message.method === "turn/steer").map((message) => message.params.clientUserMessageId)).toEqual(["inbox-1"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("several steers in a row: one OpenCode hasn't delivered yet ends the next step too", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 500 }, delta("after"), { complete: "completed" }]] })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      await readUntil(reader, (part) => part.type === "text-delta")
+      expect(await bridge.steerSession("chat", "inbox-1", "first")).toBe(true)
+      await readUntil(reader, () => false)
+      // Taken by Codex after the step ended, before OpenCode's next request.
+      expect(await bridge.steerSession("chat", "inbox-2", "second")).toBe(true)
+      const middle = await drain((await model.doStream(delivered("inbox-1", "first"))).stream)
+      expect(texts(middle)).toEqual([])
+      expect(middle.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+      const rest = await drain((await model.doStream(delivered("inbox-2", "first", "second"))).stream)
+      expect(texts(rest)).toEqual(["after"])
+      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect((await fixture.log()).filter((message) => message.method === "turn/steer")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a turn that ends during the hand-over reaches the follow-up request", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 100 }, delta("after"), { complete: "completed" }]] })
+    const ended = Promise.withResolvers<void>()
+    fixture.manager.subscribe({ notification: (_, __, method) => { if (method === "turn/completed") ended.resolve() } })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      await readUntil(reader, (part) => part.type === "text-delta")
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      await readUntil(reader, () => false)
+      await ended.promise
+      await sleep(50)
+      const rest = await drain((await model.doStream(delivered("inbox-1", "also this"))).stream)
+      expect(texts(rest)).toEqual(["after"])
+      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("an interrupt during the hand-over stops the turn, and the next message starts a new one", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [
+      [delta("before"), { waitInterrupt: true }, { complete: "interrupted" }],
+      [delta("next turn"), { complete: "completed" }],
+    ] })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      await readUntil(reader, (part) => part.type === "text-delta")
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      await readUntil(reader, () => false)
+      bridge.interruptSession("chat")
+      const next = await drain((await model.doStream(call("new request", "u2"))).stream)
+      expect(texts(next)).toEqual(["next turn"])
+      const log = await fixture.log()
+      expect(log.filter((message) => message.method === "turn/interrupt")).toHaveLength(1)
+      expect(log.filter((message) => message.method === "turn/start")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
 })
