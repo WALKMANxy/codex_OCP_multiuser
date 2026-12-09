@@ -14,7 +14,10 @@ import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./regist
 import { modePolicy, turnSandbox } from "./sandbox.js"
 import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, threadNamed, type StoredThread } from "./thread-store.js"
-import { availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, TOOL_NAMESPACE, TOOL_TIMEOUT_MS, TOOL_UNAVAILABLE, toolFailure, toolResponse } from "./tool-relay.js"
+import {
+  availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, storedToolResults, TOOL_NAMESPACE, TOOL_RESULT_LOST, TOOL_TIMEOUT_MS,
+  TOOL_UNAVAILABLE, toolFailure, toolResponse,
+} from "./tool-relay.js"
 import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
@@ -398,11 +401,11 @@ export class CodexBridge {
     const sessionId = !generate && kind !== "generate" ? options.headers?.["x-opencode-session-id"] : undefined
     const key = this.key(profile.id, sessionId || randomUUID())
     const waiting = this.continuations.get(key)
-    if (waiting && !waiting.step && waiting.profile.codexHome === profile.codexHome) {
+    // While a Codex turn waits for OpenCode tool results, the chat's next request continues it, even
+    // when a compaction dropped the results from its prompt (they're then read from the session).
+    if (waiting && !waiting.step && waiting.profile.codexHome === profile.codexHome && kind !== "title" && kind !== "compaction") {
       const { results, following } = resultFromPrompt(options.prompt, waiting.deliveredTools)
-      const continuation = results.size || options.prompt.some((message) => message.role === "assistant" &&
-        message.content.some((part) => part.type === "tool-call" && waiting.deliveredTools.has(part.toolCallId)))
-      if (continuation) return this.continueToolStep(waiting, options, results, following)
+      return this.continueToolStep(waiting, options, results, following)
     }
     let step: Step
     const stream = new ReadableStream<Part>({
@@ -495,6 +498,9 @@ export class CodexBridge {
     results: ReadonlyMap<string, LanguageModelV3ToolResultOutput>,
     following: Extract<LanguageModelV3CallOptions["prompt"][number], { role: "user" }>[],
   ) {
+    const missing = new Set([...delivered].filter((callId) => !results.has(callId)))
+    const recovered = missing.size && run.sessionId && this.options.history
+      ? storedToolResults(await this.options.history(run.sessionId).catch(() => []), missing) : undefined
     const queued: { input: UserInput[]; id?: string }[] = []
     for (const { message, id } of this.followingInput(run, options, following)) {
       if (run.interrupted || run.finishing) break
@@ -503,7 +509,10 @@ export class CodexBridge {
     }
     if (queued.length) run.followUp = this.mergeFollowUps(queued)
     for (const [id, call] of run.pendingTools) {
-      if (delivered.has(call.callId)) this.completeTool(run, id, call.resolve(results.get(call.callId)))
+      if (!delivered.has(call.callId)) continue
+      // Never left waiting: a result that can't be found is answered as a failure.
+      const output = results.get(call.callId) ?? recovered?.get(call.callId)
+      this.completeTool(run, id, output ? call.resolve(output) : call.cancel(TOOL_RESULT_LOST))
     }
     this.scheduleToolFlush(run)
   }

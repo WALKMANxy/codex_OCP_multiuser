@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge } from "../src/codex-bridge.js"
 import { mcpQuestions } from "../src/question-bridge.js"
-import { snapshotTools } from "../src/tool-relay.js"
+import { snapshotTools, TOOL_RESULT_LOST } from "../src/tool-relay.js"
 import { serverFixture } from "./server-fixture.js"
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "bash", "question", "session_move", "mcp.example"].map((name) => ({
@@ -307,4 +307,50 @@ test("the subagent tool tells Codex to delegate to named assistants through Open
   expect(description).toContain("claude1")
   expect(description).toContain("<provider>/<modelID>")
   expect(description).toContain("Don't delegate by running their command-line tools")
+})
+
+describe("a compaction that drops the tool results from the next prompt never leaves the Codex turn waiting", () => {
+  // After OpenCode compacts at the tool step boundary, the prompt is only the checkpoint summary.
+  const compacted = (initial: LanguageModelV3CallOptions): LanguageModelV3CallOptions => ({
+    ...initial,
+    prompt: [{ role: "user", content: [{ type: "text", text: "<conversation-checkpoint>summary</conversation-checkpoint>" }] }],
+  })
+  const stored = (state: unknown) => [
+    { type: "user", id: "u1", text: "use tool" },
+    { type: "assistant", id: "a1", content: [{ type: "tool", id: "tool-1", name: "execute", state }] },
+  ]
+  const cases: [string, unknown, unknown][] = [
+    ["a completed tool part is read back from the session",
+      { status: "completed", input: {}, content: [{ type: "text", text: "from the session" }] },
+      { success: true, contentItems: [{ type: "inputText", text: "from the session" }] }],
+    ["a failed tool part returns its error",
+      { status: "error", input: {}, error: { type: "unknown", message: "boom" } },
+      { success: false, contentItems: [{ type: "inputText", text: "boom" }] }],
+    ["a result that can't be found is answered as a failure",
+      { status: "running", input: {}, metadata: {} },
+      { success: false, contentItems: [{ type: "inputText", text: TOOL_RESULT_LOST }] }],
+  ]
+  for (const [name, state, reply] of cases) {
+    test(name, async () => {
+      const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })
+      const bridge = new CodexBridge(fixture.manager, {
+        cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+        history: async () => stored(state),
+      })
+      try {
+        const model = bridge.model(fixture.profile, "gpt-test")
+        const initial = call("u1", "use tool")
+        expect((await drain((await model.doStream(initial)).stream)).at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+        const next = await drain((await model.doStream(compacted(initial))).stream)
+        expect(next.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["continued"])
+        expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+        const log = await fixture.log()
+        expect(log.filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([reply])
+        expect(log.filter((message) => message.method === "turn/start" || message.method === "turn/steer")).toHaveLength(1)
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
+  }
 })

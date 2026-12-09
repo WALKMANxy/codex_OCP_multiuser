@@ -80,6 +80,42 @@ export function resultFromPrompt(prompt: LanguageModelV3Prompt, expected: Readon
   return { results, following: latest < 0 ? [] : prompt.slice(latest + 1).filter((message) => message.role === "user") }
 }
 
+export const TOOL_RESULT_LOST = "OpenCode compacted the conversation and this tool's result could not be recovered. Run the tool again if you still need it."
+
+/**
+ * Finished tool results from OpenCode's stored session messages, by tool call ID: a compaction can
+ * drop them from the next request's prompt, but the stored tool parts keep them.
+ */
+export function storedToolResults(messages: readonly unknown[], ids: ReadonlySet<string>) {
+  const results = new Map<string, LanguageModelV3ToolResultOutput>()
+  for (let index = messages.length - 1; index >= 0 && results.size < ids.size; index--) {
+    const content = (messages[index] as { content?: unknown } | null)?.content
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      if (part?.type !== "tool" || typeof part.id !== "string" || !ids.has(part.id) || results.has(part.id)) continue
+      const output = storedOutput(part.state)
+      if (output) results.set(part.id, output)
+    }
+  }
+  return results
+}
+
+function storedOutput(state: any): LanguageModelV3ToolResultOutput | undefined {
+  if (state?.status === "error") {
+    const message = typeof state.error?.message === "string" && state.error.message ? state.error.message : "The OpenCode tool failed."
+    return { type: "error-text", value: message }
+  }
+  if (state?.status !== "completed" || !Array.isArray(state.content)) return
+  const value = state.content.flatMap((part: any): Extract<LanguageModelV3ToolResultOutput, { type: "content" }>["value"] => {
+    if (part?.type === "text" && typeof part.text === "string") return [{ type: "text", text: part.text }]
+    if (part?.type !== "file" || typeof part.uri !== "string") return []
+    return typeof part.mime === "string" && part.mime.startsWith("image/")
+      ? [{ type: "image-url", url: part.uri }]
+      : [{ type: "file-url", url: part.uri }]
+  })
+  return { type: "content", value: value.length ? value : [{ type: "text", text: "" }] }
+}
+
 export function toolFailure(text: string) {
   return { success: false, contentItems: [{ type: "inputText", text }] }
 }
