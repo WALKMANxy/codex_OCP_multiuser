@@ -27,8 +27,8 @@ const COMPACTION_TIMEOUT_MS = 10 * 60_000
 const NATIVE_TOOL_LOST = "Codex didn't report the end of this tool in time, so its result isn't shown here. It may still be running in Codex."
 /** How long Codex has to confirm it stopped a compaction past its deadline. */
 const COMPACTION_STOP_MS = 30_000
-const COMPACTION_HELD = "Codex didn't stop a compaction of this chat that ran out of time. The chat can't take messages until " +
-  "that compaction ends or Codex's app-server restarts (restarting OpenCode does it)."
+const COMPACTION_HELD = "Codex didn't stop a compaction of this chat's Codex thread that ran out of time, so the thread can't " +
+  "take messages until it ends. Reset the chat to go on in a new thread."
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a tool step waits for its model request's usage, which can arrive just after the call. */
 const STEP_USAGE_WAIT_MS = 1_000
@@ -344,7 +344,7 @@ export class CodexBridge {
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
   private readonly steeredMessages = new Map<string, Set<string>>()
   private readonly compacting = new Map<string, Promise<void>>()
-  /** Chats whose timed-out compaction Codex didn't confirm stopped, by the app-server running it. */
+  /** Codex threads (profile and thread ID) whose timed-out compaction Codex didn't confirm stopped, by the app-server running it. */
   private readonly heldCompactions = new Map<string, AppServerClient>()
   private readonly unsubscribe: () => void
   private disposed = false
@@ -948,8 +948,6 @@ export class CodexBridge {
       await active.done.promise
       if (run.interrupted) return this.finish(run)
     }
-    const held = this.heldCompactions.get(run.key)
-    if (held && !held.closed) throw new Error(COMPACTION_HELD)
     this.active.set(run.key, run)
     const prepared = async () => {
       try {
@@ -987,6 +985,7 @@ export class CodexBridge {
     if (run.interrupted || this.disposed) return this.finish(run)
     const { client } = run.lease
     if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
+    if (this.compactionHeld(run.profile.id, run.stored?.threadId)) throw new Error(COMPACTION_HELD)
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
     const input = await this.inputs(run, prompt)
     if (!input.length || run.interrupted || this.disposed) return this.finish(run)
@@ -1781,6 +1780,7 @@ export class CodexBridge {
     const stored = await this.threads.get(profile.id, sessionId)
     if (!stored?.threadId) throw new Error("This chat has no Codex thread yet")
     const { threadId } = stored
+    if (this.compactionHeld(profile.id, threadId)) throw new Error(COMPACTION_HELD)
     const lease = await this.servers.acquire(profile)
     const { client } = lease
     let unsubscribe = () => {}
@@ -1822,9 +1822,10 @@ export class CodexBridge {
           throw new Error("Codex took too long to compact this chat, so the compaction was stopped.")
         }
         held = true
-        this.heldCompactions.set(key, client)
+        const thread = `${profile.id}\0${threadId}`
+        this.heldCompactions.set(thread, client)
         void done.catch(() => {}).then(() => {
-          if (this.heldCompactions.get(key) === client) this.heldCompactions.delete(key)
+          if (this.heldCompactions.get(thread) === client) this.heldCompactions.delete(thread)
           unsubscribe()
           return unsubscribeThread()
         })
@@ -1836,6 +1837,12 @@ export class CodexBridge {
       if (!held) unsubscribe()
       lease.release()
     }
+  }
+
+  /** A timed-out compaction of the thread may still run (see runCompaction): no turn goes to it. */
+  private compactionHeld(profileId: string, threadId?: string) {
+    const client = threadId ? this.heldCompactions.get(`${profileId}\0${threadId}`) : undefined
+    return !!client && !client.closed
   }
 
   /**

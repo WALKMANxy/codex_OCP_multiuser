@@ -1252,6 +1252,33 @@ test("a compaction Codex doesn't confirm stopped fails clearly, holds no turn on
   }
 })
 
+test("Reset moves a chat whose Codex thread has an unconfirmed compaction to a new thread at once", async () => {
+  const fixture = await serverFixture({
+    handlers: { "thread/compact/start": { result: {}, turn: true, steps: [{ sleep: 3_000 }, { complete: "completed" }] } },
+    turns: [[delta("first"), { complete: "completed" }], [delta("fresh"), { complete: "completed" }]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), compactionStopMs: 100,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    await drain((await model.doStream(call("hi", "u1"))).stream)
+    await bridge.compact(fixture.profile, "chat", 50).catch(() => {})
+    const refused = await drain((await model.doStream(call("next", "u2"))).stream)
+    expect(refused.find((part) => part.type === "error")).toMatchObject({ error: { message: expect.stringMatching(/Reset the chat/) } })
+    // The old thread's compaction still runs; Reset leaves that thread behind.
+    await bridge.forget(fixture.profile.id, "chat")
+    const fresh = await drain((await model.doStream(call("again", "u3"))).stream)
+    expect(fresh.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["fresh"])
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start").map((message) => message.params.threadId)
+    expect(turns).toHaveLength(2)
+    expect(turns[1]).not.toBe(turns[0])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a step ended for a steer that no request comes back for stops the turn after a bound", async () => {
   const fixture = await serverFixture({ turns: [
     [delta("before"), { waitInterrupt: true }, { complete: "interrupted" }],
