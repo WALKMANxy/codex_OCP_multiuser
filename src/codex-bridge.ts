@@ -7,7 +7,7 @@ import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
-import { buildHandoff, checkpointSummary, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
+import { buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
@@ -954,15 +954,16 @@ export class CodexBridge {
     if (!input.length || run.interrupted || this.disposed) return this.finish(run)
     if (run.sessionId && includeHandoff) {
       const prior = promptHistory(options.prompt)
-      const history = run.userMessageId && needsSessionHistory(prior, run.stored)
+      const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
-      const handoff = buildHandoff(
-        (history && sessionHistory(history, run.userMessageId)) ?? prior, run.profile.id, run.stored,
-      )
+      const history = raw && sessionHistory(raw, run.userMessageId)
+      const handoff = buildHandoff(history ?? prior, run.profile.id, run.stored)
       if (handoff) {
         input.unshift(textInput(handoff.text))
         run.handoffCheckpoint = handoff.checkpoint
       }
+      const checkpoint = history && checkpointToCompact(prior, history, run.profile.id, run.stored)
+      if (checkpoint) await this.compactForCheckpoint(run, checkpoint)
     }
     if (run.interrupted || this.disposed) return this.finish(run)
     const handle = await this.resolveThread(run, client, desired, settings.codeMode === true, options)
@@ -1731,19 +1732,6 @@ export class CodexBridge {
   }
 
   /**
-   * OpenCode compacts the chat: Codex compacts its thread too, but only while the chat is idle, since
-   * `thread/compact/start` interrupts a running turn (Codex's own threshold covers that case). Never
-   * throws; a timeout or failure leaves OpenCode's compaction to go ahead on its own.
-   */
-  async compactIdle(profile: ProfileInfo, sessionId: string): Promise<void> {
-    const key = this.key(profile.id, sessionId)
-    const running = this.compacting.get(key)
-    if (running) return running.catch(() => {})
-    if (this.active.has(key) || this.continuations.has(key)) return
-    await this.compact(profile, sessionId).catch(() => {})
-  }
-
-  /**
    * Runs a compaction to its end, with a deadline: past it the compaction's turn is interrupted.
    * Without Codex confirming the stop in time, the thread's state is unknown, so the chat takes no
    * turn on it while that app-server runs (see execute), until Codex reports the compaction over.
@@ -1807,6 +1795,22 @@ export class CodexBridge {
       if (!held) unsubscribe()
       lease.release()
     }
+  }
+
+  /**
+   * OpenCode compacted the chat into a checkpoint this plugin made for the thread: Codex compacts
+   * the thread too, once, before the next turn (a run waiting for tool results never gets here).
+   */
+  private async compactForCheckpoint(run: Run, checkpoint: string) {
+    if (!run.sessionId || !run.stored) return
+    try {
+      await this.runCompaction(run.profile, run.sessionId, run.key, COMPACTION_TIMEOUT_MS)
+    } catch (error) {
+      if (error instanceof Error && error.message === COMPACTION_HELD) throw error
+      this.options.onBackgroundError?.(error)
+    }
+    run.stored = { ...run.stored, compactedCheckpoint: checkpoint }
+    await this.threads.set(run.profile.id, run.sessionId, run.stored)
   }
 
   /** Subagents running now in a chat (live status for the GUI). */

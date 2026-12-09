@@ -106,6 +106,19 @@ export function compactionCoverage(history: readonly HistoryMessage[], profileId
   return { profileId, threadId: stored.threadId }
 }
 
+/**
+ * The checkpoint a prompt starts from, when this plugin made it for the stored thread and Codex
+ * wasn't compacted for it yet: its compaction message ID. OpenCode prepares a summary ahead of
+ * time; only one applied to the prompt counts, so Codex compacts where OpenCode does.
+ */
+export function checkpointToCompact(prompt: readonly HistoryMessage[], history: readonly HistoryMessage[], profileId: string, stored?: StoredThread) {
+  const applied = prompt.findLast((message) => message.role === "checkpoint")
+  const made = history.findLast((message) => message.role === "checkpoint")
+  if (!applied || !made?.id || !stored?.threadId || made.text.trim() !== applied.text.trim()) return
+  if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactedCheckpoint) return
+  return made.id
+}
+
 function checkpointKey(message: HistoryMessage): string {
   return createHash("sha256").update(message.text.trim()).digest("hex")
 }

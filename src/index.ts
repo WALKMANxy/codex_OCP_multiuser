@@ -260,9 +260,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       // First, whatever model compacts and whoever answers: a Codex turn waiting for tool results
       // keeps them, since the next prompt may only have the checkpoint.
       bridge.captureToolResults(input.sessionID, input.messages)
-      const profile = available(input.model.providerID)
-      if (!profile || input.result) return
-      await bridge.compactIdle(profile, input.sessionID)
+      // OpenCode also calls this ahead of time to prepare a summary: Codex compacts its thread when
+      // the checkpoint is applied (see the bridge's compactForCheckpoint), not here.
+      if (!available(input.model.providerID) || input.result) return
       const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
       const coverage = await bridge.compactionCoverage(input.model.providerID, input.sessionID).catch(() => undefined)
       input.result = {

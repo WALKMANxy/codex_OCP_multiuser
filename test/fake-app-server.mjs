@@ -112,6 +112,15 @@ async function handle(msg) {
     case "account/read":
       send({ id: msg.id, result: scenario.account ?? { account: { type: "chatgpt", email: "alice@example.com", planType: "plus" }, requiresOpenaiAuth: true } })
       return
+    case "thread/compact/start": {
+      // Like Codex: the compaction runs as a turn of its own.
+      const turn = `turn-${++turnSeq}`
+      send({ id: msg.id, result: {} })
+      send({ method: "turn/started", params: { threadId: thread, turn: { id: turn, status: "inProgress", error: null, items: [] } } })
+      send({ method: "thread/compacted", params: { threadId: thread, turnId: turn } })
+      send({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "completed", error: null, items: [] } } })
+      return
+    }
     default:
       send({ id: msg.id, result: {} })
   }

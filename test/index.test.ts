@@ -179,23 +179,21 @@ test("signing out drops the account's rate limits and announces the empty snapsh
   }
 })
 
-test("OpenCode's compaction also compacts the Codex thread when the chat is idle, never over a running turn", async () => {
-  const fixture = await serverFixture({
-    handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
-    turns: [[{ complete: "completed" }], [{ waitInterrupt: true }, { complete: "interrupted" }]],
-  })
+test("Codex compacts its thread once OpenCode applies the plugin's checkpoint, not when the summary is prepared", async () => {
+  const fixture = await serverFixture({ turns: [[{ complete: "completed" }], [{ complete: "completed" }], [{ complete: "completed" }]] })
   const registrations = new Map<string, any>()
   const register = (key: string, value: any) => {
     registrations.set(key, value)
     return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
   }
+  let history: unknown[] = []
   const context = {
     location: { directory: fixture.dir },
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
     aisdk: { hook: register },
-    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }), context: async () => history },
     rpc: { register: (_: any, methods: any) => register("rpc", methods) },
     event: { async *subscribe() {} },
   }
@@ -206,26 +204,33 @@ test("OpenCode's compaction also compacts the Codex thread when the chat is idle
     const profileId = fixture.profile.id
     const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
     registrations.get("language")(binding)
-    const send = (id: string) => (binding as any).language.doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text: id }] }],
-      headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
-    })
-    const compaction = async () => {
-      const input: any = { model: { providerID: profileId }, sessionID: "chat", messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] }
-      await registrations.get("compaction")(input)
-      expect(input.result.summary).toContain("hello")
+    const tagged = (id: string, text: string) => ({ role: "user", content: [{ type: "text", text }], providerOptions: { codexMultiuser: { messageId: id } } })
+    const send = async (id: string, prompt: unknown[]) => {
+      const { stream } = await (binding as any).language.doStream({
+        prompt, headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
+      })
+      for await (const _ of stream) {}
     }
-    const compactions = async () => (await fixture.log()).filter((message) => message.method === "thread/compact/start").length
-    for await (const _ of (await send("u1")).stream) {}
-    await compaction()
-    expect(await compactions()).toBe(1)
+    const methods = async () => (await fixture.log()).map((message) => message.method).filter((method) => method === "thread/compact/start" || method === "turn/start")
+    history = [{ type: "user", id: "u1", text: "hello" }]
+    await send("u1", [tagged("u1", "hello")])
+    history.push({ type: "assistant", id: "a1", model: { providerID: profileId }, content: [{ type: "text", text: "hi there" }] })
 
-    const { stream } = await send("u2")
-    const reader = stream.getReader()
-    while ((await fixture.log()).filter((message) => message.method === "turn/start").length < 2) await new Promise((r) => setTimeout(r, 10))
-    await compaction()
-    expect(await compactions()).toBe(1)
-    await reader.cancel()
+    // OpenCode prepares the summary ahead of time (and may never use it): nothing reaches Codex.
+    const input: any = { model: { providerID: profileId }, sessionID: "chat", messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] }
+    await registrations.get("compaction")(input)
+    expect(input.result.summary).toContain("hello")
+    expect(await methods()).toEqual(["turn/start"])
+
+    // The checkpoint applied: the next turn starts from it, and Codex compacts first, once.
+    const summary = input.result.summary
+    history = [{ id: "c1", type: "compaction", status: "completed", summary, metadata: input.result.metadata }, { type: "user", id: "u2", text: "next" }]
+    const checkpoint = { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>${summary}</summary>\n</conversation-checkpoint>` }] }
+    await send("u2", [checkpoint, tagged("u2", "next")])
+    expect(await methods()).toEqual(["turn/start", "thread/compact/start", "turn/start"])
+    history.push({ type: "assistant", id: "a2", model: { providerID: profileId }, content: [{ type: "text", text: "ok" }] }, { type: "user", id: "u3", text: "again" })
+    await send("u3", [checkpoint, { role: "assistant", content: [{ type: "text", text: "ok" }] }, tagged("u3", "again")])
+    expect(await methods()).toEqual(["turn/start", "thread/compact/start", "turn/start", "turn/start"])
   } finally {
     await dispose?.()
     await fixture.dispose()

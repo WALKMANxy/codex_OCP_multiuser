@@ -11,6 +11,8 @@ export interface StoredThread {
   lastUserMessageId?: string
   lastCoveredUserMessageId?: string
   handoffCheckpoint?: string
+  /** The OpenCode checkpoint (its compaction message ID) Codex last compacted this thread for. */
+  compactedCheckpoint?: string
   codeMode?: boolean
   toolNames?: Record<string, string>
 }

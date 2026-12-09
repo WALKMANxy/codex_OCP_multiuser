@@ -110,7 +110,10 @@ test("a foreign compaction checkpoint is handed off once even after older messag
     await send([checkpoint("c1", "Already in Codex", coverage), user("u2", "After own summary")])
     await send([checkpoint("c2", "What the foreign model learned"), user("u3", "After foreign summary")])
     await send([checkpoint("c2", "What the foreign model learned"), user("u4", "Next turn")])
-    const turns = (await fixture.log()).filter((entry) => entry.method === "turn/start")
+    const log = await fixture.log()
+    // Codex compacts for its own checkpoint, once; a foreign one is handed off instead.
+    expect(log.filter((entry) => entry.method === "thread/compact/start")).toHaveLength(1)
+    const turns = log.filter((entry) => entry.method === "turn/start")
     expect(turns[1].params.input.map((part: { text: string }) => part.text)).toEqual(["After own summary"])
     expect(turns[2].params.input[0].text).toContain("[Conversation checkpoint]: What the foreign model learned")
     expect(turns[3].params.input.map((part: { text: string }) => part.text)).toEqual(["Next turn"])
