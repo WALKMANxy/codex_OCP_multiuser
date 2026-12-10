@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Codex compacts its thread where OpenCode compacted: once OpenCode applies its checkpoint, the next turn first has Codex compact, once per checkpoint. "Compacting context…" shows while it runs, and Stop interrupts it.
+- Each thread's own Codex compaction limit is set 2% of the window above OpenCode's compaction trigger (matching OpenCode 2.4.5's exact rule), as a backstop for growth during a long turn.
+
+### Changed
+- A message sent while Codex is working now shows in the chat where Codex read it, with Codex's answer after it. Before, it showed only after the whole reply, followed by an empty extra reply.
+
+### Fixed
+- A compaction could hold a chat forever. It now stops at its deadline. If Codex can't confirm the stop, only that Codex thread is held back, and Reset moves the chat to a new one.
+- The context meter showed wrong sizes during tool steps and compactions. Each step now reports the real context size, and usage taken while compacting is ignored.
+- OpenCode tool results are kept across a compaction, whichever model makes the summary. A result that is lost anyway is reported to Codex with a warning that the tool may already have run.
+- A Codex tool that never reports its end no longer keeps a step open, and a step's wait now ends before its OpenCode tool calls time out, even after a long approval.
+- Several edge cases where a message sent during a turn was dropped, sent twice, or left the run unfinished.
+
 ## 0.1.2 (2026-12-06)
 
 ### Changed
