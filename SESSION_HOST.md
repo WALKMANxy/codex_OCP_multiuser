@@ -29,6 +29,7 @@ interrupt, background terminals, sample, fork) is Codex's own code. Scripts and 
 | J | `thread/sample` `{expectedTurnId, allowInProgressTurn: true, prompt}` during a running turn | Answered in ~50–80 ms (fake model) from the **live** context: history, the running command's yield output, the in-flight poll and Codex's `<command_sessions>` note. Same prompt cache key as the thread. Not added to the thread (the next main request has no trace of it; `thread/turns/list` unchanged). Main turn untouched. Tools are offered: a sample that calls one returns `text: null`. |
 | J | `thread/sample` edge cases | Idle thread: `expectedTurnId` must be the latest finished turn ("sample source turn must be the latest finished turn"). In-progress turn without `allowInProgressTurn`: "sample source must be idle". Not loaded: "requires a loaded source"; after `thread/resume` it works. |
 | K | `thread/fork` `{ephemeral: true}` of a running thread | Works in ~60 ms, sees the live state; a turn on it answers. Heavier than a sample (a full turn with tools). |
+| L | A response with a function call, then (3 s later) a message | Codex runs the call while the response still streams: the message item starts while the command is in the foreground. `thread/tokenUsage/updated` for that request comes only once its tool calls returned (or yielded at 10 s). `backgroundTerminals/list` already lists a command in its foreground window (1 s in). |
 
 No native "side question" or "background this" request exists besides these. Other methods
 found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/*`,
@@ -65,11 +66,11 @@ found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/
 ## 3. Design
 
 ### 3.1 Background commands
-- **Shown as running, not stuck**: once Codex moves on past a command (a new model request
-  starts: reasoning, a message, a plan, a delivered steer) or the turn ends, a command still
-  running gets its tool result at once: the output so far and "still running in the
-  background". It no longer holds a steer's handover or a Code Mode step. When it ends within
-  the same turn, a line says so.
+- **Shown as running, not stuck**: once Codex moves on past a command (it reports the
+  request's usage, which it does only once the request's tool calls returned (L), or a steer
+  is delivered, or the turn ends), a command still running gets its tool result at once: the
+  output so far and "still running in the background". It no longer holds a steer's handover
+  or a Code Mode step. When it ends within the same turn, a line says so.
 - **Kept alive**: a chat's Codex thread with running commands holds a lease on its app-server,
   so the idle stop never kills them. Tracked from `commandExecution` items (started, completed,
   output) and reconciled with `thread/backgroundTerminals/list` (at the turn's end and every
@@ -83,6 +84,9 @@ found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/
 ### 3.2 Stop and hung work
 - **Stop** stays `turn/interrupt`: commands keep running (D, E) and stay in Running now. This
   is Codex's "move it out of the way": the answer ends at once, the command goes on.
+- If Codex doesn't confirm the stop in 10 s, the turn is abandoned as before; the app-server is
+  then stopped only if nobody uses it, and running commands count as users unless the server
+  doesn't answer at all (a hung server isn't kept for them).
 - **Hung command**: a command can't hold Codex (C); a model polling a hung one is freed by
   Stop (answer ends, command lives) or by Running now's Stop (command ends, answer goes on).
 
@@ -113,6 +117,14 @@ Each phase: its own commit on `feat/session-host`, tests that fail on the old co
 4. `/btw` via `thread/sample`. Done.
 5. Silence notice. Done.
 
+6. Review (fresh reviewer on `dev..HEAD`): six findings. Fixed with tests: commands were marked
+   "background" on a reasoning or message item that can come while they're in the foreground
+   (now: the request's usage, probe L); a hung app-server was kept forever by tracked commands;
+   Stop waited up to 20 s per unanswered side question; deleting a chat stopped its commands
+   before its turn (a command started in between was missed); a thread loaded only for a side
+   question stayed subscribed. Not a bug (probed): a command in its foreground window is already
+   in Codex's list, so the minute check doesn't drop it.
+
 Verified end to end with the plugin's own `CodexBridge` and `ServerManager` against the real
 `codex app-server` 0.174.0 (fake model provider, `D:\coding\wt\probes\codex\e2e-bridge.ts`):
 a command yielding at 10 s shows as running in the background and in Running now, an idle `/btw`
@@ -126,9 +138,8 @@ verified with a real model: the only signed-in profile had no quota left.
 - Subagent threads' own background terminals are not tracked (they live in their own threads).
 - The GUI's Running now Stop button is in `src/gui.tsx`; the shipped bundle (`dist`) needs a
   build to include it.
-- "Codex moved on" is read from the next model request's first item (reasoning, message, plan,
-  a delivered steer). A command running next to another tool of the same request (parallel
-  calls) is only marked once that request's tools all returned.
+- "Codex moved on" is read from the request's usage report. A provider that reports no usage
+  leaves a command shown as running until a steer is delivered or the turn ends.
 - A `/btw` queued behind another message that OpenCode delivers as one new turn (not a
   continuation) is not answered: only a turn's latest message starts it.
 - A real model may still try a tool for a side question despite the prompt; the reply then says
