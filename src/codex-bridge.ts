@@ -2025,7 +2025,7 @@ export function chatTitle(text: string): string {
  */
 export function titleFromRequest(text: string): string {
   const line = (value: string) => value.trim().split(/\r?\n/).find((part) => part.trim())?.trim().slice(0, 80) ?? ""
-  const current = /\nCurrent title: ([^\n]*)\n/.exec(text)?.[1]?.trim()
+  const current = /\nCurrent title: ([^\n]*)\nReply with only a different title\.\s*$/.exec(text)?.[1]?.trim()
   const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(text)?.[1]
   const conversation = /<conversation>\n([\s\S]*?)\n<\/conversation>/.exec(text)?.[1]
   const candidates: string[] = []

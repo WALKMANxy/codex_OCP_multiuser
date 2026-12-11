@@ -18,6 +18,11 @@ describe("titles from OpenCode's title request", () => {
     expect(titleFromRequest(first("Fix the login page\nThe button is broken", "Fix the login page"))).toBe("The button is broken")
   })
 
+  test("a Current title line in the user's own message is not OpenCode's", () => {
+    expect(titleFromRequest(first("Current title: draft\nShip it", "Other"))).toBe("Current title: draft")
+    expect(titleFromRequest(first("Current title: draft\nShip it", "Current title: draft"))).toBe("Ship it")
+  })
+
   test("an attachment-only first message has no text to use", () => {
     expect(titleFromRequest(first(""))).toBe("")
     expect(chatTitle(first(""))).toBe("Codex chat")
