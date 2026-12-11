@@ -7,7 +7,9 @@ import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
-import { buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, needsSessionHistory, promptHistory, sessionHistory } from "./handoff.js"
+import {
+  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, needsSessionHistory, parseSideQuestion, promptHistory, sessionHistory,
+} from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
 import type { ApprovalMode, ProfileInfo, ResolveProfilesOptions } from "./registry.js"
@@ -81,6 +83,45 @@ interface CommandWatch {
 export function shellBody(command: string): string {
   const match = /^\s*("[^"]*"|\S+)\s+(?:-NoProfile\s+|-NoLogo\s+)*(?:-Command|-c|-lc|\/c)\s+(['"])([\s\S]*)\2\s*$/i.exec(command)
   return match && /(?:^|[\\/"])(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"?$/i.test(match[1]) ? match[3] : command
+}
+
+/** How long a side question (/btw) may take before the chat stops waiting for it. */
+const SIDE_QUESTION_MS = 180_000
+const SIDE_USAGE = "Ask with /btw followed by your question. Codex answers it beside the conversation, without interrupting its work."
+const SIDE_NO_THREAD = "This chat has no Codex conversation yet, so there's nothing to ask about. Send it as a normal message."
+const SIDE_TOOL = "Codex wanted to use a tool to answer this side question. Send it as a normal message, or ask it differently."
+/** Side answers remembered per chat (sent with "send now", shown once). */
+const MAX_SIDE_ANSWERS = 64
+/** How long a turn's end waits for side answers asked in it before saying they're late. */
+const SIDE_WAIT_MS = 20_000
+const SIDE_LATE = "Codex hasn't answered this side question yet. Ask again in a moment."
+
+/** A side question as Codex gets it (`thread/sample`: one answer from the thread's context, never added to it). */
+function sidePrompt(question: string): string {
+  return `${question}\n\n(The user asks this on the side while you work. Answer briefly in plain text from what you already know; ` +
+    "don't call tools. This exchange is not added to the conversation.)"
+}
+
+/** A side answer shown inside a reply, with its question (it isn't right below the question there). */
+function sideAnswerText(question: string, answer: string): string {
+  const quoted = question.replace(/\s+/g, " ").trim()
+  return `/btw ${quoted.length > 200 ? `${quoted.slice(0, 199)}…` : quoted}\n\n${answer}`
+}
+
+/** The text of a user message, for /btw. */
+function messageText(message: UserMessage | undefined): string {
+  return message?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n") ?? ""
+}
+
+/** thread/sample errors meaning the sampled turn is no longer the one to use: ask again for the latest. */
+function sampleStale(error: unknown): boolean {
+  return error instanceof AppServerError && /latest finished turn|must be idle|loaded source|expected.*turn/i.test(error.message)
+}
+
+interface SideAnswer {
+  readonly question: string
+  readonly answer: Promise<string>
+  shown: boolean
 }
 
 function commandLabel(command: unknown): string {
@@ -239,6 +280,8 @@ interface Run {
   errorReported?: boolean
   interrupted?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
+  /** Side questions (/btw) delivered into this turn: its end shows their answers if not shown yet. */
+  sides?: SideAnswer[]
 }
 
 interface Step {
@@ -428,6 +471,8 @@ export class CodexBridge {
   private readonly heldRequests = new Map<AppServerClient, HeldRequest[]>()
   /** Commands running in chats' Codex threads, by "<profile>\0<thread>" (see CommandWatch). */
   private readonly commands = new Map<string, CommandWatch>()
+  /** Side questions (/btw) asked with "send now", by chat and inbox message ID (see steerSession). */
+  private readonly sideAnswers = new Map<string, Map<string, SideAnswer>>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -770,8 +815,25 @@ export class CodexBridge {
       // The turn ended before this request came: what it delivered starts the follow-up turn.
       const late = run.cleanEnd ? this.followingInput(run, options) : []
       for (const { id } of late) if (id) run.admitted.add(id)
-      for (const part of run.buffered.splice(0)) if (!late.length || part.type !== "finish") this.enqueue(run, part)
+      const sides = this.followingInput(run, options, true)
+      // The turn's finish goes last, after any side answers, unless a follow-up turn streams on.
+      let finish: Part | undefined
+      for (const part of run.buffered.splice(0)) {
+        if (part.type === "finish") finish = part
+        else this.enqueue(run, part)
+      }
       run.bufferedSize = 0
+      // Side questions it delivered: answered here (the turn they were asked in is over).
+      for (const { message, id } of sides) {
+        if (id) run.admitted.add(id)
+        const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", id)
+        if (entry.shown) continue
+        const text = await settleWithin(entry.answer, SIDE_WAIT_MS, options.abortSignal)
+        if (entry.shown || !run.step) continue
+        entry.shown = true
+        this.localText(run, sideAnswerText(entry.question, text ?? SIDE_LATE))
+      }
+      if (!late.length && (finish || sides.length)) this.enqueue(run, finish ?? { type: "finish", finishReason: { unified: "stop", raw: "side_question" }, usage: usageFor() })
       if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id })
       else this.closeStep(run)
       return
@@ -819,6 +881,12 @@ export class CodexBridge {
    * end (see finish), so a turn that ends meanwhile still starts the follow-up.
    */
   private async admit(run: Run, options: LanguageModelV3CallOptions) {
+    for (const { message, id } of this.followingInput(run, options, true)) {
+      if (id) run.admitted.add(id)
+      const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", id)
+      ;(run.sides ??= []).push(entry)
+      this.showSideInRun(run, entry)
+    }
     const queued: { input: UserInput[]; id?: string }[] = []
     for (const { message, id } of this.followingInput(run, options)) {
       if (run.interrupted) return
@@ -889,7 +957,7 @@ export class CodexBridge {
    * their IDs (tagged in the context hook), not by their place: OpenCode can add its own assistant
    * message after them (the reminder on a run's last step).
    */
-  private followingInput(run: Run, options: LanguageModelV3CallOptions) {
+  private followingInput(run: Run, options: LanguageModelV3CallOptions, sides = false) {
     const { prompt } = options
     const last = prompt.findLastIndex((message) => message.role === "user")
     const users = prompt.flatMap((message, index) => {
@@ -908,6 +976,8 @@ export class CodexBridge {
     return users.flatMap(({ message, index, id, summary }, position) => {
       if (position <= own || summary || !message.content.length) return []
       if (id ? run.admitted.has(id) || steered?.has(id) || (own < 0 && index < output) : index < output) return []
+      // Side questions (/btw) never go to Codex as messages: they are answered beside it.
+      if ((parseSideQuestion(messageText(message)) !== null) !== sides) return []
       return [{ message, id }]
     })
   }
@@ -1128,6 +1198,17 @@ export class CodexBridge {
       return this.finish(run)
     }
     if (run.interrupted || !("messages" in prompt ? prompt.messages.length : prompt.input.length)) return this.finish(run)
+    // A side question (/btw): answered beside the conversation, never a Codex turn of its own.
+    const side = !override && "messages" in prompt && prompt.messages.length === 1 ? parseSideQuestion(messageText(prompt.messages[0])) : null
+    if (side !== null) {
+      const entry = this.askSide(run, side, id)
+      if (!entry.shown) {
+        entry.shown = true
+        const text = await settleWithin(entry.answer, SIDE_QUESTION_MS, run.stopped.signal)
+        if (text !== undefined) this.localText(run, text)
+      }
+      return this.finish(run)
+    }
     if (id && this.steeredMessages.get(run.key)?.has(id)) {
       this.steeredMessages.get(run.key)?.delete(id)
       return this.finish(run)
@@ -1760,6 +1841,14 @@ export class CodexBridge {
       if (run.step || run.deliveredTools.size || run.detached) {
         for (const part of ended) this.emit(run, part)
         for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+        // Side questions delivered into this turn: their answers before its end, or a note.
+        for (const entry of run.sides ?? []) {
+          if (entry.shown) continue
+          const text = await settleWithin(entry.answer, SIDE_WAIT_MS)
+          if (entry.shown) continue
+          entry.shown = true
+          this.localText(run, sideAnswerText(entry.question, text ?? SIDE_LATE))
+        }
         const info = turn?.error?.codexErrorInfo
         if (info === "unauthorized") this.options.unauthorized?.(run.profile)
         if (error || (turn?.status === "failed" && !run.errorReported)) {
@@ -1837,6 +1926,94 @@ export class CodexBridge {
     return handle.client.request("thread/unsubscribe", { threadId: handle.threadId }, { timeoutMs: 5_000 }).catch(() => {})
   }
 
+  /**
+   * Asks Codex a side question about a chat (`thread/sample`: one answer from the thread's context,
+   * never added to it): from its running turn as it is now, else from its latest finished turn.
+   */
+  private async sideAnswer(profile: ProfileInfo, key: string, sessionId: string | undefined, question: string): Promise<string> {
+    if (!question) return SIDE_USAGE
+    const prompt = sidePrompt(question)
+    const sample = async (client: AppServerClient, threadId: string, turnId: string, live: boolean) => {
+      const result = await client.request<{ text?: string | null }>("thread/sample", {
+        threadId, expectedTurnId: turnId, prompt, ...(live ? { allowInProgressTurn: true } : {}),
+      }, { timeoutMs: SIDE_QUESTION_MS })
+      return typeof result?.text === "string" && result.text.trim() ? result.text.trim() : SIDE_TOOL
+    }
+    const active = this.active.get(key)
+    if (active?.handle && active.turnId && !active.finishing && !active.handle.client.closed) {
+      try {
+        return await sample(active.handle.client, active.handle.threadId, active.turnId, true)
+      } catch (error) {
+        // The turn ended meanwhile: the latest finished turn answers.
+        if (!sampleStale(error)) throw error
+      }
+    }
+    const stored = sessionId ? await this.threads.get(profile.id, sessionId) : undefined
+    if (!stored?.threadId) return SIDE_NO_THREAD
+    if (this.options.profileActive && !this.options.profileActive(profile)) throw new Error("The Codex profile is no longer active")
+    const lease = await this.servers.acquire(profile)
+    try {
+      const { client } = lease
+      const latest = async (): Promise<TurnInfo | undefined> => {
+        const live = this.handles.get(key)
+        if (live?.client === client && live.threadId === stored.threadId) {
+          const page = await client.request<{ data?: TurnInfo[] }>("thread/turns/list", {
+            threadId: stored.threadId, limit: 1, itemsView: "notLoaded",
+          }, { timeoutMs: 10_000 })
+          return page?.data?.[0]
+        }
+        // Not loaded in this app-server: Codex samples only a loaded thread.
+        const resumed = await client.request<{ thread?: { id?: string }; initialTurnsPage?: { data?: TurnInfo[] } | null }>("thread/resume", {
+          threadId: stored.threadId, excludeTurns: true, initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
+        })
+        if (resumed?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
+        return resumed.initialTurnsPage?.data?.[0]
+      }
+      for (let attempt = 0; ; attempt++) {
+        const turn = await latest()
+        if (!turn?.id) return SIDE_NO_THREAD
+        try {
+          return await sample(client, stored.threadId, turn.id, turn.status === "inProgress")
+        } catch (error) {
+          if (attempt > 0 || !sampleStale(error)) throw error
+        }
+      }
+    } finally {
+      lease.release()
+    }
+  }
+
+  /** The chat's side question for a message (one asked with "send now" is asked once). */
+  private askSide(run: Run, question: string, id?: string): SideAnswer {
+    const known = id ? this.sideAnswers.get(run.key)?.get(id) : undefined
+    if (known) return known
+    const entry: SideAnswer = {
+      question,
+      answer: this.sideAnswer(run.profile, run.key, run.sessionId, question)
+        .catch((error: unknown) => `Couldn't ask Codex: ${redactSecrets(error instanceof Error ? error.message : String(error))}`),
+      shown: false,
+    }
+    if (id) {
+      let answers = this.sideAnswers.get(run.key)
+      if (!answers) this.sideAnswers.set(run.key, answers = new Map())
+      answers.set(id, entry)
+      if (answers.size > MAX_SIDE_ANSWERS) answers.delete(answers.keys().next().value!)
+    }
+    return entry
+  }
+
+  /** Shows a side answer in a running turn's reply as soon as it is in, its question quoted. */
+  private showSideInRun(run: Run, entry: SideAnswer): void {
+    void entry.answer.then((text) => {
+      if (entry.shown || run.finishing || run.interrupted) return
+      // No reply to show it in right now: the turn's end or the message's own request shows it.
+      if (!run.step && !run.detached && !run.deliveredTools.size) return
+      entry.shown = true
+      for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+      this.localText(run, sideAnswerText(entry.question, text))
+    })
+  }
+
   private async steerRun(run: Run, input: UserInput[], id?: string, caller?: Run, signal?: AbortSignal): Promise<boolean> {
     const sent = id ? run.steered.get(id) : undefined
     if (sent) return sent
@@ -1866,6 +2043,14 @@ export class CodexBridge {
   steerSession(sessionId: string, id: string, text: string, signal?: AbortSignal): Promise<boolean> {
     const active = [...this.active.values()].filter((candidate) => candidate.sessionId === sessionId && !candidate.finishing)
     const run = active.length === 1 ? active[0] : undefined
+    const question = parseSideQuestion(text)
+    if (question !== null) {
+      // /btw with "send now": answered from the live turn, which goes on untouched; the answer shows
+      // in its reply. OpenCode delivers the message later: it's then neither sent nor answered again.
+      if (!run || run.userMessageId === id) return Promise.resolve(false)
+      this.showSideInRun(run, this.askSide(run, question, id))
+      return Promise.resolve(true)
+    }
     if (!run || run.userMessageId === id || !text.trim()) return Promise.resolve(false)
     return this.steerRun(run, [textInput(text)], id, undefined, signal).then((steered) => {
       if (steered) this.handOver(run, id)
@@ -1975,6 +2160,7 @@ export class CodexBridge {
       await this.unsubscribeThread(handle)
     }
     this.steeredMessages.delete(key)
+    this.sideAnswers.delete(key)
     const continuation = this.continuations.get(key)
     if (continuation) this.clearContinuation(continuation)
     if (!await this.threads.get(profileId, sessionId)) return
@@ -2212,6 +2398,23 @@ function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promis
   return Promise.race([promise.catch(() => undefined), give]).finally(() => {
     clearTimeout(timer)
     signal.removeEventListener("abort", stop)
+  })
+}
+
+/** A promise's value, or undefined past a time or once the signal aborts. */
+function settleWithin<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let stop = () => {}
+  const give = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms)
+    timer.unref?.()
+    stop = () => resolve(undefined)
+    if (signal?.aborted) stop()
+    else signal?.addEventListener("abort", stop, { once: true })
+  })
+  return Promise.race([promise, give]).finally(() => {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", stop)
   })
 }
 

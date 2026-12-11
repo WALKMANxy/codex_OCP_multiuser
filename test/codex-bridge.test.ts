@@ -1464,3 +1464,142 @@ describe("commands Codex keeps running in the background", () => {
     }
   })
 })
+
+describe("side questions (/btw) are answered beside the conversation", () => {
+  const sample = (text: string | null, steps: unknown[] = []) => ({ "thread/sample": { result: { sourceTurnId: "x", responseId: "r", text }, steps } })
+  const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+  const setup = async (scenario: unknown) => {
+    const fixture = await serverFixture(scenario)
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    return { fixture, bridge, model: bridge.model(fixture.profile, "gpt-test"), methods }
+  }
+
+  test("a /btw message on an idle chat samples its latest turn and starts no Codex turn", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("first answer"), { complete: "completed" }]],
+      handlers: { ...sample("All good, tests are green."), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("run the tests", "u1"))).stream)
+      const reply = await drain((await model.doStream(call("/btw is everything okay?", "u2"))).stream)
+      expect(texts(reply)).toEqual(["All good, tests are green."])
+      expect(reply.at(-1)).toMatchObject({ type: "finish" })
+      expect(await methods("turn/start")).toHaveLength(1)
+      const [asked] = await methods("thread/sample")
+      expect(asked.params).toMatchObject({ threadId: "thread-1", expectedTurnId: "turn-1" })
+      expect(asked.params.allowInProgressTurn).toBeUndefined()
+      expect(asked.params.prompt).toStartWith("is everything okay?")
+      // The next real message is a normal turn; Codex never got the side question.
+      await drain((await model.doStream(call("next", "u3"))).stream)
+      expect((await methods("turn/start")).map((message) => message.params.input.at(-1).text)).toEqual(["run the tests", "next"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a thread no longer loaded is resumed first; a chat without one gets a note", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }]],
+      handlers: {
+        ...sample("Resumed answer"),
+        "thread/resume": { result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [{ id: "turn-1", status: "completed", items: [] }] } } },
+      },
+    })
+    try {
+      const none = await drain((await model.doStream(call("/btw anything?", "u0", "fresh"))).stream)
+      expect(texts(none)).toEqual(["This chat has no Codex conversation yet, so there's nothing to ask about. Send it as a normal message."])
+      await drain((await model.doStream(call("hello", "u1"))).stream)
+      await fixture.manager.stop(fixture.profile.id)
+      const reply = await drain((await model.doStream(call("/btw what did you do?", "u2"))).stream)
+      expect(texts(reply)).toEqual(["Resumed answer"])
+      expect((await methods("thread/resume")).at(-1)?.params).toMatchObject({ threadId: "thread-1" })
+      expect((await methods("thread/sample")).map((message) => message.params.expectedTurnId)).toEqual(["turn-1"])
+      expect(await methods("turn/start")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("one delivered with a steered message into the running turn is answered there; only the other goes to Codex", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("before"), { sleep: 500 }, delta("after"), { complete: "completed" }]],
+      handlers: sample("Fine so far."),
+    })
+    const user = (text: string, messageId: string) => ({
+      role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+    })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      while (true) {
+        const { value } = await reader.read()
+        if (value?.type === "text-delta") break
+      }
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      while (!(await reader.read()).done) {}
+      // OpenCode's next request carries the steered message and a /btw queued with it.
+      const base = call("start", "u1")
+      const next: LanguageModelV3CallOptions = {
+        ...base, headers: { ...base.headers, "x-opencode-user-message-id": "inbox-2" },
+        prompt: [...base.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+          user("also this", "inbox-1"), user("/btw all fine?", "inbox-2")],
+      }
+      const rest = await drain((await model.doStream(next)).stream)
+      expect(texts(rest)).toEqual(["/btw all fine?\n\nFine so far.", "after"])
+      expect((await methods("turn/steer")).map((message) => message.params.input[0].text)).toEqual(["also this"])
+      expect(await methods("thread/sample")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("sent with send now during a turn: answered from the live turn in its reply, never steered, never asked twice", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("working"), { sleep: 400 }, delta(" done"), { complete: "completed" }]],
+      handlers: sample("Still compiling, no errors so far."),
+    })
+    try {
+      const reader = (await model.doStream(call("build it", "u1"))).stream.getReader()
+      const parts: LanguageModelV3StreamPart[] = []
+      while (!parts.some((part) => part.type === "text-delta")) parts.push((await reader.read()).value!)
+      expect(await bridge.steerSession("chat", "inbox-btw", "/btw how is it going?")).toBe(true)
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        parts.push(value)
+      }
+      expect(texts(parts)).toEqual(["working", "/btw how is it going?\n\nStill compiling, no errors so far.", " done"])
+      const [asked] = await methods("thread/sample")
+      expect(asked.params).toMatchObject({ threadId: "thread-1", expectedTurnId: "turn-1", allowInProgressTurn: true })
+      expect(await methods("turn/steer")).toHaveLength(0)
+      // OpenCode delivers the message after the turn: shown already, so nothing more.
+      const later = await drain((await model.doStream(call("/btw how is it going?", "inbox-btw"))).stream)
+      expect(texts(later)).toEqual([])
+      expect(await methods("thread/sample")).toHaveLength(1)
+      expect(await methods("turn/start")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a sample that tried a tool says so", async () => {
+    const { fixture, bridge, model } = await setup({
+      turns: [[{ complete: "completed" }]],
+      handlers: { ...sample(null), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("hello", "u1"))).stream)
+      expect(texts(await drain((await model.doStream(call("/btw check the logs", "u2"))).stream)))
+        .toEqual(["Codex wanted to use a tool to answer this side question. Send it as a normal message, or ask it differently."])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})

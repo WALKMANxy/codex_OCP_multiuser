@@ -227,3 +227,10 @@ test("handoff is bounded plain text; large history keeps the newest exchange and
   expect(handoff?.text).not.toContain("new request")
   expect(sessionHistory([user("different", "Different turn")], "unknown")).toBeUndefined()
 })
+
+test("side questions (/btw) stay out of a handoff's history, as boundaries only", () => {
+  const prompt = call([user("u1", "hello"), user("u2", "/btw are you there?"), assistant("a1", "other", "Yes."), user("u3", "go on")]).prompt
+  expect(promptHistory(prompt).filter((entry) => entry.role === "user").map((entry) => entry.text)).toEqual(["hello", ""])
+  expect(sessionHistory([user("u1", "hello"), user("u2", "/btw are you there?")])?.map((entry) => entry.text)).toEqual(["hello", ""])
+  expect(buildHandoff(promptHistory(prompt), "codex-default")?.text).not.toContain("are you there")
+})
