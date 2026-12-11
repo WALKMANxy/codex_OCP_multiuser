@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-11)
 
 ### Added
 - Codex compacts its thread where OpenCode compacted: once OpenCode applies its checkpoint, the next turn first has Codex compact, once per checkpoint. "Compacting context…" shows while it runs, and Stop interrupts it.
