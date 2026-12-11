@@ -105,11 +105,20 @@ found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/
 
 ## 4. Phases
 
-1. Probes and this doc.
-2. Background commands shown as running (translator).
-3. Background commands kept alive and in Running now with Stop.
-4. `/btw` via `thread/sample`.
-5. Silence notice.
+Each phase: its own commit on `feat/session-host`, tests that fail on the old code.
+
+1. Probes and this doc. Done.
+2. Background commands shown as running (translator). Done.
+3. Background commands kept alive (server lease) and in Running now with Stop. Done.
+4. `/btw` via `thread/sample`. Done.
+5. Silence notice. Done.
+
+Verified end to end with the plugin's own `CodexBridge` and `ServerManager` against the real
+`codex app-server` 0.174.0 (fake model provider, `D:\coding\wt\probes\codex\e2e-bridge.ts`):
+a command yielding at 10 s shows as running in the background and in Running now, an idle `/btw`
+and a send-now `/btw` are answered by `thread/sample`, the app-server outlives its 3 s idle time
+while the command runs, Running now's Stop ends it, and the idle stop then goes ahead. Not
+verified with a real model: the only signed-in profile had no quota left.
 
 ## 5. Known limits
 - A steered message still waits for a running `write_stdin` poll (up to 5 min): Codex reads
@@ -117,3 +126,10 @@ found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/
 - Subagent threads' own background terminals are not tracked (they live in their own threads).
 - The GUI's Running now Stop button is in `src/gui.tsx`; the shipped bundle (`dist`) needs a
   build to include it.
+- "Codex moved on" is read from the next model request's first item (reasoning, message, plan,
+  a delivered steer). A command running next to another tool of the same request (parallel
+  calls) is only marked once that request's tools all returned.
+- A `/btw` queued behind another message that OpenCode delivers as one new turn (not a
+  continuation) is not answered: only a turn's latest message starts it.
+- A real model may still try a tool for a side question despite the prompt; the reply then says
+  so (`thread/sample` returns no text).

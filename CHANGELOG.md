@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `/btw <question>` asks Codex without interrupting it (also with send now during a turn), answered from the live conversation with Codex's `thread/sample` and never added to it.
+- Running now lists the commands Codex keeps running in the background, with time since their last output and a Stop button for each.
+- A turn with no Codex event for 10 minutes gets a notice saying what still runs and how to get Codex back. Nothing is stopped.
+
+### Fixed
+- Commands Codex left running in the background (dev servers, long tests) were killed 10 minutes after the turn, when the idle Codex app-server was stopped. The app-server now stays while any runs.
+- A command still running in the background held a send-now message's placement for 30 seconds and a Code Mode step for minutes, then showed as never reported. It now shows as still running in the background as soon as Codex moves on.
+
 ## 0.1.3 (2026-12-11)
 
 ### Added
