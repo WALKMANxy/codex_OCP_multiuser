@@ -20,7 +20,7 @@ import {
   availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, storedToolResults, TOOL_NAMESPACE, TOOL_RESULT_LOST, TOOL_TIMEOUT_MS,
   TOOL_UNAVAILABLE, toolFailure, toolResponse, transcriptToolResults,
 } from "./tool-relay.js"
-import { TurnTranslator, type SubagentActivity } from "./turn-translator.js"
+import { formatDuration, TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
@@ -37,6 +37,8 @@ const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 const HISTORY_READ_MS = 5_000
 /** How long a steered message waits for the step's native tools before its hand-over is dropped. */
 const HANDOVER_WAIT_MS = 30_000
+/** A turn with no Codex event for this long gets a notice in its reply (nothing is stopped for silence). */
+const SILENCE_NOTICE_MS = 10 * 60_000
 /** How often a chat's running commands are checked against Codex's list of background terminals. */
 const COMMAND_CHECK_MS = 60_000
 /** A command this new may not be in Codex's list yet: a check leaves it alone. */
@@ -124,6 +126,15 @@ interface SideAnswer {
   shown: boolean
 }
 
+/** The notice a silent turn's reply gets: what still runs and how to get Codex back. Nothing was stopped. */
+export function silenceNotice(silentMs: number, commands: readonly { label: string; lastOutputAt: number }[], now = Date.now()): string {
+  const running = commands.slice(0, 3).map((command) => `\`${command.label}\` (no output for ${formatDuration(now - command.lastOutputAt)})`)
+  const what = running.length ? ` Still running: ${running.join(", ")}${commands.length > 3 ? ` and ${commands.length - 3} more` : ""}.` : ""
+  return `No output from Codex for ${formatDuration(silentMs)}. It isn't stopped.${what} To ask how it's going without ` +
+    "interrupting, send /btw and your question. Stop ends this answer and leaves commands running; Running now in the Codex " +
+    "popover can stop a command."
+}
+
 function commandLabel(command: unknown): string {
   const text = typeof command === "string" ? redactSecrets(shellBody(command)).replace(/\s+/g, " ").trim() : ""
   return text.length > 120 ? `${text.slice(0, 119)}…` : text || "command"
@@ -175,6 +186,8 @@ interface BridgeOptions {
   /** How often running commands are checked against Codex's list, and how new one may be to be spared (tests). */
   commandCheckMs?: number
   commandGraceMs?: number
+  /** How long a turn may be silent before its reply gets a notice (tests). */
+  silenceNoticeMs?: number
 }
 
 interface Handle {
@@ -282,6 +295,11 @@ interface Run {
   interruptTimer?: ReturnType<typeof setTimeout>
   /** Side questions (/btw) delivered into this turn: its end shows their answers if not shown yet. */
   sides?: SideAnswer[]
+  /** When Codex last reported anything for this turn (see watchSilence). */
+  lastEventAt?: number
+  silenceTimer?: ReturnType<typeof setTimeout>
+  /** The current silence already got its notice. */
+  silenceNoticed?: boolean
 }
 
 interface Step {
@@ -1363,6 +1381,34 @@ export class CodexBridge {
     }
     if (!run.finishing && turn.status !== "inProgress") void this.finish(run, turn)
     if (run.interrupted && !run.finishing) this.sendInterrupt(run)
+    run.lastEventAt ??= Date.now()
+    this.watchSilence(run)
+  }
+
+  /**
+   * A turn Codex reports nothing for in a long while (a model polling a hung command, a stuck
+   * request) is not stopped: its reply gets a notice saying what runs and how to get Codex back.
+   * Waiting on the user (an approval, an OpenCode tool) isn't silence.
+   */
+  private watchSilence(run: Run): void {
+    clearTimeout(run.silenceTimer)
+    if (run.finishing || this.disposed) return
+    const limit = this.options.silenceNoticeMs ?? SILENCE_NOTICE_MS
+    const silent = Date.now() - (run.lastEventAt ?? Date.now())
+    run.silenceTimer = setTimeout(() => {
+      run.silenceTimer = undefined
+      if (run.finishing || run.interrupted) return
+      const quiet = Date.now() - (run.lastEventAt ?? Date.now())
+      if (quiet >= limit && !run.silenceNoticed && !run.approvals.size && !run.pendingTools.size && (run.step || run.detached || run.deliveredTools.size)) {
+        run.silenceNoticed = true
+        for (const part of run.translator?.finish() ?? []) this.emit(run, part)
+        const threadId = run.handle?.threadId
+        const watch = threadId ? this.commands.get(`${run.profile.id}\0${threadId}`) : undefined
+        this.localText(run, silenceNotice(quiet, [...watch?.items.values() ?? []]))
+      }
+      this.watchSilence(run)
+    }, Math.max(limit - silent, Math.min(limit, 30_000)))
+    run.silenceTimer.unref?.()
   }
 
   private async resolveThread(run: Run, client: AppServerClient, desired: TurnSettings, codeMode: boolean, options: LanguageModelV3CallOptions): Promise<Handle> {
@@ -1430,6 +1476,8 @@ export class CodexBridge {
   }
 
   private dispatch(run: Run, method: string, params: any): void {
+    run.lastEventAt = Date.now()
+    run.silenceNoticed = false
     if (!run.turnId) run.early.push({ method, params })
     else this.notification(run, method, params)
   }
@@ -1826,6 +1874,7 @@ export class CodexBridge {
     const handle = run.handle
     try {
       clearTimeout(run.interruptTimer)
+      clearTimeout(run.silenceTimer)
       clearTimeout(run.toolFlush)
       if (handle) this.routes.get(handle.client)?.delete(handle.threadId)
       if (handle) for (const id of run.children.keys()) this.routes.get(handle.client)?.delete(id)

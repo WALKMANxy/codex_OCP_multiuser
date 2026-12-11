@@ -1603,3 +1603,26 @@ describe("side questions (/btw) are answered beside the conversation", () => {
     }
   })
 })
+
+test("a turn silent for long gets a notice naming what runs, and is not stopped", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "npm test", commandActions: [], cwd: ".", processId: "9", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }), delta("testing"), { sleep: 900 }, delta(" passed"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), silenceNoticeMs: 300,
+  })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("run the tests", "u1"))).stream)
+    const texts = parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+    expect(texts).toHaveLength(3)
+    expect(texts[0]).toBe("testing")
+    expect(texts[1]).toStartWith("No output from Codex for 0s. It isn't stopped. Still running: `npm test` (no output for 0s).")
+    expect(texts[2]).toBe(" passed")
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    expect((await fixture.log()).some((message) => message.method === "turn/interrupt")).toBe(false)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
