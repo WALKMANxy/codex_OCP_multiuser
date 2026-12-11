@@ -1101,6 +1101,39 @@ test("a steer during a native command ends the step only after the command's res
   }
 })
 
+test("a command Codex left running in the background doesn't hold a steer's hand-over", async () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }),
+    // The exec yielded: Codex samples the model again while the command runs on.
+    notify("item/started", { item: { type: "reasoning", id: "r1", summary: [], content: [] } }),
+    delta("before"), { sleep: 3_000 }, delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), handOverWaitMs: 2_000,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    const first: LanguageModelV3StreamPart[] = []
+    while (!first.some((part) => part.type === "text-delta")) first.push((await reader.read()).value!)
+    const steered = Date.now()
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      first.push(value)
+    }
+    // Ended for the message at once, not after the command or the hand-over's bound.
+    expect(Date.now() - steered).toBeLessThan(1_500)
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+    expect(first.find((part) => part.type === "tool-result")).toMatchObject({ toolCallId: "cmd-bg", isError: false, result: { status: "background" } })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("a steer hand-over gives up after a bound when a native command runs long, and the step streams on", async () => {
   const command = { type: "commandExecution", id: "cmd-1", command: "sleep", commandActions: [], cwd: "." }
   const fixture = await serverFixture({ turns: [[

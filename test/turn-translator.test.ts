@@ -168,6 +168,48 @@ describe("TurnTranslator", () => {
   })
 
   describe("commandExecution", () => {
+    const command = (id: string, extra: Record<string, unknown> = {}) => ({
+      type: "commandExecution", id, command: "npm run dev", cwd: "/p", processId: "41", source: "unifiedExecStartup",
+      status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null, ...extra,
+    })
+    const results = (parts: any[]) => parts.filter((part) => part.type === "tool-result")
+    const lines = (parts: any[]) => parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta).join("")
+
+    test("a command still running when Codex moves on is shown as running in the background", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      tr.handle("item/started", { ...base(), item: command("cmd-bg") })
+      tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "cmd-bg", delta: "listening on 3000" })
+      expect(tr.hasOpenTools()).toBe(true)
+      // The model's next request: the command yielded and runs on.
+      const moved = tr.handle("item/started", { ...base(), item: { type: "reasoning", id: "r-9", summary: [], content: [] } })
+      expect(results(moved)).toEqual([expect.objectContaining({
+        toolCallId: "cmd-bg", isError: false,
+        result: { output: "listening on 3000\n\nStill running in the background. Codex can check on it later; Running now in the Codex popover can stop it.", status: "background" },
+      })])
+      expect(tr.hasOpenTools()).toBe(false)
+      // Its end, later in the turn, is a line (the tool call already has its result).
+      const ended = tr.handle("item/completed", { ...base(), item: command("cmd-bg", { status: "completed", exitCode: 0, durationMs: 65_000 }) })
+      expect(results(ended)).toEqual([])
+      expect(lines([...ended, ...tr.finish()])).toBe("✓ Background command npm run dev finished (exit 0) after 1m 5s\n")
+    })
+
+    test("a command still running when the turn ends (or is stopped) gets a result saying it goes on", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      tr.handle("item/started", { ...base(), item: command("cmd-fg") })
+      const ended = tr.endTurn()
+      expect(results(ended)).toEqual([expect.objectContaining({ toolCallId: "cmd-fg", isError: false, result: expect.objectContaining({ status: "background" }) })])
+      expect(tr.hasOpenTools()).toBe(false)
+    })
+
+    test("a command that ends before Codex moves on keeps its normal result", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      tr.handle("item/started", { ...base(), item: command("cmd-1") })
+      const done = tr.handle("item/completed", { ...base(), item: command("cmd-1", { status: "completed", exitCode: 0, aggregatedOutput: "ok", durationMs: 5 }) })
+      expect(results(done)).toEqual([expect.objectContaining({ result: { output: "ok", exitCode: 0, durationMs: 5 } })])
+      expect(results(tr.handle("item/started", { ...base(), item: { type: "agentMessage", id: "m", text: "" } }))).toEqual([])
+      expect(results(tr.endTurn())).toEqual([])
+    })
+
     test("emits bash card, buffers outputDelta, and settles with exitCode and durationMs", () => {
       const tr = new TurnTranslator({ threadId: THREAD })
       const started = tr.handle("item/started", {
