@@ -27,12 +27,12 @@ const sessionInput = {
   required: ["profileId", "sessionID"],
   additionalProperties: false,
 } as const
-/** A subagent running now in a chat (live status; never stored). */
+/** A subagent or a command running now in a chat (live status; never stored). */
 const activityItem = {
   type: "object",
   properties: {
-    id: str, kind: { type: "string", enum: ["subagent"] }, label: str, description: str,
-    startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str,
+    id: str, kind: { type: "string", enum: ["subagent", "command"] }, label: str, description: str,
+    startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str, quietSince: { type: "number" },
   },
   required: ["id", "kind", "label", "startedAt", "tools"],
   additionalProperties: false,
@@ -161,6 +161,10 @@ export const CodexMultiuserRpc = Rpc.define({
     getUsage: {
       input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
       output: usage,
+    },
+    stopCommand: {
+      input: { ...sessionInput, properties: { ...sessionInput.properties, id: str }, required: ["profileId", "sessionID", "id"] },
+      output: ok,
     },
     getActivity: {
       input: sessionInput,

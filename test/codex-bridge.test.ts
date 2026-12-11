@@ -1391,3 +1391,76 @@ test("a step ended for a steer that no request comes back for stops the turn aft
     await fixture.dispose()
   }
 })
+
+describe("commands Codex keeps running in the background", () => {
+  const command = {
+    type: "commandExecution", id: "cmd-bg", command: String.raw`"C:\Program Files\PowerShell\pwsh.exe" -Command 'npm run dev'`,
+    commandActions: [], cwd: ".", processId: "4242", source: "unifiedExecStartup", status: "inProgress",
+  }
+  const ended = notify("item/completed", { item: { ...command, status: "failed", exitCode: -1 } })
+  const setup = async (scenario: unknown, checks: { commandCheckMs?: number; commandGraceMs?: number } = {}) => {
+    const fixture = await serverFixture(scenario, 300)
+    const events: any[][] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), ...checks,
+      onActivity: (_profileId, _sessionId, items) => events.push([...items]),
+    })
+    let exited = false
+    fixture.manager.subscribe({ exit: () => { exited = true } })
+    return { fixture, bridge, events, exited: () => exited }
+  }
+
+  test("one still running when the turn ends keeps its app-server, shows in Running now and can be stopped", async () => {
+    const { fixture, bridge, events, exited } = await setup({
+      turns: [[notify("item/started", { item: command }), delta("started"), { complete: "completed" }]],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [ended] } },
+    })
+    try {
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("start the dev server", "u1"))).stream)
+      const running = bridge.getActivity(fixture.profile.id, "chat")
+      expect(running).toEqual([expect.objectContaining({ kind: "command", label: "npm run dev", tools: 0 })])
+      expect(events.at(-1)).toEqual(running)
+      // Past the server's idle time: the command's process would die with it.
+      await sleep(700)
+      expect(exited()).toBe(false)
+      expect(await bridge.stopCommand(fixture.profile.id, "chat", running[0].id)).toBe(true)
+      expect((await fixture.log()).find((message) => message.method === "thread/backgroundTerminals/terminate")?.params)
+        .toEqual({ threadId: "thread-1", processId: "4242" })
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(events.at(-1)).toEqual([])
+      // Nothing runs any more: the idle stop goes ahead.
+      while (!exited() && Date.now() - start < 3_000) await sleep(20)
+      expect(exited()).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("its end after the turn releases the app-server; Codex's list drops one whose end never came", async () => {
+    const { fixture, bridge, exited } = await setup({
+      turns: [[notify("item/started", { item: command }), notify("item/started", { item: { ...command, id: "cmd-lost", processId: "77" } }),
+        { complete: "completed" }, { sleep: 600 }, ended]],
+      handlers: { "thread/backgroundTerminals/list": { result: { data: [{ itemId: "cmd-bg", processId: "4242", command: "npm run dev" }], nextCursor: null } } },
+    }, { commandCheckMs: 100, commandGraceMs: 150 })
+    try {
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+      // Both are too new to be dropped by the turn's-end check.
+      expect(bridge.getActivity(fixture.profile.id, "chat").map((item) => item.id)).toEqual(["thread-1:cmd-bg", "thread-1:cmd-lost"])
+      // Codex no longer runs cmd-lost (no end reported): a later check drops it.
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length > 1 && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat").map((item) => item.id)).toEqual(["thread-1:cmd-bg"])
+      expect(exited()).toBe(false)
+      // cmd-bg's end comes after the turn: nothing runs, the idle stop goes ahead.
+      while (!exited() && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(exited()).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})

@@ -52,6 +52,7 @@ interface Client {
   setupSandbox: Call<{ profileId: string; mode: "elevated" | "unelevated" }, { ok: boolean }>
   getUsage: Call<{ profileId: string; force?: boolean }, Usage>
   getActivity: Call<{ profileId: string; sessionID: string }, { readonly items: readonly Activity[] }>
+  stopCommand: Call<Session & { id: string }, { ok: boolean }>
   getChatDefaults: Call<Record<string, never>, ChatDefaults>
   setChatDefaults: Call<Partial<ChatDefaults>, ChatDefaults>
   suggestProfile: Call<{ name?: string; id?: string }, Suggestion>
@@ -63,15 +64,25 @@ interface Client {
   }
 }
 
-/** A Codex subagent running now in a chat (live status from the server; never stored). */
+/** A Codex subagent or command running now in a chat (live status from the server; never stored). */
 interface Activity {
   readonly id: string
-  readonly kind: "subagent"
+  readonly kind: "subagent" | "command"
   readonly label: string
   readonly description?: string
   readonly startedAt: number
   readonly tools: number
   readonly lastAction?: string
+  /** A command: when it last printed anything (absent while it prints). */
+  readonly quietSince?: number
+}
+
+/** "2 agents", "1 command", "3 running" (agents and commands). */
+function runningLabel(items: readonly Activity[]): string {
+  const n = items.length
+  if (items.every((item) => item.kind === "subagent")) return `${n} ${n === 1 ? "agent" : "agents"}`
+  if (items.every((item) => item.kind === "command")) return `${n} ${n === 1 ? "command" : "commands"}`
+  return `${n} running`
 }
 
 /** `45s`, `4m 12s`, `1h 3m`. */
@@ -575,6 +586,23 @@ export default Plugin.define({
         const res = await rpc().setFast({ ...session(), fast: v }, opts(directory()))
         setChat({ ...(chat() ?? { mode: mode(), codeMode: codeMode() }), fast: res.fast })
       })
+      // A command's Stop: Codex ends that process only; the chat and its other work go on.
+      const [stopping, setStopping] = createSignal<ReadonlySet<string>>(new Set())
+      const stopCommand = async (item: Activity) => {
+        if (stopping().has(item.id)) return
+        setStopping(new Set([...stopping(), item.id]))
+        try {
+          const { ok } = await rpc().stopCommand({ ...session(), id: item.id }, opts(directory()))
+          if (!ok) ctx.toast.show({ title: "The command had already ended", variant: "default" })
+        } catch (err) {
+          toastError("Couldn't stop the command", err)
+        } finally {
+          const next = new Set(stopping())
+          next.delete(item.id)
+          setStopping(next)
+          loadActivity(sessionID(), profileId(), directory())
+        }
+      }
       const reset = () => run("reset", async () => {
         await rpc().resetSession(session(), opts(directory()))
         await loadChat(sessionID(), profileId(), directory())
@@ -637,7 +665,7 @@ export default Plugin.define({
             <div class="cxm-sec">
               <button type="button" class="cxm-sec-head cxm-sec-toggle" aria-expanded={runningOpen()} onClick={() => setRunningOpen(!runningOpen())}>
                 <span class="cxm-sec-title"><span class="cxm-caret" data-open={runningOpen()} aria-hidden="true">▸</span> Running now</span>
-                <span class="cxm-sec-title">{running().length} {running().length === 1 ? "agent" : "agents"}</span>
+                <span class="cxm-sec-title">{runningLabel(running())}</span>
               </button>
               <Show when={runningOpen()}>
               <For each={running()}>
@@ -650,8 +678,14 @@ export default Plugin.define({
                         {formatElapsed(clock() - item.startedAt)}
                         {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
                       </span>
+                      <Show when={item.kind === "command"}>
+                        <ctx.ui.Button size="small" variant="neutral" disabled={stopping().has(item.id)} onClick={() => void stopCommand(item)}>
+                          Stop
+                        </ctx.ui.Button>
+                      </Show>
                     </div>
                     <Show when={item.lastAction}>{(action) => <span class="cxm-act-action" title={action()}>{action()}</span>}</Show>
+                    <Show when={item.quietSince}>{(since) => <span class="cxm-act-action">No output for {formatElapsed(clock() - since())}</span>}</Show>
                   </div>
                 )}
               </For>
@@ -718,9 +752,9 @@ export default Plugin.define({
           queueMicrotask(() => loadActivity(sessionID, providerID, directory))
         }
         // Running subagents: "3 agents · Auto" (live status; the chat only has start/finish lines).
-        const runningCount = readActivity()?.length ?? 0
+        const runningItems = readActivity() ?? []
         const modeLabel = MODE_LABEL[readChat()?.mode ?? defaults()?.mode ?? "auto"]
-        const label = runningCount > 0 ? `${runningCount} ${runningCount === 1 ? "agent" : "agents"} · ${modeLabel}` : modeLabel
+        const label = runningItems.length > 0 ? `${runningLabel(runningItems)} · ${modeLabel}` : modeLabel
         const account = readAccount()
         const usage = readUsage()
         let tone: ComposerPillTone | undefined = account?.signInRequired ? "warning" : undefined

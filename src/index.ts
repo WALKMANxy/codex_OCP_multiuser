@@ -405,6 +405,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         const { profileId, sessionID } = input as ProfileInput & { sessionID: string }
         return { items: bridge.getActivity(profileId, sessionID) }
       },
+      stopCommand: async (input) => {
+        const { profileId, sessionID, id } = input as SessionInput & { id: string }
+        profileFor(profileId)
+        return { ok: await bridge.stopCommand(profileId, sessionID, id) }
+      },
       getChatDefaults: async () => defaults,
       setChatDefaults: async (input) => {
         const raw = (input ?? {}) as Record<string, unknown>

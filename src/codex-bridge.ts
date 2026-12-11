@@ -35,6 +35,58 @@ const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 const HISTORY_READ_MS = 5_000
 /** How long a steered message waits for the step's native tools before its hand-over is dropped. */
 const HANDOVER_WAIT_MS = 30_000
+/** How often a chat's running commands are checked against Codex's list of background terminals. */
+const COMMAND_CHECK_MS = 60_000
+/** A command this new may not be in Codex's list yet: a check leaves it alone. */
+const COMMAND_GRACE_MS = 5_000
+
+/** A command running in a chat's Codex thread (a unified exec process; live status, never stored). */
+export interface CommandActivity {
+  readonly id: string
+  readonly kind: "command"
+  label: string
+  description?: string
+  readonly startedAt: number
+  tools: number
+  /** When it last printed anything (absent while it is printing). */
+  quietSince?: number
+}
+export type Activity = SubagentActivity | CommandActivity
+
+interface WatchedCommand {
+  readonly itemId: string
+  processId?: string
+  label: string
+  readonly startedAt: number
+  lastOutputAt: number
+}
+
+/**
+ * The commands running in one Codex thread of a chat. While any runs, the watch holds a lease on
+ * the app-server: its idle stop would kill them (an app-server's exit ends its processes).
+ */
+interface CommandWatch {
+  readonly key: string
+  /** "<profile>|<session>", as the live status. */
+  readonly chatKey: string
+  readonly profileId: string
+  readonly client: AppServerClient
+  readonly threadId: string
+  readonly items: Map<string, WatchedCommand>
+  lease?: ServerLease
+  timer?: ReturnType<typeof setTimeout>
+}
+
+/** The command a shell wrapper runs (`"…pwsh.exe" -Command '…'`, `bash -lc "…"`), else the line. */
+export function shellBody(command: string): string {
+  const match = /^\s*("[^"]*"|\S+)\s+(?:-NoProfile\s+|-NoLogo\s+)*(?:-Command|-c|-lc|\/c)\s+(['"])([\s\S]*)\2\s*$/i.exec(command)
+  return match && /(?:^|[\\/"])(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"?$/i.test(match[1]) ? match[3] : command
+}
+
+function commandLabel(command: unknown): string {
+  const text = typeof command === "string" ? redactSecrets(shellBody(command)).replace(/\s+/g, " ").trim() : ""
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text || "command"
+}
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
@@ -67,8 +119,8 @@ interface BridgeOptions {
   assertPermission?(input: ApprovalInput): Promise<void>
   cancelPermission?(sessionId: string, approvalId: string): Promise<void>
   onBackgroundError?(error: unknown): void
-  /** Running subagents of a chat changed (throttled; an empty list once nothing runs). */
-  onActivity?(profileId: string, sessionId: string, items: readonly SubagentActivity[]): void
+  /** Running subagents and commands of a chat changed (throttled; an empty list once nothing runs). */
+  onActivity?(profileId: string, sessionId: string, items: readonly Activity[]): void
   toolTimeoutMs?: number
   /** How long a continuation reads OpenCode's session for tool results its request lacks (tests). */
   historyReadMs?: number
@@ -79,6 +131,9 @@ interface BridgeOptions {
   /** How long a request from a not-yet-adopted thread waits (tests). */
   heldRequestMs?: number
   interruptTimeoutMs?: number
+  /** How often running commands are checked against Codex's list, and how new one may be to be spared (tests). */
+  commandCheckMs?: number
+  commandGraceMs?: number
 }
 
 interface Handle {
@@ -371,12 +426,15 @@ export class CodexBridge {
    * little for the turn to adopt it (then take the normal checks), and are declined if it doesn't.
    */
   private readonly heldRequests = new Map<AppServerClient, HeldRequest[]>()
+  /** Commands running in chats' Codex threads, by "<profile>\0<thread>" (see CommandWatch). */
+  private readonly commands = new Map<string, CommandWatch>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
     this.attachments = new AttachmentStore(options.paths)
     this.unsubscribe = servers.subscribe({
-      notification: (_, client, method, params) => {
+      notification: (profile, client, method, params) => {
+        this.watchCommand(profile.id, client, method, params)
         const routes = this.routes.get(client)
         if (method === "thread/started") {
           this.lineage(client, params)
@@ -412,8 +470,143 @@ export class CodexBridge {
         this.held.delete(client)
         for (const request of this.heldRequests.get(client) ?? []) clearTimeout(request.timer)
         this.heldRequests.delete(client)
+        // Its processes ended with it.
+        for (const watch of [...this.commands.values()]) if (watch.client === client) this.dropWatch(watch)
       },
     })
+  }
+
+  /**
+   * Follows the commands of chats' Codex threads: started in a chat's turn, until Codex reports
+   * their end (also after the turn: unified exec keeps them running past it and past Stop).
+   */
+  private watchCommand(profileId: string, client: AppServerClient, method: string, params: any): void {
+    if (method !== "item/started" && method !== "item/completed" && method !== "item/commandExecution/outputDelta") return
+    const threadId = params?.threadId
+    if (typeof threadId !== "string") return
+    const key = `${profileId}\0${threadId}`
+    let watch = this.commands.get(key)
+    if (watch && watch.client !== client) {
+      this.dropWatch(watch)
+      watch = undefined
+    }
+    if (method === "item/commandExecution/outputDelta") {
+      const item = watch?.items.get(params.itemId)
+      if (item) {
+        const quiet = Date.now() - item.lastOutputAt > 60_000
+        item.lastOutputAt = Date.now()
+        if (quiet) this.pushActivity(watch!.chatKey)
+      }
+      return
+    }
+    const item = params.item
+    if (item?.type !== "commandExecution" || typeof item.id !== "string" || !item.id) return
+    if (method === "item/completed") {
+      if (watch?.items.delete(item.id)) this.commandsChanged(watch)
+      return
+    }
+    const run = this.routes.get(client)?.get(threadId)
+    if (!run?.sessionId || run.handle?.threadId !== threadId || run.handle.client !== client || watch?.items.has(item.id)) return
+    if (!watch) {
+      watch = { key, chatKey: `${profileId}|${run.sessionId}`, profileId, client, threadId, items: new Map() }
+      this.commands.set(key, watch)
+    }
+    const now = Date.now()
+    watch.items.set(item.id, {
+      itemId: item.id, label: commandLabel(item.command), startedAt: now, lastOutputAt: now,
+      ...(typeof item.processId === "string" && item.processId ? { processId: item.processId } : {}),
+    })
+    this.commandsChanged(watch)
+  }
+
+  /** A watch's commands changed: its lease, its checks and the chat's live status follow. */
+  private commandsChanged(watch: CommandWatch): void {
+    if (this.commands.get(watch.key) !== watch) return
+    if (!watch.items.size) return this.dropWatch(watch)
+    watch.lease ??= this.servers.hold(watch.profileId, watch.client)
+    this.scheduleCommandCheck(watch)
+    this.pushActivity(watch.chatKey)
+  }
+
+  private dropWatch(watch: CommandWatch): void {
+    if (this.commands.get(watch.key) === watch) this.commands.delete(watch.key)
+    clearTimeout(watch.timer)
+    watch.timer = undefined
+    watch.items.clear()
+    watch.lease?.release()
+    watch.lease = undefined
+    this.pushActivity(watch.chatKey)
+  }
+
+  private scheduleCommandCheck(watch: CommandWatch, ms = this.options.commandCheckMs ?? COMMAND_CHECK_MS): void {
+    if (watch.timer || !watch.items.size || this.disposed) return
+    watch.timer = setTimeout(() => {
+      watch.timer = undefined
+      void this.checkCommands(watch)
+    }, ms)
+    watch.timer.unref?.()
+  }
+
+  /**
+   * Reconciles a watch with Codex's own list of the thread's background terminals: a command Codex
+   * no longer runs (its end never reported) is dropped, so nothing keeps the app-server for it.
+   */
+  private async checkCommands(watch: CommandWatch): Promise<void> {
+    if (this.commands.get(watch.key) !== watch) return
+    try {
+      const live = new Map<string, { processId?: string; command?: string }>()
+      let cursor: string | undefined
+      for (let page = 0; page < 20; page++) {
+        const result = await watch.client.request<{ data?: any[]; nextCursor?: string | null }>(
+          "thread/backgroundTerminals/list", { threadId: watch.threadId, ...(cursor ? { cursor } : {}) }, { timeoutMs: 5_000 },
+        )
+        for (const terminal of result?.data ?? []) {
+          if (typeof terminal?.itemId === "string") live.set(terminal.itemId, { processId: terminal.processId, command: terminal.command })
+        }
+        cursor = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined
+        if (!cursor) break
+      }
+      if (this.commands.get(watch.key) !== watch) return
+      const now = Date.now()
+      for (const [id, item] of watch.items) {
+        const terminal = live.get(id)
+        if (terminal) {
+          if (!item.processId && typeof terminal.processId === "string") item.processId = terminal.processId
+          if (typeof terminal.command === "string" && terminal.command.trim()) item.label = commandLabel(terminal.command)
+        } else if (now - item.startedAt >= (this.options.commandGraceMs ?? COMMAND_GRACE_MS)) watch.items.delete(id)
+      }
+    } catch (error) {
+      // Codex refused (the thread isn't loaded, an older Codex): nothing it runs can be followed.
+      if (watch.client.closed || (error instanceof AppServerError && error.code !== undefined)) watch.items.clear()
+    }
+    this.commandsChanged(watch)
+  }
+
+  /** Commands running in a chat (live status). */
+  private commandActivity(chatKey: string): CommandActivity[] {
+    const now = Date.now()
+    return [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) =>
+      [...watch.items.values()].map((item) => ({
+        id: `${watch.threadId}:${item.itemId}`, kind: "command" as const, label: item.label, startedAt: item.startedAt, tools: 0,
+        ...(now - item.lastOutputAt > 60_000 ? { quietSince: item.lastOutputAt } : {}),
+      })))
+  }
+
+  /** Stops a command running in a chat (Running now's Stop): Codex ends its process. */
+  async stopCommand(profileId: string, sessionId: string, id: string): Promise<boolean> {
+    const chatKey = `${profileId}|${sessionId}`
+    for (const watch of this.commands.values()) {
+      if (watch.chatKey !== chatKey || !id.startsWith(`${watch.threadId}:`)) continue
+      const item = watch.items.get(id.slice(watch.threadId.length + 1))
+      if (!item) continue
+      if (!item.processId) await this.checkCommands(watch)
+      if (!item.processId) return false
+      const result = await watch.client.request<{ terminated?: boolean }>(
+        "thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId: item.processId }, { timeoutMs: 10_000 },
+      )
+      return result?.terminated === true
+    }
+    return false
   }
 
   private key(profileId: string, sessionId: string): string {
@@ -1617,6 +1810,13 @@ export class CodexBridge {
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
+      // Commands the turn leaves running: checked against Codex's list now, then every minute.
+      const watch = handle && this.commands.get(`${run.profile.id}\0${handle.threadId}`)
+      if (watch && watch.client === handle.client) {
+        clearTimeout(watch.timer)
+        watch.timer = undefined
+        this.scheduleCommandCheck(watch, 0)
+      }
       if (!run.sessionId && run.usedAttachments) {
         await this.attachments.remove(run.profile.id, this.attachmentKey(run)).catch(this.options.onBackgroundError ?? (() => {}))
       }
@@ -1911,9 +2111,14 @@ export class CodexBridge {
     await this.threads.set(run.profile.id, run.sessionId, run.stored)
   }
 
-  /** Subagents running now in a chat (live status for the GUI). */
-  getActivity(profileId: string, sessionId: string): SubagentActivity[] {
-    return (this.activity.get(`${profileId}|${sessionId}`) ?? []).map((a) => ({ ...a }))
+  /** Subagents and commands running now in a chat (live status for the GUI). */
+  getActivity(profileId: string, sessionId: string): Activity[] {
+    const key = `${profileId}|${sessionId}`
+    return [...(this.activity.get(key) ?? []).map((a) => ({ ...a })), ...this.commandActivity(key)]
+  }
+
+  private hasActivity(key: string): boolean {
+    return this.activity.has(key) || [...this.commands.values()].some((watch) => watch.chatKey === key && watch.items.size > 0)
   }
 
   /**
@@ -1927,10 +2132,15 @@ export class CodexBridge {
     if (items.length === 0 && !this.activity.has(key) && !this.activityEmits.get(key)?.timer) return
     if (items.length === 0) this.activity.delete(key)
     else this.activity.set(key, items)
+    this.pushActivity(key)
+  }
+
+  /** Sends a chat's live status: at most about once a second, but "nothing running" at once. */
+  private pushActivity(key: string): void {
     const emit = () => {
       const state = this.activityEmits.get(key)
       if (state?.timer) clearTimeout(state.timer)
-      if (this.activity.has(key)) this.activityEmits.set(key, { at: Date.now() })
+      if (this.hasActivity(key)) this.activityEmits.set(key, { at: Date.now() })
       else this.activityEmits.delete(key)
       const i = key.indexOf("|")
       try {
@@ -1938,7 +2148,7 @@ export class CodexBridge {
       } catch {}
     }
     const state = this.activityEmits.get(key)
-    if (items.length === 0 || !state) return emit()
+    if (!this.hasActivity(key) || !state) return emit()
     if (state.timer) return
     const wait = 1_000 - (Date.now() - state.at)
     if (wait <= 0) return emit()
@@ -1952,7 +2162,15 @@ export class CodexBridge {
   }
 
   async deleteSession(profileId: string, sessionId: string) {
-    this.clearActivity(`${profileId}|${sessionId}`)
+    // Nothing could reach its commands any more: Codex ends them.
+    const chatKey = `${profileId}|${sessionId}`
+    for (const watch of [...this.commands.values()]) {
+      if (watch.chatKey !== chatKey) continue
+      const ids = [...watch.items.values()].map((item) => item.processId).filter((id): id is string => !!id)
+      await Promise.all(ids.map((processId) => watch.client.request("thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId }, { timeoutMs: 5_000 }).catch(() => {})))
+      this.dropWatch(watch)
+    }
+    this.clearActivity(chatKey)
     await this.forget(profileId, sessionId)
     await this.attachments.remove(profileId, sessionId)
   }
@@ -1973,6 +2191,7 @@ export class CodexBridge {
       }
     }
     this.heldRequests.clear()
+    for (const watch of [...this.commands.values()]) this.dropWatch(watch)
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
     this.unsubscribe()
