@@ -6,8 +6,12 @@ export const MAX_TOOL_RESULT_CHARS = 30_000
 /** Max characters of a progress/subagent line snippet. */
 const MAX_PROGRESS_SNIPPET = 160
 const MAX_TITLE_CHARS = 80
-/** Items Codex makes only in a new model request, after every tool call of the last one returned. */
-const MOVED_ON_ITEMS: ReadonlySet<string> = new Set(["agentMessage", "reasoning", "plan", "userMessage", "contextCompaction"])
+/**
+ * Items Codex makes only between model requests, once every tool call of the last one returned (a
+ * delivered steer, a compaction). Not reasoning or messages: Codex runs a call while the rest of its
+ * response streams, so those can come while a command is still in the foreground.
+ */
+const MOVED_ON_ITEMS: ReadonlySet<string> = new Set(["userMessage", "contextCompaction"])
 export const BACKGROUND_NOTE = "Still running in the background. Codex can check on it later; Running now in the Codex popover can stop it."
 /** Max characters of a subagent's latest action in the live status. */
 const MAX_ACTIVITY_ACTION = 120
@@ -594,6 +598,16 @@ export class TurnTranslator {
     }
   }
 
+  /**
+   * A model request of the turn is done, its tool calls returned (Codex reports its usage only
+   * then): a command still running went on in the background (unified exec yielded).
+   */
+  requestDone(): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    this.backgroundRunningCommands(out)
+    return out
+  }
+
   /** A tool call shown to OpenCode is still waiting for its result. */
   hasOpenTools(): boolean {
     for (const tool of this.emittedTools.values()) if (!tool.resolved) return true
@@ -839,8 +853,8 @@ export class TurnTranslator {
     const type = asString(rawItem.type)
     const id = asString(rawItem.id)
     if (!type || !id) return
-    // Codex samples the model again only once every tool call of its last request returned: a
-    // command still running then went on in the background (unified exec yields).
+    // Codex goes on only once every tool call of its last request returned: a command still
+    // running then went on in the background (unified exec yields).
     if (MOVED_ON_ITEMS.has(type)) this.backgroundRunningCommands(out)
 
     switch (type) {

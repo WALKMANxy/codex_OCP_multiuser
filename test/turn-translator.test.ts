@@ -180,8 +180,9 @@ describe("TurnTranslator", () => {
       tr.handle("item/started", { ...base(), item: command("cmd-bg") })
       tr.handle("item/commandExecution/outputDelta", { ...base(), itemId: "cmd-bg", delta: "listening on 3000" })
       expect(tr.hasOpenTools()).toBe(true)
-      // The model's next request: the command yielded and runs on.
-      const moved = tr.handle("item/started", { ...base(), item: { type: "reasoning", id: "r-9", summary: [], content: [] } })
+      // Codex's request is done (its usage is reported once its tool calls returned): the command
+      // yielded and runs on.
+      const moved = tr.requestDone()
       expect(results(moved)).toEqual([expect.objectContaining({
         toolCallId: "cmd-bg", isError: false,
         result: { output: "listening on 3000\n\nStill running in the background. Codex can check on it later; Running now in the Codex popover can stop it.", status: "background" },
@@ -191,6 +192,20 @@ describe("TurnTranslator", () => {
       const ended = tr.handle("item/completed", { ...base(), item: command("cmd-bg", { status: "completed", exitCode: 0, durationMs: 65_000 }) })
       expect(results(ended)).toEqual([])
       expect(lines([...ended, ...tr.finish()])).toBe("✓ Background command npm run dev finished (exit 0) after 1m 5s\n")
+    })
+
+    test("a message streamed in the same request while the command runs in the foreground leaves it open", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      tr.handle("item/started", { ...base(), item: command("cmd-fg") })
+      // Codex runs a call while the rest of its response streams (probe P7).
+      const parts = [
+        ...tr.handle("item/started", { ...base(), item: { type: "reasoning", id: "r-1", summary: [], content: [] } }),
+        ...tr.handle("item/started", { ...base(), item: { type: "agentMessage", id: "m-1", text: "" } }),
+      ]
+      expect(results(parts)).toEqual([])
+      expect(tr.hasOpenTools()).toBe(true)
+      const done = tr.handle("item/completed", { ...base(), item: command("cmd-fg", { status: "completed", exitCode: 0, aggregatedOutput: "ok", durationMs: 15_000 }) })
+      expect(results(done)).toEqual([expect.objectContaining({ result: { output: "ok", exitCode: 0, durationMs: 15_000 } })])
     })
 
     test("a command still running when the turn ends (or is stopped) gets a result saying it goes on", () => {

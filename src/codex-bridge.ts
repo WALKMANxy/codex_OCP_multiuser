@@ -645,6 +645,18 @@ export class CodexBridge {
     this.commandsChanged(watch)
   }
 
+  /**
+   * An app-server that didn't stop a turn in time and doesn't answer either is stopped when nobody
+   * else uses it: its commands' watches let go of it then (they'd keep a hung server forever).
+   */
+  private async releaseIfHung(client: AppServerClient): Promise<void> {
+    const watches = [...this.commands.values()].filter((watch) => watch.client === client)
+    if (!watches.length || client.closed) return
+    const alive = await client.request("thread/backgroundTerminals/list", { threadId: watches[0].threadId }, { timeoutMs: 5_000 })
+      .then(() => true, () => false)
+    if (!alive) for (const watch of watches) this.dropWatch(watch)
+  }
+
   /** Commands running in a chat (live status). */
   private commandActivity(chatKey: string): CommandActivity[] {
     const now = Date.now()
@@ -1709,6 +1721,10 @@ export class CodexBridge {
         }
       }
       if (usage?.modelContextWindow && run.handle) this.options.modelContext?.(run.profile, run.handle.settings.model, usage.modelContextWindow)
+      // Codex reports a request's usage once its tool calls returned: commands still running are
+      // in the background now, and no longer hold the step.
+      for (const part of run.translator?.requestDone() ?? []) this.emit(run, part)
+      if (run.handOverDue && !run.translator?.hasOpenTools()) this.handOver(run)
     } else if (method === "turn/completed") {
       void this.finish(run, params.turn)
     } else if (params.item?.type === "dynamicToolCall" && params.item.namespace === TOOL_NAMESPACE) {
@@ -1890,11 +1906,13 @@ export class CodexBridge {
       if (run.step || run.deliveredTools.size || run.detached) {
         for (const part of ended) this.emit(run, part)
         for (const part of run.translator?.finish() ?? []) this.emit(run, part)
-        // Side questions delivered into this turn: their answers before its end, or a note.
+        // Side questions delivered into this turn: their answers before its end, or a note. After
+        // Stop, only answers already in (Stop isn't held up for them).
+        const sideDeadline = Date.now() + (run.interrupted ? 0 : SIDE_WAIT_MS)
         for (const entry of run.sides ?? []) {
           if (entry.shown) continue
-          const text = await settleWithin(entry.answer, SIDE_WAIT_MS)
-          if (entry.shown) continue
+          const text = await settleWithin(entry.answer, Math.max(0, sideDeadline - Date.now()))
+          if (entry.shown || (text === undefined && run.interrupted)) continue
           entry.shown = true
           this.localText(run, sideAnswerText(entry.question, text ?? SIDE_LATE))
         }
@@ -2003,6 +2021,7 @@ export class CodexBridge {
     const lease = await this.servers.acquire(profile)
     try {
       const { client } = lease
+      let resumed = false
       const latest = async (): Promise<TurnInfo | undefined> => {
         const live = this.handles.get(key)
         if (live?.client === client && live.threadId === stored.threadId) {
@@ -2012,19 +2031,30 @@ export class CodexBridge {
           return page?.data?.[0]
         }
         // Not loaded in this app-server: Codex samples only a loaded thread.
-        const resumed = await client.request<{ thread?: { id?: string }; initialTurnsPage?: { data?: TurnInfo[] } | null }>("thread/resume", {
+        resumed = true
+        const response = await client.request<{ thread?: { id?: string }; initialTurnsPage?: { data?: TurnInfo[] } | null }>("thread/resume", {
           threadId: stored.threadId, excludeTurns: true, initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
         })
-        if (resumed?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
-        return resumed.initialTurnsPage?.data?.[0]
+        if (response?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
+        return response.initialTurnsPage?.data?.[0]
       }
-      for (let attempt = 0; ; attempt++) {
-        const turn = await latest()
-        if (!turn?.id) return SIDE_NO_THREAD
-        try {
-          return await sample(client, stored.threadId, turn.id, turn.status === "inProgress")
-        } catch (error) {
-          if (attempt > 0 || !sampleStale(error)) throw error
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const turn = await latest()
+          if (!turn?.id) return SIDE_NO_THREAD
+          try {
+            return await sample(client, stored.threadId, turn.id, turn.status === "inProgress")
+          } catch (error) {
+            if (attempt > 0 || !sampleStale(error)) throw error
+          }
+        }
+      } finally {
+        // A thread loaded only for this goes back (as a compaction's does), unless the chat uses it
+        // by now: a turn (any later one resumes it after this), a compaction, or running commands.
+        const live = this.handles.get(key)
+        if (resumed && !client.closed && !this.active.has(key) && !this.compacting.has(key) &&
+            !(live?.client === client && live.threadId === stored.threadId) && !this.commands.get(`${profile.id}\0${stored.threadId}`)?.items.size) {
+          void client.request("thread/unsubscribe", { threadId: stored.threadId }, { timeoutMs: 5_000 }).catch(() => {})
         }
       }
     } finally {
@@ -2129,6 +2159,7 @@ export class CodexBridge {
         this.handles.delete(run.key)
       }
       void this.finish(run, undefined, new Error("Codex did not stop the turn in time; it was abandoned."))
+        .then(() => this.releaseIfHung(client))
         .then(() => this.servers.stopIfUnused(run.profile.id, client))
         .catch(this.options.onBackgroundError ?? (() => {}))
     }, this.options.interruptTimeoutMs ?? INTERRUPT_TIMEOUT_MS)
@@ -2397,16 +2428,18 @@ export class CodexBridge {
   }
 
   async deleteSession(profileId: string, sessionId: string) {
-    // Nothing could reach its commands any more: Codex ends them.
     const chatKey = `${profileId}|${sessionId}`
+    this.clearActivity(chatKey)
+    // The turn first (it can start no command after), then its commands: nothing could reach them
+    // any more, so Codex ends them.
+    await this.forget(profileId, sessionId)
     for (const watch of [...this.commands.values()]) {
       if (watch.chatKey !== chatKey) continue
+      if ([...watch.items.values()].some((item) => !item.processId)) await this.checkCommands(watch)
       const ids = [...watch.items.values()].map((item) => item.processId).filter((id): id is string => !!id)
       await Promise.all(ids.map((processId) => watch.client.request("thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId }, { timeoutMs: 5_000 }).catch(() => {})))
       this.dropWatch(watch)
     }
-    this.clearActivity(chatKey)
-    await this.forget(profileId, sessionId)
     await this.attachments.remove(profileId, sessionId)
   }
 
