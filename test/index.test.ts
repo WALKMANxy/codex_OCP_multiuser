@@ -49,6 +49,10 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     const title = { model: { providerID: profileId }, messages }
     registrations.get("title")(title)
     expect(title).toMatchObject({ result: "Write a short title" })
+    // OpenCode's own title request wraps the first message in its instructions.
+    const wrapped = { model: { providerID: profileId }, messages: [{ role: "user", content: [{ type: "text", text: "Here is the first message of the conversation:\n\n<message>\nRename the build step\n</message>\n\nReply with only the title." }] }] }
+    registrations.get("title")(wrapped)
+    expect(wrapped).toMatchObject({ result: "Rename the build step" })
     const contextInput = {
       model: { providerID: profileId }, sessionID,
       messages: [{ role: "user", id: "earlier", content: [{ type: "text", text: "Earlier" }] }, { role: "assistant", content: [] }, ...messages],

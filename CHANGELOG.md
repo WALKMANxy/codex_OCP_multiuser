@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Chat titles: a chat started on Codex was named after OpenCode's title request ("Here is the first message of the conversation:"). It is now named after your first message. Regenerating picks your latest request from the conversation, or another line of the first message, so the title changes.
+
 ## 0.1.3 (2026-12-11)
 
 ### Added
