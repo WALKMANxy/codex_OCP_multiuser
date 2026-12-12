@@ -168,6 +168,18 @@ plugin's own `CodexBridge` before step 7, `e2e-bridge-177.ts`): background comma
 idle and send-now `/btw` answered in 3–4 s and never in the thread, a steer handed over in
 0.2 s, Running now's Stop then the idle stop, titles from the first message.
 
+8. Review of step 7 (fresh reviewer): fixed with tests: a woken turn stopped before Codex
+   started it (Stop, Reset, deleting the chat) woke the chat again; a message OpenCode's own
+   request steered into a turn, and all but the last of a merged follow-up's messages, could be
+   sent to Codex a second time; a removed profile's chats kept a stop notice forever.
+9. Live check of the finished branch (same setup, `e2e-final.ts`, 20 checks): it found that a
+   command left by a stopped turn, ending while a later turn ran, got no note (only a turn's
+   own commands are its to report). Fixed: it goes to the running turn as a steer, or wakes the
+   chat once idle. Rerun: all 20 pass. The idle `/btw` lists the running command and answers
+   "still running"; the stopped turn's command ended, the chat was woken once and the woken turn
+   sent Codex only the note (exit code 0) and reported it; no wake for the command Running now's
+   Stop ended. Both runs together used about 1% of the 5-hour limit.
+
 ## 5. Known limits
 - Each wake spends a model turn. A chat whose commands end often (a watcher that restarts)
   wakes each time one ends while it is idle.
