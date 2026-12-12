@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, COMPACTION_MARKER, promptHistory, sessionHistory } from "../src/handoff.js"
+import { buildHandoff, COMPACTION_MARKER, promptHistory, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
 import { serverFixture } from "./server-fixture.js"
 
 const user = (id: string, text: string) => ({ type: "user", id, text })
@@ -233,4 +233,12 @@ test("side questions (/btw) stay out of a handoff's history, as boundaries only"
   expect(promptHistory(prompt).filter((entry) => entry.role === "user").map((entry) => entry.text)).toEqual(["hello", ""])
   expect(sessionHistory([user("u1", "hello"), user("u2", "/btw are you there?")])?.map((entry) => entry.text)).toEqual(["hello", ""])
   expect(buildHandoff(promptHistory(prompt), "codex-default")?.text).not.toContain("are you there")
+})
+
+test("the wake text stays out of handoff history, from the prompt and from the session", () => {
+  const messages = [user("u1", "build it"), assistant("a1", "other", "built"), user("w1", WAKE_TEXT), assistant("a2", "other", "tests pass"), user("u2", "next")]
+  for (const history of [promptHistory(call(messages).prompt), sessionHistory(messages)!]) {
+    expect(history.filter((entry) => entry.role === "user").map((entry) => entry.text).slice(0, 2)).toEqual(["build it", ""])
+    expect(buildHandoff(history, "codex-default")?.text).not.toContain(WAKE_TEXT)
+  }
 })

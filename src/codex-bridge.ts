@@ -8,7 +8,8 @@ import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, typ
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
-  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, needsSessionHistory, parseSideQuestion, promptHistory, sessionHistory,
+  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, isWakeText, needsSessionHistory, parseSideQuestion, promptHistory,
+  sessionHistory, WAKE_TEXT,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -65,6 +66,62 @@ interface WatchedCommand {
   label: string
   readonly startedAt: number
   lastOutputAt: number
+  /** The end of its output so far (bounded), for the note its end gets. */
+  output: string
+  /** Still running when its thread's turn ended: Codex won't see its end by itself. */
+  outlived?: boolean
+  /** The user stopped it (Running now's Stop): its end needs no note. */
+  stopping?: boolean
+}
+
+/** How long more command ends are awaited before the chat is woken, so one wake covers them. */
+const WAKE_DELAY_MS = 3_000
+/** When a wake that failed is tried again (once). */
+const WAKE_RETRY_MS = 30_000
+/** How often a chat is woken for one note at most (a first try and one retry). */
+const MAX_WAKE_REQUESTS = 2
+/** How much of a finished command's output its note carries, and how many commands one note lists. */
+const MAX_WAKE_OUTPUT = 2_000
+const MAX_WAKE_COMMANDS = 10
+
+/** A command that ended after its turn, as its note tells Codex. */
+export interface FinishedCommand {
+  readonly label: string
+  /** The subagent that ran it. */
+  readonly agent?: string
+  readonly exitCode?: number | null
+  readonly output: string
+}
+
+/** A chat's note about commands that ended, waiting for a turn to carry it (see queueWake). */
+interface PendingWake {
+  readonly profileId: string
+  readonly sessionId: string
+  finished: FinishedCommand[]
+  /** Commands left out of the note (beyond MAX_WAKE_COMMANDS). */
+  more: number
+  timer?: ReturnType<typeof setTimeout>
+  /** The chat was asked to wake and hasn't delivered the wake yet. */
+  requested: boolean
+  requests: number
+}
+
+function tail(text: string, limit = MAX_WAKE_OUTPUT): string {
+  return text.length > limit ? `…${text.slice(-(limit - 1))}` : text
+}
+
+/** What Codex is told about commands that ended after their turn: one short note. */
+export function wakeNote(finished: readonly FinishedCommand[], more = 0): string {
+  const count = finished.length + more
+  const lines = finished.map((command) => {
+    const who = command.agent ? ` (run by subagent ${command.agent})` : ""
+    const end = typeof command.exitCode === "number" ? `exited with code ${command.exitCode}` : "ended"
+    const output = command.output.trim()
+    const fence = "`".repeat(Math.max(3, ...[...output.matchAll(/`+/g)].map((match) => match[0].length + 1)))
+    return `- \`${command.label}\`${who} ${end}.${output ? `\nLast output:\n${fence}\n${output}\n${fence}` : " No output."}`
+  })
+  return `[OpenCode: ${count === 1 ? "a background command you started has" : `${count} background commands you started have`} finished.]\n\n` +
+    `${lines.join("\n\n")}${more ? `\n\n(${more} more not listed.)` : ""}\n\nReport the result to the user, or continue the task if it needs more work.`
 }
 
 /**
@@ -76,8 +133,13 @@ interface CommandWatch {
   /** "<profile>|<session>", as the live status. */
   readonly chatKey: string
   readonly profileId: string
+  readonly sessionId: string
   readonly client: AppServerClient
   readonly threadId: string
+  /** The thread's turn is running: a command that ends meanwhile is that turn's to report. */
+  turnRunning: boolean
+  /** Its commands' ends wake the chat (not after Reset: the chat's thread is another). */
+  wake: boolean
   /** The subagent whose thread this is (absent for the chat's own thread). */
   agent?: string
   readonly items: Map<string, WatchedCommand>
@@ -192,6 +254,14 @@ interface BridgeOptions {
   commandGraceMs?: number
   /** How long a turn may be silent before its reply gets a notice (tests). */
   silenceNoticeMs?: number
+  /**
+   * Starts a turn in an idle chat with the wake text (OpenCode's synthetic message), so Codex can
+   * report background commands that ended. False: the chat can't take it now (another model).
+   */
+  wakeSession?(profileId: string, sessionId: string, text: string): Promise<boolean>
+  /** How long command ends are gathered before a wake, and when a failed wake is retried (tests). */
+  wakeDelayMs?: number
+  wakeRetryMs?: number
 }
 
 interface Handle {
@@ -278,6 +348,8 @@ interface Run {
   batchStart?: { index: number; id?: string }
   /** IDs of the messages this turn sends to Codex. */
   batchIds?: string[]
+  /** The note about ended commands this turn carries (put back if the turn never starts). */
+  wakeNote?: PendingWake
   lastCoveredUserId?: string
   handoffCheckpoint?: string
   stored?: StoredThread
@@ -501,6 +573,8 @@ export class CodexBridge {
   private readonly commands = new Map<string, CommandWatch>()
   /** Side questions (/btw) asked with "send now", by chat and inbox message ID (see steerSession). */
   private readonly sideAnswers = new Map<string, Map<string, SideAnswer>>()
+  /** Notes about commands that ended after their turn, by chat (run key), until a turn carries them. */
+  private readonly wakes = new Map<string, PendingWake>()
   /** IDs of the user messages a chat's turns sent to Codex (bounded; see deliveredBatch). */
   private readonly sentMessages = new Map<string, BoundedSet<string>>()
 
@@ -556,7 +630,8 @@ export class CodexBridge {
    * their end (also after the turn: unified exec keeps them running past it and past Stop).
    */
   private watchCommand(profileId: string, client: AppServerClient, method: string, params: any): void {
-    if (method !== "item/started" && method !== "item/completed" && method !== "item/commandExecution/outputDelta") return
+    if (method !== "item/started" && method !== "item/completed" && method !== "item/commandExecution/outputDelta" &&
+        method !== "turn/started" && method !== "turn/completed") return
     const threadId = params?.threadId
     if (typeof threadId !== "string") return
     const key = `${profileId}\0${threadId}`
@@ -565,11 +640,16 @@ export class CodexBridge {
       this.dropWatch(watch)
       watch = undefined
     }
+    if (method === "turn/started" || method === "turn/completed") {
+      if (watch) this.threadTurn(watch, method === "turn/started")
+      return
+    }
     if (method === "item/commandExecution/outputDelta") {
       const item = watch?.items.get(params.itemId)
       if (item) {
         const quiet = Date.now() - item.lastOutputAt > 60_000
         item.lastOutputAt = Date.now()
+        if (typeof params.delta === "string") item.output = tail(item.output + params.delta)
         if (quiet) this.pushActivity(watch!.chatKey)
       }
       return
@@ -577,7 +657,7 @@ export class CodexBridge {
     const item = params.item
     if (item?.type !== "commandExecution" || typeof item.id !== "string" || !item.id) return
     if (method === "item/completed") {
-      if (watch?.items.delete(item.id)) this.commandsChanged(watch)
+      if (watch) this.commandEnded(watch, item.id, item)
       return
     }
     const run = this.routes.get(client)?.get(threadId)
@@ -603,17 +683,129 @@ export class CodexBridge {
     if (watch?.items.has(item.id)) return
     if (!watch) {
       watch = {
-        key, chatKey: `${profileId}|${run.sessionId}`, profileId, client, threadId, items: new Map(),
+        key, chatKey: `${profileId}|${run.sessionId}`, profileId, sessionId: run.sessionId, client, threadId, items: new Map(),
+        // A command starts in a turn of its thread.
+        turnRunning: true, wake: true,
         ...(main ? {} : { agent: run.translator?.agentLabel(threadId) ?? "subagent" }),
       }
       this.commands.set(key, watch)
     }
     const now = Date.now()
     watch.items.set(item.id, {
-      itemId: item.id, label: commandLabel(item.command), startedAt: now, lastOutputAt: now,
+      itemId: item.id, label: commandLabel(item.command), startedAt: now, lastOutputAt: now, output: "",
       ...(typeof item.processId === "string" && item.processId ? { processId: item.processId } : {}),
     })
     this.commandsChanged(watch)
+  }
+
+  /** A watched thread's turn started or ended: commands still running at its end outlived it. */
+  private threadTurn(watch: CommandWatch, running: boolean): void {
+    watch.turnRunning = running
+    if (!running) for (const item of watch.items.values()) item.outlived = true
+  }
+
+  /**
+   * A watched command ended (Codex reported it, or it left Codex's list). One that outlived its turn
+   * and ends while its thread is idle gets a note to Codex (see queueWake), unless the user stopped it.
+   */
+  private commandEnded(watch: CommandWatch, itemId: string, completed?: { exitCode?: unknown; aggregatedOutput?: unknown }): void {
+    const item = watch.items.get(itemId)
+    if (!item) return
+    watch.items.delete(itemId)
+    if (item.outlived && !item.stopping && !watch.turnRunning) {
+      const output = typeof completed?.aggregatedOutput === "string" && completed.aggregatedOutput ? tail(completed.aggregatedOutput) : item.output
+      this.queueWake(watch, {
+        label: item.label, output, ...(watch.agent ? { agent: watch.agent } : {}),
+        ...(completed ? { exitCode: typeof completed.exitCode === "number" ? completed.exitCode : null } : {}),
+      })
+    }
+    this.commandsChanged(watch)
+  }
+
+  /**
+   * Codex never starts a turn by itself when a command ends: a note about it waits for the chat.
+   * Ends that come close together share one note; the chat is woken once for it (see fireWake).
+   */
+  private queueWake(watch: CommandWatch, finished: FinishedCommand): void {
+    if (this.disposed || !watch.wake) return
+    const key = this.key(watch.profileId, watch.sessionId)
+    let wake = this.wakes.get(key)
+    if (!wake) this.wakes.set(key, wake = { profileId: watch.profileId, sessionId: watch.sessionId, finished: [], more: 0, requested: false, requests: 0 })
+    if (wake.finished.length < MAX_WAKE_COMMANDS) wake.finished.push(finished)
+    else wake.more++
+    if (!wake.requested) this.armWake(wake)
+  }
+
+  private armWake(wake: PendingWake, ms = this.options.wakeDelayMs ?? WAKE_DELAY_MS): void {
+    if (wake.timer || this.disposed) return
+    wake.timer = setTimeout(() => {
+      wake.timer = undefined
+      void this.fireWake(wake)
+    }, ms)
+    wake.timer.unref?.()
+  }
+
+  /**
+   * Gets a pending note to Codex: a running turn takes it as a steered message; an idle chat is
+   * woken with the wake text, whose turn carries it (see execute). A turn about to start, a
+   * compaction or a chat on another model leave it for the chat's next turn. Each wake is a model
+   * turn, so a chat is woken for one note at most twice (a failed try is retried once).
+   */
+  private async fireWake(wake: PendingWake): Promise<void> {
+    const key = this.key(wake.profileId, wake.sessionId)
+    if (this.wakes.get(key) !== wake || wake.requested || this.disposed) return
+    const run = this.active.get(key)
+    if (run) {
+      // A turn still starting takes the note itself (see prepare); one ending gets the chat woken after.
+      if (!run.turnId || run.finishing || run.interrupted) return
+      this.takeWake(key)
+      const steered = await this.steerRun(run, [textInput(wakeNote(wake.finished, wake.more))]).catch(() => false)
+      if (!steered) this.restoreWake(wake)
+      return
+    }
+    if (this.compacting.has(key) || !this.options.wakeSession || wake.requests >= MAX_WAKE_REQUESTS) return
+    wake.requested = true
+    wake.requests++
+    try {
+      const woken = await this.options.wakeSession(wake.profileId, wake.sessionId, WAKE_TEXT)
+      if (!woken) wake.requested = false
+    } catch (error) {
+      this.options.onBackgroundError?.(error)
+      wake.requested = false
+      if (this.wakes.get(key) === wake && wake.requests < MAX_WAKE_REQUESTS) this.armWake(wake, this.options.wakeRetryMs ?? WAKE_RETRY_MS)
+    }
+  }
+
+  /** Takes a chat's pending note, for a turn to carry. */
+  private takeWake(key: string): PendingWake | undefined {
+    const wake = this.wakes.get(key)
+    if (!wake) return
+    clearTimeout(wake.timer)
+    wake.timer = undefined
+    this.wakes.delete(key)
+    return wake
+  }
+
+  /** Puts back a note a turn didn't carry after all (with ends noted since), without waking yet. */
+  private restoreWake(wake: PendingWake): void {
+    if (this.disposed) return
+    const key = this.key(wake.profileId, wake.sessionId)
+    const newer = this.wakes.get(key)
+    wake.requested = false
+    if (newer) {
+      clearTimeout(newer.timer)
+      const all = [...wake.finished, ...newer.finished]
+      wake.finished = all.slice(0, MAX_WAKE_COMMANDS)
+      wake.more += newer.more + all.length - wake.finished.length
+      wake.requests = Math.max(wake.requests, newer.requests)
+    }
+    this.wakes.set(key, wake)
+  }
+
+  /** The chat's turn ended or its compaction did: a note still waiting wakes it now. */
+  private resumeWake(key: string): void {
+    const wake = this.wakes.get(key)
+    if (wake && !wake.requested && !this.active.has(key)) this.armWake(wake)
   }
 
   /** A watch's commands changed: its lease, its checks and the chat's live status follow. */
@@ -670,7 +862,7 @@ export class CodexBridge {
         if (terminal) {
           if (!item.processId && typeof terminal.processId === "string") item.processId = terminal.processId
           if (typeof terminal.command === "string" && terminal.command.trim()) item.label = commandLabel(terminal.command)
-        } else if (now - item.startedAt >= (this.options.commandGraceMs ?? COMMAND_GRACE_MS)) watch.items.delete(id)
+        } else if (now - item.startedAt >= (this.options.commandGraceMs ?? COMMAND_GRACE_MS)) this.commandEnded(watch, id)
       }
     } catch (error) {
       // Codex refused (the thread isn't loaded, an older Codex): nothing it runs can be followed.
@@ -711,9 +903,15 @@ export class CodexBridge {
       if (!item) continue
       if (!item.processId) await this.checkCommands(watch)
       if (!item.processId) return false
+      // Its end is the user's doing: Codex isn't told about it.
+      item.stopping = true
       const result = await watch.client.request<{ terminated?: boolean }>(
         "thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId: item.processId }, { timeoutMs: 10_000 },
-      )
+      ).catch((error: unknown) => {
+        item.stopping = false
+        throw error
+      })
+      if (result?.terminated !== true) item.stopping = false
       return result?.terminated === true
     }
     return false
@@ -880,7 +1078,11 @@ export class CodexBridge {
       // The turn ended before this request came: what it delivered starts the follow-up turn.
       const late = run.cleanEnd ? this.followingInput(run, options) : []
       for (const { id } of late) if (id) run.admitted.add(id)
-      const sides = this.followingInput(run, options, true)
+      const sides = this.followingInput(run, options, "side")
+      // A wake delivered here, alone: the turn that carries its note streams on in this step.
+      const wakes = this.followingInput(run, options, "wake")
+      for (const { id } of wakes) if (id) run.admitted.add(id)
+      const note = wakes.length && !late.length ? this.takeWake(run.key) : undefined
       // The turn's finish goes last, after any side answers, unless a follow-up turn streams on.
       let finish: Part | undefined
       for (const part of run.buffered.splice(0)) {
@@ -898,9 +1100,14 @@ export class CodexBridge {
         entry.shown = true
         this.localText(run, sideAnswerText(entry.question, text ?? SIDE_LATE))
       }
-      if (!late.length && (finish || sides.length)) this.enqueue(run, finish ?? { type: "finish", finishReason: { unified: "stop", raw: "side_question" }, usage: usageFor() })
+      if (!late.length && !note && (finish || sides.length)) this.enqueue(run, finish ?? { type: "finish", finishReason: { unified: "stop", raw: "side_question" }, usage: usageFor() })
       if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id })
-      else this.closeStep(run)
+      else if (note && !options.abortSignal?.aborted) {
+        this.forward(run, { input: [textInput(wakeNote(note.finished, note.more))], id: wakes.at(-1)?.id }, note)
+      } else {
+        if (note) this.restoreWake(note)
+        this.closeStep(run)
+      }
       return
     }
     for (const part of run.buffered.splice(0)) this.enqueue(run, part)
@@ -946,12 +1153,17 @@ export class CodexBridge {
    * end (see finish), so a turn that ends meanwhile still starts the follow-up.
    */
   private async admit(run: Run, options: LanguageModelV3CallOptions) {
-    for (const { message, id } of this.followingInput(run, options, true)) {
+    for (const { message, id } of this.followingInput(run, options, "side")) {
       if (id) run.admitted.add(id)
       const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", id)
       ;(run.sides ??= []).push(entry)
       this.showSideInRun(run, entry)
     }
+    // A wake delivered into the running turn: the turn takes its note as a steered message.
+    const wakes = this.followingInput(run, options, "wake")
+    for (const { id } of wakes) if (id) run.admitted.add(id)
+    const note = wakes.length ? this.takeWake(run.key) : undefined
+    if (note && !await this.steerRun(run, [textInput(wakeNote(note.finished, note.more))]).catch(() => false)) this.restoreWake(note)
     const queued: { input: UserInput[]; id?: string }[] = []
     for (const { message, id } of this.followingInput(run, options)) {
       if (run.interrupted) return
@@ -1022,7 +1234,7 @@ export class CodexBridge {
    * their IDs (tagged in the context hook), not by their place: OpenCode can add its own assistant
    * message after them (the reminder on a run's last step).
    */
-  private followingInput(run: Run, options: LanguageModelV3CallOptions, sides = false) {
+  private followingInput(run: Run, options: LanguageModelV3CallOptions, kind: "message" | "side" | "wake" = "message") {
     const { prompt } = options
     const last = prompt.findLastIndex((message) => message.role === "user")
     const users = prompt.flatMap((message, index) => {
@@ -1041,8 +1253,11 @@ export class CodexBridge {
     return users.flatMap(({ message, index, id, summary }, position) => {
       if (position <= own || summary || !message.content.length) return []
       if (id ? run.admitted.has(id) || steered?.has(id) || (own < 0 && index < output) : index < output) return []
-      // Side questions (/btw) never go to Codex as messages: they are answered beside it.
-      if ((parseSideQuestion(messageText(message)) !== null) !== sides) return []
+      // Side questions (/btw) never go to Codex as messages: they are answered beside it. Nor does
+      // the wake text: it stands for the note about ended commands.
+      const text = messageText(message)
+      const found = isWakeText(text) ? "wake" : parseSideQuestion(text) !== null ? "side" : "message"
+      if (found !== kind) return []
       return [{ message, id }]
     })
   }
@@ -1072,7 +1287,7 @@ export class CodexBridge {
     return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id }
   }
 
-  private forward(run: Run, followUp: PromptInput) {
+  private forward(run: Run, followUp: PromptInput, note?: PendingWake) {
     const step = run.step
     if (!step) return
     const next = this.newRun(run.key, run.profile, run.modelId, run.sessionId, step.options)
@@ -1084,6 +1299,7 @@ export class CodexBridge {
     next.outputTokens = run.outputTokens
     next.reasoningTokens = run.reasoningTokens
     next.interrupted = step.options.abortSignal?.aborted
+    next.wakeNote = note
     void this.execute(next, step.options, followUp).catch((error) => this.finish(next, undefined, error))
   }
 
@@ -1287,8 +1503,25 @@ export class CodexBridge {
     const batch = override ? [] : this.deliveredBatch(run, options)
     // Side questions (/btw): answered beside the conversation, never sent to Codex as messages.
     const asked = batch.filter(({ message }) => parseSideQuestion(messageText(message)) !== null)
-    const rest = batch.filter(({ message }) => parseSideQuestion(messageText(message)) === null)
-    if (asked.length && !rest.length) {
+    // The wake text isn't the user's either: alone, it starts the turn that carries the note about
+    // ended commands; with other messages, their turn carries it (see prepare).
+    const wakes = batch.filter(({ message }) => isWakeText(messageText(message)))
+    const rest = batch.filter(({ message }) => parseSideQuestion(messageText(message)) === null && !isWakeText(messageText(message)))
+    const note = wakes.length && !rest.length ? this.takeWake(run.key) : undefined
+    if (note) {
+      run.wakeNote = note
+      for (const { message, id: askedId } of asked) {
+        const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", askedId)
+        ;(run.sides ??= []).push(entry)
+        this.showSideInRun(run, entry)
+      }
+      prompt = { input: [textInput(wakeNote(note.finished, note.more))], id: wakes.at(-1)!.id }
+      id = prompt.id
+      run.userMessageId = id
+      run.batchStart = { index: batch[0].index, id: batch[0].id }
+      run.batchIds = wakes.flatMap(({ id: sentId }) => sentId ? [sentId] : [])
+    } else if (!rest.length && (asked.length || wakes.length)) {
+      // A wake whose note an earlier turn already carried ends here, without a model call.
       for (const { message, id: askedId } of asked) {
         const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", askedId)
         if (entry.shown) continue
@@ -1297,8 +1530,7 @@ export class CodexBridge {
         if (text !== undefined) this.localText(run, asked.length > 1 ? sideAnswerText(entry.question, text) : text)
       }
       return this.finish(run)
-    }
-    if (rest.length) {
+    } else if (rest.length) {
       for (const { message, id: askedId } of asked) {
         const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", askedId)
         ;(run.sides ??= []).push(entry)
@@ -1377,8 +1609,14 @@ export class CodexBridge {
     if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
     if (this.compactionHeld(run.profile.id, run.stored?.threadId)) throw new Error(COMPACTION_HELD)
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
-    const input = await this.inputs(run, prompt)
+    const input = [...await this.inputs(run, prompt)]
     if (!input.length || run.interrupted || this.disposed) return this.finish(run)
+    // Commands that ended while the chat was idle: this turn tells Codex, before the user's words.
+    const carried = run.sessionId && !run.wakeNote ? this.takeWake(run.key) : undefined
+    if (carried) {
+      run.wakeNote = carried
+      input.unshift(textInput(wakeNote(carried.finished, carried.more)))
+    }
     if (run.sessionId && includeHandoff) {
       const prior = promptHistory(run.batchStart ? options.prompt.slice(0, run.batchStart.index + 1) : options.prompt)
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
@@ -1768,11 +2006,15 @@ export class CodexBridge {
       // A subagent's own turns and items: its start/finish lines and live status only.
       for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
       // Its commands, from events held until the chat adopted it (live ones were followed as they came).
-      if (params.held && params.item?.type === "commandExecution") {
-        if (method === "item/started") this.trackCommand(run, threadId, params.item)
-        else if (method === "item/completed") {
-          const watch = this.commands.get(`${run.profile.id}\0${threadId}`)
-          if (watch?.items.delete(params.item.id)) this.commandsChanged(watch)
+      if (params.held) {
+        const watch = () => this.commands.get(`${run.profile.id}\0${threadId}`)
+        if (method === "item/started" && params.item?.type === "commandExecution") this.trackCommand(run, threadId, params.item)
+        else if (method === "item/completed" && params.item?.type === "commandExecution") {
+          const known = watch()
+          if (known) this.commandEnded(known, params.item.id, params.item)
+        } else if (method === "turn/completed") {
+          const known = watch()
+          if (known) this.threadTurn(known, false)
         }
       }
       const root = params.turn?.rootTurnId
@@ -2042,20 +2284,32 @@ export class CodexBridge {
       if (handle && !handle.client.closed) {
         if (handle.ephemeral) await this.unsubscribeThread(handle)
         else if (this.handles.get(run.key) === handle) {
-          handle.idle = setTimeout(() => {
+          const idle = () => {
             if (this.active.has(run.key) || this.handles.get(run.key) !== handle) return
+            // Commands still run in it: Codex reports their end only to a subscribed client.
+            if (this.commands.get(`${run.profile.id}\0${handle.threadId}`)?.items.size) {
+              handle.idle = setTimeout(idle, THREAD_IDLE_MS)
+              handle.idle.unref?.()
+              return
+            }
             this.handles.delete(run.key)
             void this.unsubscribeThread(handle)
-          }, THREAD_IDLE_MS)
+          }
+          handle.idle = setTimeout(idle, THREAD_IDLE_MS)
           handle.idle.unref?.()
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
+      // A note this turn was to carry but never sent goes back; a waiting one wakes the chat now.
+      if (run.wakeNote && !run.turnId) this.restoreWake(run.wakeNote)
+      if (run.sessionId) this.resumeWake(run.key)
       // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
       // now, then every minute.
       const chatKey = run.sessionId && `${run.profile.id}|${run.sessionId}`
       for (const watch of this.commands.values()) {
         if (!handle || watch.client !== handle.client || watch.chatKey !== chatKey) continue
+        // Also when Codex never reported the turn's end (an abandoned turn).
+        if (watch.threadId === handle.threadId && watch.turnRunning) this.threadTurn(watch, false)
         clearTimeout(watch.timer)
         watch.timer = undefined
         this.scheduleCommandCheck(watch, 0)
@@ -2315,6 +2569,9 @@ export class CodexBridge {
   async forget(profileId: string, sessionId: string) {
     const key = this.key(profileId, sessionId)
     this.chatLineage.delete(key)
+    // The old thread's commands run on, but their ends no longer concern the chat.
+    this.takeWake(key)
+    for (const watch of this.commands.values()) if (watch.chatKey === `${profileId}|${sessionId}`) watch.wake = false
     const run = this.active.get(key)
     if (run) {
       this.interrupt(run)
@@ -2348,7 +2605,11 @@ export class CodexBridge {
     // The chat stays held until the compaction settles, which runCompaction bounds.
     const pending = this.runCompaction(profile, sessionId, key, timeoutMs)
     this.compacting.set(key, pending)
-    void pending.catch(() => {}).then(() => { if (this.compacting.get(key) === pending) this.compacting.delete(key) })
+    void pending.catch(() => {}).then(() => {
+      if (this.compacting.get(key) !== pending) return
+      this.compacting.delete(key)
+      this.resumeWake(key)
+    })
     await pending
   }
 
@@ -2533,6 +2794,8 @@ export class CodexBridge {
 
   async dispose() {
     this.disposed = true
+    for (const wake of this.wakes.values()) clearTimeout(wake.timer)
+    this.wakes.clear()
     for (const handle of this.handles.values()) clearTimeout(handle.idle)
     this.handles.clear()
     for (const run of this.continuations.values()) this.clearContinuation(run)

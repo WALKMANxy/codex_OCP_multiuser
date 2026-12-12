@@ -1855,3 +1855,162 @@ describe("messages OpenCode delivers together as one new turn", () => {
     }
   })
 })
+
+describe("a command that ends after its turn wakes the idle chat, and Codex gets one note about it", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm test", commandActions: [], cwd: ".", processId: "41", source: "unifiedExecStartup", status: "inProgress" }
+  const end = (id: string, exitCode: number, aggregatedOutput: string | null) =>
+    notify("item/completed", { item: { ...command, id, status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput } })
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const wakeCall = (...messages: ReturnType<typeof user>[]): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": messages.at(-1)!.providerOptions.codexMultiuser.messageId },
+    prompt: [user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "started" }] }, ...messages],
+  })
+  const setup = async (scenario: unknown, wake: (text: string) => Promise<boolean> = async () => true) => {
+    const fixture = await serverFixture(scenario)
+    const wakes: string[] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+      wakeDelayMs: 100, wakeRetryMs: 200,
+      wakeSession: (profileId, sessionId, text) => {
+        expect([profileId, sessionId]).toEqual([fixture.profile.id, "chat"])
+        wakes.push(text)
+        return wake(text)
+      },
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    const model = bridge.model(fixture.profile, "gpt-test")
+    return { fixture, bridge, wakes, methods, model, start: async () => drain((await model.doStream(call("start", "u1"))).stream) }
+  }
+  const until = async (check: () => boolean | Promise<boolean>, ms = 3_000) => {
+    const start = Date.now()
+    while (!await check() && Date.now() - start < ms) await sleep(20)
+  }
+
+  test("two commands ending close together give one wake; its turn sends Codex the note, never the wake text", async () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [
+        notify("item/started", { item: command }),
+        notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } }),
+        kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+        kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd", command: "cargo build" } }),
+        kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+        { complete: "completed" }, { sleep: 200 },
+        end("cmd-bg", 1, `${"x".repeat(3_000)}\n2 tests failed`),
+        { notify: { method: "item/completed", params: { threadId: "kid", item: { ...command, id: "kid-cmd", command: "cargo build", status: "completed", exitCode: 0, aggregatedOutput: "" } } } },
+      ],
+      [delta("The tests failed."), { complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await sleep(300)
+      expect(wakes).toEqual(["Background work Codex started has finished. Its follow-up is below."])
+      // OpenCode delivers the wake as a queued message: its turn carries the note.
+      const reply = await drain((await model.doStream(wakeCall(user(wakes[0], "w1")))).stream)
+      expect(reply.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["The tests failed."])
+      const turn = (await methods("turn/start")).at(-1)!.params
+      expect(turn.clientUserMessageId).toBe("w1")
+      expect(turn.input).toHaveLength(1)
+      const note: string = turn.input[0].text
+      expect(note).toStartWith("[OpenCode: 2 background commands you started have finished.]")
+      expect(note).toContain("- `npm test` exited with code 1.\nLast output:\n```\n…")
+      expect(note).toContain("2 tests failed\n```")
+      expect(note).toContain("- `cargo build` (run by subagent helper) exited with code 0. No output.")
+      expect(note.length).toBeLessThan(2_600)
+      expect(note).not.toContain(wakes[0])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("the user's own message first: its turn carries the note, and the late wake ends without a model call", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await drain((await model.doStream(wakeCall(user("what now?", "u2")))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input).toHaveLength(2)
+      expect(input[0]).toContain("`npm test` exited with code 0")
+      expect(input[1]).toBe("what now?")
+      const late = await drain((await model.doStream(wakeCall(user("what now?", "u2"), user(wakes[0], "w1")))).stream)
+      expect(late.filter((part) => part.type === "text-delta")).toEqual([])
+      expect(await methods("turn/start")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("no wake for a command the user stopped, one that ended in its turn, or after Reset", async () => {
+    const { fixture, bridge, wakes, start } = await setup({
+      turns: [
+        [notify("item/started", { item: { ...command, id: "quick" } }), end("quick", 0, "done"), notify("item/started", { item: command }), { complete: "completed" }],
+        [notify("item/started", { item: { ...command, id: "late", processId: "42" } }), { complete: "completed" }, { sleep: 400 }, end("late", 0, "")],
+      ],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [end("cmd-bg", -1, "")] } },
+    })
+    try {
+      await start()
+      expect(await bridge.stopCommand(fixture.profile.id, "chat", "thread-1:cmd-bg")).toBe(true)
+      await until(() => !bridge.getActivity(fixture.profile.id, "chat").length)
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("again", "u2"))).stream)
+      await bridge.forget(fixture.profile.id, "chat")
+      await sleep(800)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a failed wake is tried once more, then the chat's next turn carries the note", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ] }, async () => { throw new Error("OpenCode is busy") })
+    try {
+      await start()
+      await until(() => wakes.length >= 2)
+      await sleep(600)
+      expect(wakes).toHaveLength(2)
+      await drain((await model.doStream(wakeCall(user("hi", "u2")))).stream)
+      expect((await methods("turn/start")).at(-1)!.params.input[0].text).toContain("`npm test` exited with code 0")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a subagent's command ending while the chat's turn runs: the turn gets the note as a steer, no wake", async () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const { fixture, bridge, wakes, methods, start } = await setup({ turns: [[
+      notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } }),
+      kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd" } }),
+      kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+      { sleep: 100 },
+      { notify: { method: "item/completed", params: { threadId: "kid", item: { ...command, id: "kid-cmd", status: "completed", exitCode: 0, aggregatedOutput: "fine" } } } },
+      { sleep: 600 }, { complete: "completed" },
+    ]] })
+    try {
+      await start()
+      const steer = (await methods("turn/steer")).map((message) => message.params)
+      expect(steer).toHaveLength(1)
+      expect(steer[0].input[0].text).toContain("- `npm test` (run by subagent helper) exited with code 0.")
+      await sleep(300)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
