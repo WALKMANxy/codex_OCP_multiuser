@@ -1560,6 +1560,34 @@ describe("side questions (/btw) are answered beside the conversation", () => {
     }
   })
 
+  test("an idle /btw tells Codex which commands still run (it guesses they ended otherwise)", async () => {
+    const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup", status: "inProgress" }
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [
+        [delta("nothing runs"), { complete: "completed" }],
+        [notify("item/started", { item: command }), notify("item/commandExecution/outputDelta", { itemId: "cmd-bg", delta: "ready on :5173\n" }), { complete: "completed" }],
+      ],
+      handlers: { ...sample("It still runs."), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("hi", "u1"))).stream)
+      await drain((await model.doStream(call("/btw anything running?", "u2"))).stream)
+      await drain((await model.doStream(call("start the dev server", "u3"))).stream)
+      await drain((await model.doStream(call("/btw did it finish?", "u4"))).stream)
+      const [none, running] = (await methods("thread/sample")).map((message) => message.params.prompt as string)
+      for (const prompt of [none, running]) {
+        expect(prompt).toContain("you aren't working on anything right now")
+        expect(prompt).not.toContain("while you work")
+      }
+      expect(none).toEndWith("No command you started is running now.")
+      expect(running).toContain("Commands you started that are still running now (they have not finished):\n- `npm run dev`: running for ")
+      expect(running).toContain("Its output ends with:\nready on :5173")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("a thread no longer loaded is resumed first; a chat without one gets a note", async () => {
     const { fixture, bridge, model, methods } = await setup({
       turns: [[{ complete: "completed" }]],

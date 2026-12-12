@@ -165,9 +165,41 @@ const SIDE_WAIT_MS = 20_000
 const SIDE_LATE = "Codex hasn't answered this side question yet. Ask again in a moment."
 
 /** A side question as Codex gets it (`thread/sample`: one answer from the thread's context, never added to it). */
-function sidePrompt(question: string): string {
-  return `${question}\n\n(The user asks this on the side while you work. Answer briefly in plain text from what you already know; ` +
-    "don't call tools. This exchange is not added to the conversation.)"
+function sidePrompt(question: string, idle?: { commands: readonly SideCommand[]; now: number }): string {
+  const asked = idle ? "The user asks this on the side; you aren't working on anything right now" : "The user asks this on the side while you work"
+  return `${question}\n\n(${asked}. Answer briefly in plain text from what you already know; ` +
+    `don't call tools. This exchange is not added to the conversation.)${idle ? sideCommands(idle.commands, idle.now) : ""}`
+}
+
+/** A command still running in a chat, as an idle side question tells Codex about it. */
+export interface SideCommand {
+  readonly label: string
+  readonly agent?: string
+  readonly startedAt: number
+  readonly lastOutputAt: number
+  readonly output: string
+}
+
+const SIDE_OUTPUT_CHARS = 600
+
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`
+}
+
+/**
+ * The commands an idle side question lists. A sample of an idle thread doesn't know they still run
+ * and guesses they ended (Codex 0.177.3).
+ */
+function sideCommands(commands: readonly SideCommand[], now: number): string {
+  if (!commands.length) return "\n\nNo command you started is running now."
+  const lines = commands.slice(0, 10).map((command) => {
+    const output = command.output.trim().slice(-SIDE_OUTPUT_CHARS)
+    return `- \`${command.label}\`${command.agent ? ` (subagent ${command.agent})` : ""}: running for ${ago(now - command.startedAt)}, ` +
+      `last output ${ago(now - command.lastOutputAt)} ago${output ? `. Its output ends with:\n${output}` : ""}`
+  })
+  const more = commands.length > 10 ? `\n- and ${commands.length - 10} more` : ""
+  return `\n\nCommands you started that are still running now (they have not finished):\n${lines.join("\n")}${more}`
 }
 
 /** A side answer shown inside a reply, with its question (it isn't right below the question there). */
@@ -945,6 +977,15 @@ export class CodexBridge {
     this.noteStopped(running, cause)
     for (const watch of watches) this.dropWatch(watch)
     return [...running.values()].flat()
+  }
+
+  /** Commands running in a chat (run key), as an idle side question lists them. */
+  private sideCommands(key: string): SideCommand[] {
+    return [...this.commands.values()].filter((watch) => this.key(watch.profileId, watch.sessionId) === key).flatMap((watch) =>
+      [...watch.items.values()].filter((item) => !item.stopping).map((item) => ({
+        label: item.label, startedAt: item.startedAt, lastOutputAt: item.lastOutputAt, output: item.output,
+        ...(watch.agent ? { agent: watch.agent } : {}),
+      })))
   }
 
   /** Commands running in a chat (live status). */
@@ -2417,8 +2458,8 @@ export class CodexBridge {
    */
   private async sideAnswer(profile: ProfileInfo, key: string, sessionId: string | undefined, question: string): Promise<string> {
     if (!question) return SIDE_USAGE
-    const prompt = sidePrompt(question)
     const sample = async (client: AppServerClient, threadId: string, turnId: string, live: boolean) => {
+      const prompt = live ? sidePrompt(question) : sidePrompt(question, { commands: this.sideCommands(key), now: Date.now() })
       const result = await client.request<{ text?: string | null }>("thread/sample", {
         threadId, expectedTurnId: turnId, prompt, ...(live ? { allowInProgressTurn: true } : {}),
       }, { timeoutMs: SIDE_QUESTION_MS })
