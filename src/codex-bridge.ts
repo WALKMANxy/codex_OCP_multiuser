@@ -267,7 +267,8 @@ type Selection = {
   /** The model's context window as reported to OpenCode (its limit.context). */
   contextWindow?: number
 }
-type PromptInput = { input: UserInput[]; id?: string } | { messages: readonly UserMessage[]; id?: string }
+/** `ids`: all the user messages a follow-up merges (Codex gets them all; see sentMessages). */
+type PromptInput = ({ input: UserInput[]; id?: string } | { messages: readonly UserMessage[]; id?: string }) & { ids?: string[] }
 export type { ApprovalInput } from "./approvals.js"
 
 function deferred<T>() {
@@ -1208,7 +1209,7 @@ export class CodexBridge {
         this.localText(run, sideAnswerText(entry.question, text ?? SIDE_LATE))
       }
       if (!late.length && !note && (finish || sides.length)) this.enqueue(run, finish ?? { type: "finish", finishReason: { unified: "stop", raw: "side_question" }, usage: usageFor() })
-      if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id })
+      if (late.length && !options.abortSignal?.aborted) this.forward(run, { messages: late.map(({ message }) => message), id: late.at(-1)?.id, ids: late.flatMap(({ id }) => id ? [id] : []) })
       else if (note && !options.abortSignal?.aborted) {
         this.forward(run, { input: [textInput(wakeNote(note.finished, note.more))], id: wakes.at(-1)?.id }, note)
       } else {
@@ -1391,7 +1392,7 @@ export class CodexBridge {
   }
 
   private mergeFollowUps(messages: { input: UserInput[]; id?: string }[]) {
-    return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id }
+    return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id, ids: messages.flatMap(({ id }) => id ? [id] : []) }
   }
 
   private forward(run: Run, followUp: PromptInput, note?: PendingWake) {
@@ -1407,6 +1408,7 @@ export class CodexBridge {
     next.reasoningTokens = run.reasoningTokens
     next.interrupted = step.options.abortSignal?.aborted
     next.wakeNote = note
+    if (followUp.ids?.length) next.batchIds = followUp.ids
     void this.execute(next, step.options, followUp).catch((error) => this.finish(next, undefined, error))
   }
 
@@ -2579,6 +2581,11 @@ export class CodexBridge {
         if (!delivered) this.steeredMessages.set(run.key, delivered = new Set())
         delivered.add(id)
         if (delivered.size > 64) delivered.delete(delivered.keys().next().value!)
+        // Codex has it: a later turn's batch never sends it again (the set above is cleared as
+        // OpenCode's request for the message arrives).
+        let sent = this.sentMessages.get(run.key)
+        if (!sent) this.sentMessages.set(run.key, sent = new BoundedSet<string>(64))
+        sent.add(id)
       }
       return true
     }

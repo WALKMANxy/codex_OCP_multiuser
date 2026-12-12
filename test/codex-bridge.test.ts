@@ -300,6 +300,80 @@ test("an admitted follow-up steers the active turn and is not resubmitted", asyn
   }
 })
 
+test("a message OpenCode sends while a turn runs is steered once, never sent to Codex again with the next one", async () => {
+  const fixture = await serverFixture({
+    turns: [[delta("partial"), { sleep: 400 }, { complete: "completed" }], [delta("ok"), { complete: "completed" }]],
+    steers: [[]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const at = (prompt: LanguageModelV3CallOptions["prompt"], id: string): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-variant": "low" }, prompt,
+  })
+  try {
+    const reader = (await model.doStream(at([user("start", "u1")], "u1"))).stream.getReader()
+    while ((await reader.read()).value?.type !== "text-delta") {}
+    // OpenCode's own request for a message sent meanwhile: Codex takes it as a steer, no reply of its own.
+    const second = await drain((await model.doStream(at([user("start", "u1"), user("also this", "u2")], "u2"))).stream)
+    expect(second.filter((part) => part.type === "text-delta")).toEqual([])
+    while (!(await reader.read()).done) {}
+    const history = [user("start", "u1"), { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] }, user("also this", "u2")]
+    await drain((await model.doStream(at([...history, user("next", "u3")], "u3"))).stream)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/steer").map((message) => message.params.clientUserMessageId)).toEqual(["u2"])
+    expect(log.filter((message) => message.method === "turn/start").at(-1)!.params.input.map((part: any) => part.text)).toEqual(["next"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("messages merged into a follow-up turn that is stopped early are all known as sent", async () => {
+  const fixture = await serverFixture({
+    turns: [
+      [delta("partial"), { sleep: 100 }, { complete: "completed" }],
+      [{ waitInterrupt: true }, { complete: "interrupted" }],
+      [delta("ok"), { complete: "completed" }],
+    ],
+    steers: [[]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const at = (prompt: LanguageModelV3CallOptions["prompt"], id: string, abortSignal?: AbortSignal): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-variant": "low" }, prompt, abortSignal,
+  })
+  try {
+    const first = drain((await model.doStream(at([user("one", "u1")], "u1"))).stream)
+    expect(await bridge.steerSession("chat", "u2", "two")).toBe(true)
+    await first
+    await sleep(300)
+    // The turn ended before OpenCode's request: the two messages it brings start one follow-up turn.
+    const history = [user("one", "u1"), { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] }, user("two", "u2"), user("three", "u3"), user("four", "u4")]
+    const stop = new AbortController()
+    const followUp = drain((await model.doStream(at(history, "u4", stop.signal))).stream)
+    const start = Date.now()
+    while ((await fixture.log()).filter((message) => message.method === "turn/start").length < 2 && Date.now() - start < 3_000) await sleep(20)
+    stop.abort()
+    await followUp
+    await drain((await model.doStream(at([...history, user("five", "u5")], "u5"))).stream)
+    const starts = (await fixture.log()).filter((message) => message.method === "turn/start").map((message) => message.params.input.map((part: any) => part.text))
+    expect(starts).toEqual([["one"], ["three", "four"], ["five"]])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("abort interrupts only the active turn and finishes as stop", async () => {
   const fixture = await serverFixture({ turns: [[delta("working"), { waitInterrupt: true }, { complete: "interrupted" }]] })
   const bridge = new CodexBridge(fixture.manager, {
