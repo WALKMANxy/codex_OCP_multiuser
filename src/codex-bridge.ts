@@ -2500,7 +2500,7 @@ export class CodexBridge {
         // Not loaded in this app-server: Codex samples only a loaded thread.
         resumed = true
         const response = await client.request<{ thread?: { id?: string }; initialTurnsPage?: { data?: TurnInfo[] } | null }>("thread/resume", {
-          threadId: stored.threadId, excludeTurns: true, initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
+          threadId: stored.threadId, excludeTurns: true, initialTurnsPage: { limit: 1, itemsView: "notLoaded" }, approvalsReviewer: "user",
         })
         if (response?.thread?.id !== stored.threadId) throw new Error("Codex resumed a different thread ID")
         return response.initialTurnsPage?.data?.[0]
@@ -2790,7 +2790,7 @@ export class CodexBridge {
       if (client.closed) throw new Error("Codex app-server exited during the compaction")
       const live = this.handles.get(key)
       if (live?.client !== client || live.threadId !== threadId) {
-        const resumed = await client.request("thread/resume", { threadId, excludeTurns: true })
+        const resumed = await client.request("thread/resume", { threadId, excludeTurns: true, approvalsReviewer: "user" })
         cold = true
         if (resumed?.thread?.id !== threadId) throw new Error("Codex resumed a different thread ID")
       }

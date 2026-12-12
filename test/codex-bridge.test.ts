@@ -910,6 +910,7 @@ test("compact runs thread/compact/start on the live thread, or resumes and unsub
     const methods = log.map((m) => m.method).filter((m) => typeof m === "string" && m.startsWith("thread/"))
     expect(methods.slice(-3)).toEqual(["thread/resume", "thread/compact/start", "thread/unsubscribe"])
     expect(log.filter((m) => m.method === "thread/compact/start").at(-1)?.params).toEqual({ threadId })
+    expect(log.filter((m) => m.method === "thread/resume").at(-1)?.params).toEqual({ threadId, excludeTurns: true, approvalsReviewer: "user" })
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -1603,7 +1604,7 @@ describe("side questions (/btw) are answered beside the conversation", () => {
       await fixture.manager.stop(fixture.profile.id)
       const reply = await drain((await model.doStream(call("/btw what did you do?", "u2"))).stream)
       expect(texts(reply)).toEqual(["Resumed answer"])
-      expect((await methods("thread/resume")).at(-1)?.params).toMatchObject({ threadId: "thread-1" })
+      expect((await methods("thread/resume")).at(-1)?.params).toMatchObject({ threadId: "thread-1", approvalsReviewer: "user" })
       // Loaded only for the question: let go again.
       const start = Date.now()
       while (!(await methods("thread/unsubscribe")).length && Date.now() - start < 2_000) await sleep(20)
