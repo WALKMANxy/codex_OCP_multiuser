@@ -39,7 +39,7 @@ const activityItem = {
 } as const
 const activityList = { type: "array", items: activityItem } as const
 const removed = {
-  type: "object", properties: { ...list.properties, deletedHome: bool },
+  type: "object", properties: { ...list.properties, deletedHome: bool, stoppedCommands: { type: "array", items: str } },
   required: ["profiles", "deletedHome"], additionalProperties: false,
 } as const
 const ok = { type: "object", properties: { ok: bool }, required: ["ok"], additionalProperties: false } as const
@@ -169,6 +169,11 @@ export const CodexMultiuserRpc = Rpc.define({
     getActivity: {
       input: sessionInput,
       output: { type: "object", properties: { items: activityList }, required: ["items"], additionalProperties: false },
+    },
+    /** Commands running in a profile's chats: removing the profile stops them. */
+    runningCommands: {
+      input: profileInput,
+      output: { type: "object", properties: { commands: { type: "array", items: str } }, required: ["commands"], additionalProperties: false },
     },
     getChatDefaults: { input: { type: "object", additionalProperties: false }, output: chatDefaults },
     setChatDefaults: { input: chatDefaultsPatch, output: chatDefaults },

@@ -201,6 +201,25 @@ export function silenceNotice(silentMs: number, commands: readonly { label: stri
     "popover can stop a command."
 }
 
+/** Why the commands Codex ran for a chat were stopped (its app-server ended), as the chat's next reply says. */
+export type StopCause = "removed" | "replaced" | "reload" | "hung" | "exited"
+
+const STOP_CAUSES: Record<StopCause, string> = {
+  removed: "its Codex profile was removed",
+  replaced: "the profile's Codex folder or the Codex program changed, which restarted Codex",
+  reload: "OpenCode closed or reloaded the Codex plugin",
+  hung: "Codex stopped responding and was restarted",
+  exited: "Codex stopped unexpectedly",
+}
+
+/** The notice a chat's next reply opens with when its running commands were stopped. Never sent to Codex. */
+export function stoppedCommandsNotice(commands: readonly string[], cause: StopCause): string {
+  const listed = commands.slice(0, 5).map((command) => `\`${command}\``).join(", ")
+  const more = commands.length > 5 ? ` and ${commands.length - 5} more` : ""
+  return `Stopped ${commands.length === 1 ? "a command" : `${commands.length} commands`} Codex was running, because ${STOP_CAUSES[cause]}: ` +
+    `${listed}${more}. Ask Codex to start ${commands.length === 1 ? "it" : "them"} again if needed.`
+}
+
 function commandLabel(command: unknown): string {
   const text = typeof command === "string" ? redactSecrets(shellBody(command)).replace(/\s+/g, " ").trim() : ""
   return text.length > 120 ? `${text.slice(0, 119)}…` : text || "command"
@@ -573,6 +592,8 @@ export class CodexBridge {
   private readonly commands = new Map<string, CommandWatch>()
   /** Side questions (/btw) asked with "send now", by chat and inbox message ID (see steerSession). */
   private readonly sideAnswers = new Map<string, Map<string, SideAnswer>>()
+  /** Notices about commands the plugin's stops ended, by chat (run key): the next reply shows them. */
+  private readonly stoppedNotices = new Map<string, string>()
   /** Notes about commands that ended after their turn, by chat (run key), until a turn carries them. */
   private readonly wakes = new Map<string, PendingWake>()
   /** IDs of the user messages a chat's turns sent to Codex (bounded; see deliveredBatch). */
@@ -619,8 +640,10 @@ export class CodexBridge {
         this.held.delete(client)
         for (const request of this.heldRequests.get(client) ?? []) clearTimeout(request.timer)
         this.heldRequests.delete(client)
-        // Its processes ended with it.
-        for (const watch of [...this.commands.values()]) if (watch.client === client) this.dropWatch(watch)
+        // Its processes ended with it (the plugin's own stops noted theirs already).
+        const watches = [...this.commands.values()].filter((watch) => watch.client === client)
+        if (!this.disposed) this.noteStopped(this.runningByChat(watches), "exited")
+        for (const watch of watches) this.dropWatch(watch)
       },
     })
   }
@@ -875,12 +898,53 @@ export class CodexBridge {
    * An app-server that didn't stop a turn in time and doesn't answer either is stopped when nobody
    * else uses it: its commands' watches let go of it then (they'd keep a hung server forever).
    */
-  private async releaseIfHung(client: AppServerClient): Promise<void> {
+  private async releaseIfHung(client: AppServerClient): Promise<Map<string, string[]>> {
     const watches = [...this.commands.values()].filter((watch) => watch.client === client)
-    if (!watches.length || client.closed) return
+    if (!watches.length || client.closed) return new Map()
     const alive = await client.request("thread/backgroundTerminals/list", { threadId: watches[0].threadId }, { timeoutMs: 5_000 })
       .then(() => true, () => false)
-    if (!alive) for (const watch of watches) this.dropWatch(watch)
+    if (alive) return new Map()
+    const running = this.runningByChat(watches)
+    for (const watch of watches) this.dropWatch(watch)
+    return running
+  }
+
+  /** The commands of some watches, by chat (run key), as the notice names them. */
+  private runningByChat(watches: readonly CommandWatch[]): Map<string, string[]> {
+    const running = new Map<string, string[]>()
+    for (const watch of watches) {
+      if (!watch.items.size) continue
+      const key = this.key(watch.profileId, watch.sessionId)
+      const labels = [...watch.items.values()].map((item) => watch.agent ? `${item.label} (subagent ${watch.agent})` : item.label)
+      running.set(key, [...running.get(key) ?? [], ...labels])
+    }
+    return running
+  }
+
+  /** The chats' next replies say their commands were stopped, and why. */
+  private noteStopped(running: Map<string, string[]>, cause: StopCause): void {
+    for (const [key, labels] of running) {
+      const notice = stoppedCommandsNotice(labels, cause)
+      const earlier = this.stoppedNotices.get(key)
+      this.stoppedNotices.set(key, earlier ? `${earlier}\n\n${notice}` : notice)
+    }
+  }
+
+  /** Commands running in a profile's chats (all of them end when its app-server stops). */
+  runningCommands(profileId: string): string[] {
+    return [...this.runningByChat([...this.commands.values()].filter((watch) => watch.profileId === profileId)).values()].flat()
+  }
+
+  /**
+   * The plugin is about to stop a profile's app-server, which ends every command it runs: the
+   * chats' next replies say so. Returns the commands, for the caller to show.
+   */
+  stopProfile(profileId: string, cause: StopCause): string[] {
+    const watches = [...this.commands.values()].filter((watch) => watch.profileId === profileId)
+    const running = this.runningByChat(watches)
+    this.noteStopped(running, cause)
+    for (const watch of watches) this.dropWatch(watch)
+    return [...running.values()].flat()
   }
 
   /** Commands running in a chat (live status). */
@@ -1500,6 +1564,12 @@ export class CodexBridge {
       return this.finish(run)
     }
     if (run.interrupted || !("messages" in prompt ? prompt.messages.length : prompt.input.length)) return this.finish(run)
+    // Commands the plugin's stops ended since the chat's last reply: this one opens with a notice.
+    const stopped = run.sessionId ? this.stoppedNotices.get(run.key) : undefined
+    if (stopped) {
+      this.stoppedNotices.delete(run.key)
+      this.localText(run, stopped)
+    }
     const batch = override ? [] : this.deliveredBatch(run, options)
     // Side questions (/btw): answered beside the conversation, never sent to Codex as messages.
     const asked = batch.filter(({ message }) => parseSideQuestion(messageText(message)) !== null)
@@ -1607,6 +1677,13 @@ export class CodexBridge {
     if (run.interrupted || this.disposed) return this.finish(run)
     const { client } = run.lease
     if (run.sessionId) run.stored = await this.threads.get(run.profile.id, run.sessionId)
+    if (run.sessionId && run.stored?.stoppedNotice) {
+      // Left by the plugin's last stop (see dispose): shown once.
+      const { stoppedNotice, ...stored } = run.stored
+      this.localText(run, stoppedNotice)
+      run.stored = stored
+      await this.threads.set(run.profile.id, run.sessionId, stored)
+    }
     if (this.compactionHeld(run.profile.id, run.stored?.threadId)) throw new Error(COMPACTION_HELD)
     if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
     const input = [...await this.inputs(run, prompt)]
@@ -2501,7 +2578,9 @@ export class CodexBridge {
       }
       void this.finish(run, undefined, new Error("Codex did not stop the turn in time; it was abandoned."))
         .then(() => this.releaseIfHung(client))
-        .then(() => this.servers.stopIfUnused(run.profile.id, client))
+        .then(async (running) => {
+          if (await this.servers.stopIfUnused(run.profile.id, client)) this.noteStopped(running, "hung")
+        })
         .catch(this.options.onBackgroundError ?? (() => {}))
     }, this.options.interruptTimeoutMs ?? INTERRUPT_TIMEOUT_MS)
     run.interruptTimer.unref?.()
@@ -2782,6 +2861,7 @@ export class CodexBridge {
     // The turn first (it can start no command after), then its commands: nothing could reach them
     // any more, so Codex ends them.
     await this.forget(profileId, sessionId)
+    this.stoppedNotices.delete(this.key(profileId, sessionId))
     for (const watch of [...this.commands.values()]) {
       if (watch.chatKey !== chatKey) continue
       if ([...watch.items.values()].some((item) => !item.processId)) await this.checkCommands(watch)
@@ -2810,9 +2890,20 @@ export class CodexBridge {
       }
     }
     this.heldRequests.clear()
+    // Stopping the app-servers ends the commands they run: each chat's next reply says so, also
+    // after a reload (kept with the chat's thread; a notice not shown yet goes along).
+    const running = this.runningByChat([...this.commands.values()])
     for (const watch of [...this.commands.values()]) this.dropWatch(watch)
     await this.servers.dispose()
     await Promise.all([...this.active.values()].map((run) => run.done.promise))
+    this.noteStopped(running, "reload")
+    await Promise.all([...this.stoppedNotices].map(async ([key, notice]) => {
+      const i = key.indexOf(":")
+      const [profileId, sessionId] = [key.slice(0, i), key.slice(i + 1)]
+      const stored = await this.threads.get(profileId, sessionId)
+      if (stored) await this.threads.set(profileId, sessionId, { ...stored, stoppedNotice: stored.stoppedNotice ? `${stored.stoppedNotice}\n\n${notice}` : notice })
+    }).map((write) => settleWithin(write.catch(() => {}), 3_000)))
+    this.stoppedNotices.clear()
     this.unsubscribe()
   }
 }

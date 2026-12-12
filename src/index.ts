@@ -162,6 +162,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         await Promise.all(replaced.map(async ({ id }) => {
           const job = auth.loginJob(id)
           job?.cancel()
+          bridge.stopProfile(id, "replaced")
           await servers.stop(id)
           await bridge.settleProfile(id)
           await job?.done
@@ -295,13 +296,14 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         try {
           const job = auth.loginJob(profileId)
           job?.cancel()
+          const stoppedCommands = bridge.stopProfile(profileId, "removed")
           await servers.stop(profileId)
           await bridge.settleProfile(profileId)
           await job?.done
           await catalog.settle(profile)
           const { deletedHome } = await removeProfileFromRegistry({ ...paths, homeDir: paths.homeDir ?? homedir(), id: profileId, deleteHome })
           await refreshProfiles()
-          return { profiles: effective.profiles, deletedHome }
+          return { profiles: effective.profiles, deletedHome, ...(stoppedCommands.length ? { stoppedCommands } : {}) }
         } finally {
           removing.delete(profileId)
         }
@@ -418,6 +420,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         const { profileId, sessionID, id } = input as SessionInput & { id: string }
         profileFor(profileId)
         return { ok: await bridge.stopCommand(profileId, sessionID, id) }
+      },
+      runningCommands: async (input) => {
+        const { profileId } = input as ProfileInput
+        profileFor(profileId)
+        return { commands: bridge.runningCommands(profileId) }
       },
       getChatDefaults: async () => defaults,
       setChatDefaults: async (input) => {

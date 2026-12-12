@@ -36,7 +36,8 @@ type Call<I, O> = (input: I, options?: CallOptions) => Promise<O>
 interface Client {
   listProfiles: Call<Record<string, never>, { readonly profiles: readonly Profile[] }>
   addProfile: Call<{ name?: string; id?: string }, Profile>
-  removeProfile: Call<{ profileId: string; deleteHome?: boolean }, { readonly profiles: readonly Profile[]; readonly deletedHome: boolean }>
+  removeProfile: Call<{ profileId: string; deleteHome?: boolean }, { readonly profiles: readonly Profile[]; readonly deletedHome: boolean; readonly stoppedCommands?: readonly string[] }>
+  runningCommands: Call<{ profileId: string }, { readonly commands: readonly string[] }>
   accountStatus: Call<{ profileId: string }, Account>
   startLogin: Call<{ profileId: string; method: LoginMethod; apiKey?: string }, Login>
   loginState: Call<{ profileId: string }, Login>
@@ -951,12 +952,17 @@ export default Plugin.define({
       openModal((dialog) => {
         const [deleteHome, setDeleteHome] = createSignal(false)
         const [busy, setBusy] = createSignal(false)
+        // Removing stops the profile's Codex, and with it every command it runs: said before and after.
+        const [running, setRunning] = createSignal<readonly string[]>([])
+        void rpc().runningCommands({ profileId: profile.id }, opts(directory)).then((res) => setRunning(res.commands), () => {})
         const remove = async () => {
           setBusy(true)
           try {
             const res = await rpc().removeProfile({ profileId: profile.id, deleteHome: deleteHome() }, opts(directory))
             setProfiles(res.profiles)
-            ctx.toast.show({ title: `Removed ${profile.name}`, description: res.deletedHome ? `Deleted ${profile.codexHome}` : undefined, variant: "success" })
+            const stopped = res.stoppedCommands?.length ? `Stopped ${res.stoppedCommands.map((command) => `\`${command}\``).join(", ")}.` : undefined
+            const deleted = res.deletedHome ? `Deleted ${profile.codexHome}.` : undefined
+            ctx.toast.show({ title: `Removed ${profile.name}`, description: [deleted, stopped].filter(Boolean).join(" ") || undefined, variant: "success" })
             dialog.close()
           } catch (err) {
             toastError("Couldn't remove the profile", err)
@@ -975,6 +981,9 @@ export default Plugin.define({
             <div class="cxm-dlg">
               <ctx.ui.Switch label="Also delete its Codex home" description={profile.codexHome} checked={deleteHome()} onChange={setDeleteHome} />
               <Show when={deleteHome()}><p class="cxm-note">This deletes the sign-in, history and settings in that folder.</p></Show>
+              <Show when={running().length}>
+                <p class="cxm-note" role="note">{`Removing it stops ${running().length === 1 ? "the command" : `the ${running().length} commands`} Codex is running: ${running().slice(0, 3).join(", ")}${running().length > 3 ? "…" : ""}.`}</p>
+              </Show>
             </div>
           </ctx.ui.Dialog>
         )

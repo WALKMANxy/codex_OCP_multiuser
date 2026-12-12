@@ -15,6 +15,8 @@ export interface StoredThread {
   compactionAttemptedFor?: string
   codeMode?: boolean
   toolNames?: Record<string, string>
+  /** Commands the plugin's stop ended (see CodexBridge.dispose): the chat's next reply says so once. */
+  stoppedNotice?: string
 }
 
 export async function readPrivateJson(path: string): Promise<unknown> {

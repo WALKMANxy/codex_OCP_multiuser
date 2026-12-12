@@ -1737,6 +1737,11 @@ describe("review fixes: background commands and side questions", () => {
       const start = Date.now()
       while (!exited && Date.now() - start < 8_000) await sleep(50)
       expect(exited).toBe(true)
+      // Stopping it ended the command: the chat's next reply says so.
+      const next = await drain((await model.doStream(call("hello", "u3"))).stream)
+      expect(next.find((part) => part.type === "text-delta")).toMatchObject({
+        delta: "Stopped a command Codex was running, because Codex stopped responding and was restarted: `npm run dev`. Ask Codex to start it again if needed.",
+      })
     } finally {
       await bridge.dispose()
       await fixture.dispose()
@@ -2008,6 +2013,91 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
       expect(steer[0].input[0].text).toContain("- `npm test` (run by subagent helper) exited with code 0.")
       await sleep(300)
       expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
+
+describe("commands the plugin's stops end are named in the chat's next reply", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup", status: "inProgress" }
+  const options = (dir: string) => ({ cwd: dir, paths: { homeDir: dir }, selection: (_: unknown, model: string) => ({ model, fast: false }) })
+  const local = (parts: LanguageModelV3StreamPart[]) => parts.filter((part: any) => part.type === "text-delta" && part.providerMetadata?.["codex-default"]?.codexLocal)
+    .map((part: any) => part.delta)
+
+  test("a profile's stop: the caller learns the commands, the next reply names them once, Codex never sees it", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      expect(bridge.runningCommands(fixture.profile.id)).toEqual(["npm run dev"])
+      expect(bridge.stopProfile(fixture.profile.id, "replaced")).toEqual(["npm run dev"])
+      await fixture.manager.stop(fixture.profile.id)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      const next = await drain((await model.doStream(call("hello", "u2"))).stream)
+      expect(local(next)).toEqual([
+        "Stopped a command Codex was running, because the profile's Codex folder or the Codex program changed, which restarted Codex: `npm run dev`. Ask Codex to start it again if needed.",
+      ])
+      expect(JSON.stringify((await fixture.log()).filter((message) => message.method === "turn/start"))).not.toContain("Stopped")
+      expect(local(await drain((await model.doStream(call("again", "u3"))).stream))).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Codex exiting on its own ends them too", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, { exit: 1 }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+      expect(local(await drain((await model.doStream(call("hello", "u2"))).stream))[0]).toStartWith(
+        "Stopped a command Codex was running, because Codex stopped unexpectedly: `npm run dev`.",
+      )
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a plugin reload: the next plugin's first reply in the chat names them", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const first = new CodexBridge(fixture.manager, options(fixture.dir))
+    await drain((await first.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+    await first.dispose()
+    const { ServerManager } = await import("../src/server-manager.js")
+    const manager = new ServerManager(fixture.serverOptions)
+    const second = new CodexBridge(manager, options(fixture.dir))
+    try {
+      const model = second.model(fixture.profile, "gpt-test")
+      expect(local(await drain((await model.doStream(call("hello", "u2"))).stream))).toEqual([
+        "Stopped a command Codex was running, because OpenCode closed or reloaded the Codex plugin: `npm run dev`. Ask Codex to start it again if needed.",
+      ])
+      expect(local(await drain((await model.doStream(call("again", "u3"))).stream))).toEqual([])
+    } finally {
+      await second.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Reset keeps them running and listed, with nothing to say", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      await bridge.forget(fixture.profile.id, "chat")
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([expect.objectContaining({ label: "npm run dev" })])
+      const next = await drain((await model.doStream(call("hello", "u2"))).stream)
+      expect(local(next)).toEqual([])
+      const log = await fixture.log()
+      expect(log.some((message) => message.method === "thread/backgroundTerminals/terminate")).toBe(false)
+      expect(log.filter((message) => message.method === "thread/start")).toHaveLength(2)
     } finally {
       await bridge.dispose()
       await fixture.dispose()
