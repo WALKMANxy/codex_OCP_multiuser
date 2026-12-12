@@ -1718,6 +1718,31 @@ test("a turn silent for long gets a notice naming what runs, and is not stopped"
   }
 })
 
+test("a sleep Codex announces (persistent reasoning) isn't silence; past its end, silence is noticed again", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "npm test", commandActions: [], cwd: ".", processId: "9", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }), delta("trying"),
+    notify("item/started", { item: { type: "sleep", id: "s1", durationMs: 600 } }), { sleep: 700 },
+    notify("item/completed", { item: { type: "sleep", id: "s1", durationMs: 600 } }), delta(" again"), { sleep: 1_000 },
+    delta(" done"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), silenceNoticeMs: 300,
+  })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("keep trying", "u1"))).stream)
+    const texts = parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+    expect(texts[0]).toBe("trying")
+    expect(texts[1]).toBe(" again")
+    expect(texts[2]).toStartWith("No output from Codex for 0s.")
+    expect(texts[3]).toBe(" done")
+    expect(texts).toHaveLength(4)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 describe("review fixes: background commands and side questions", () => {
   const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", source: "unifiedExecStartup", status: "inProgress" }
 

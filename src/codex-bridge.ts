@@ -431,6 +431,8 @@ interface Run {
   silenceTimer?: ReturnType<typeof setTimeout>
   /** The current silence already got its notice. */
   silenceNoticed?: boolean
+  /** Codex sleeps on purpose until then (a `sleep` item, persistent reasoning's `clock.sleep`): not silence. */
+  sleepingUntil?: number
 }
 
 interface Step {
@@ -1839,11 +1841,13 @@ export class CodexBridge {
     clearTimeout(run.silenceTimer)
     if (run.finishing || this.disposed) return
     const limit = this.options.silenceNoticeMs ?? SILENCE_NOTICE_MS
-    const silent = Date.now() - (run.lastEventAt ?? Date.now())
+    // A sleep Codex announced counts from its end.
+    const since = () => Math.max(run.lastEventAt ?? Date.now(), run.sleepingUntil ?? 0)
+    const silent = Date.now() - since()
     run.silenceTimer = setTimeout(() => {
       run.silenceTimer = undefined
       if (run.finishing || run.interrupted) return
-      const quiet = Date.now() - (run.lastEventAt ?? Date.now())
+      const quiet = Date.now() - since()
       if (quiet >= limit && !run.silenceNoticed && !run.approvals.size && !run.pendingTools.size && (run.step || run.detached || run.deliveredTools.size)) {
         run.silenceNoticed = true
         for (const part of run.translator?.finish() ?? []) this.emit(run, part)
@@ -1923,6 +1927,10 @@ export class CodexBridge {
   private dispatch(run: Run, method: string, params: any): void {
     run.lastEventAt = Date.now()
     run.silenceNoticed = false
+    if (params?.item?.type === "sleep" && (method === "item/started" || method === "item/completed")) {
+      const ms = Number(params.item.durationMs)
+      run.sleepingUntil = method === "item/started" && Number.isFinite(ms) && ms > 0 ? Date.now() + ms : undefined
+    }
     if (!run.turnId) run.early.push({ method, params })
     else this.notification(run, method, params)
   }
