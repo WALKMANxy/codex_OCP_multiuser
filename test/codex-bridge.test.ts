@@ -1717,3 +1717,82 @@ describe("review fixes: background commands and side questions", () => {
     }
   }, 15_000)
 })
+
+describe("messages OpenCode delivers together as one new turn", () => {
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const batch = (...messages: ReturnType<typeof user>[]): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": messages.at(-1)!.providerOptions.codexMultiuser.messageId },
+    prompt: [user("hello", "u1"), { role: "assistant", content: [{ type: "text", text: "hi" }] }, ...messages],
+  })
+  const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+  const setup = async (scenario: unknown) => {
+    const fixture = await serverFixture(scenario)
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    return { fixture, bridge, model: bridge.model(fixture.profile, "gpt-test"), methods }
+  }
+  const turnsList = { "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } }
+
+  test("a /btw after a message: the message goes to Codex, the /btw is answered beside it", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }], [delta("working on it"), { sleep: 300 }, { complete: "completed" }]],
+      handlers: { "thread/sample": { result: { text: "All fine." } }, ...turnsList },
+    })
+    try {
+      const first = call("hello", "u1")
+      first.prompt = first.prompt.slice(-1)
+      await drain((await model.doStream(first)).stream)
+      const reply = await drain((await model.doStream(batch(user("fix the build", "u2"), user("/btw is it safe?", "u3")))).stream)
+      expect(texts(reply)).toContain("/btw is it safe?\n\nAll fine.")
+      expect(texts(reply)).toContain("working on it")
+      const turns = (await methods("turn/start")).map((message) => message.params)
+      expect(turns.at(-1)).toMatchObject({ clientUserMessageId: "u2", input: [{ type: "text", text: "fix the build" }] })
+      expect(await methods("thread/sample")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a /btw before a message and two /btw alone are all answered", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }], [delta("done"), { complete: "completed" }]],
+      handlers: { "thread/sample": { result: { text: "Yes." } }, ...turnsList },
+    })
+    try {
+      const first = call("hello", "u1")
+      first.prompt = first.prompt.slice(-1)
+      await drain((await model.doStream(first)).stream)
+      const both = await drain((await model.doStream(batch(user("/btw one?", "u2"), user("/btw two?", "u3")))).stream)
+      expect(texts(both)).toEqual(["/btw one?\n\nYes.", "/btw two?\n\nYes."])
+      expect(await methods("turn/start")).toHaveLength(1)
+      const mixed = await drain((await model.doStream(batch(user("/btw three?", "u4"), user("go on", "u5")))).stream)
+      expect(texts(mixed)).toContain("/btw three?\n\nYes.")
+      expect((await methods("turn/start")).at(-1)?.params).toMatchObject({ clientUserMessageId: "u5", input: [{ type: "text", text: "go on" }] })
+      expect(await methods("thread/sample")).toHaveLength(3)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("two messages delivered together both reach Codex in one turn; one Codex already has is not sent again", async () => {
+    const { fixture, bridge, model, methods } = await setup({ turns: [[{ complete: "interrupted" }], [{ complete: "completed" }], [{ complete: "completed" }]] })
+    try {
+      // u1's turn left no reply in the chat: OpenCode's next request still has it before u2.
+      await drain((await model.doStream({ ...batch(user("first", "u1")), prompt: [user("first", "u1")] })).stream)
+      await drain((await model.doStream({ ...batch(user("first", "u1"), user("second", "u2")), prompt: [user("first", "u1"), user("second", "u2")] })).stream)
+      await drain((await model.doStream(batch(user("third", "u3"), user("fourth", "u4")))).stream)
+      expect((await methods("turn/start")).map((message) => message.params.input.map((part: any) => part.text))).toEqual([
+        ["first"], ["second"], ["third", "fourth"],
+      ])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})

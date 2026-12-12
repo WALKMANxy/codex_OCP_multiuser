@@ -270,6 +270,10 @@ interface Run {
   agent?: string
   title?: string
   userMessageId?: string
+  /** The first message delivered with this turn's (see deliveredBatch): the conversation before it is history. */
+  batchStart?: { index: number; id?: string }
+  /** IDs of the messages this turn sends to Codex. */
+  batchIds?: string[]
   lastCoveredUserId?: string
   handoffCheckpoint?: string
   stored?: StoredThread
@@ -491,6 +495,8 @@ export class CodexBridge {
   private readonly commands = new Map<string, CommandWatch>()
   /** Side questions (/btw) asked with "send now", by chat and inbox message ID (see steerSession). */
   private readonly sideAnswers = new Map<string, Map<string, SideAnswer>>()
+  /** IDs of the user messages a chat's turns sent to Codex (bounded; see deliveredBatch). */
+  private readonly sentMessages = new Map<string, BoundedSet<string>>()
 
   constructor(private readonly servers: ServerManager, private readonly options: BridgeOptions) {
     this.threads = new ThreadStore(options.paths)
@@ -1012,6 +1018,27 @@ export class CodexBridge {
     })
   }
 
+  /**
+   * The user messages OpenCode delivered for a new turn: those after the model's last output (several
+   * when queued messages are delivered together). An earlier one Codex already got (a steer, a turn
+   * that left no reply) is left out; the latest always counts (a retry of a failed turn).
+   */
+  private deliveredBatch(run: Run, options: LanguageModelV3CallOptions) {
+    const { prompt } = options
+    const output = prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+    const last = prompt.findLastIndex((message) => message.role === "user")
+    const steered = this.steeredMessages.get(run.key)
+    const sent = this.sentMessages.get(run.key)
+    return prompt.flatMap((message, index) => {
+      if (index <= output || message.role !== "user" || !message.content.length) return []
+      const tagged = message.providerOptions?.codexMultiuser?.messageId
+      const id = typeof tagged === "string" ? tagged : index === last ? options.headers?.["x-opencode-user-message-id"] : undefined
+      if (checkpointSummary(messageText(message).trim())) return []
+      if (index !== last && id && (steered?.has(id) || sent?.has(id))) return []
+      return [{ message, id, index }]
+    })
+  }
+
   private mergeFollowUps(messages: { input: UserInput[]; id?: string }[]) {
     return { input: messages.flatMap(({ input }) => input), id: messages.at(-1)?.id }
   }
@@ -1217,8 +1244,8 @@ export class CodexBridge {
   private async execute(run: Run, options: LanguageModelV3CallOptions, override?: PromptInput): Promise<void> {
     if (this.disposed) throw new Error("Codex bridge has stopped")
     const kind = options.headers?.["x-opencode-request-kind"]
-    const prompt = override ?? latestInput(options)
-    const { id } = prompt
+    let prompt = override ?? latestInput(options)
+    let { id } = prompt
     run.userMessageId = id
     if (kind === "title" || kind === "compaction") {
       const text = "messages" in prompt
@@ -1228,16 +1255,32 @@ export class CodexBridge {
       return this.finish(run)
     }
     if (run.interrupted || !("messages" in prompt ? prompt.messages.length : prompt.input.length)) return this.finish(run)
-    // A side question (/btw): answered beside the conversation, never a Codex turn of its own.
-    const side = !override && "messages" in prompt && prompt.messages.length === 1 ? parseSideQuestion(messageText(prompt.messages[0])) : null
-    if (side !== null) {
-      const entry = this.askSide(run, side, id)
-      if (!entry.shown) {
+    const batch = override ? [] : this.deliveredBatch(run, options)
+    // Side questions (/btw): answered beside the conversation, never sent to Codex as messages.
+    const asked = batch.filter(({ message }) => parseSideQuestion(messageText(message)) !== null)
+    const rest = batch.filter(({ message }) => parseSideQuestion(messageText(message)) === null)
+    if (asked.length && !rest.length) {
+      for (const { message, id: askedId } of asked) {
+        const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", askedId)
+        if (entry.shown) continue
         entry.shown = true
         const text = await settleWithin(entry.answer, SIDE_QUESTION_MS, run.stopped.signal)
-        if (text !== undefined) this.localText(run, text)
+        if (text !== undefined) this.localText(run, asked.length > 1 ? sideAnswerText(entry.question, text) : text)
       }
       return this.finish(run)
+    }
+    if (rest.length) {
+      for (const { message, id: askedId } of asked) {
+        const entry = this.askSide(run, parseSideQuestion(messageText(message)) ?? "", askedId)
+        ;(run.sides ??= []).push(entry)
+        this.showSideInRun(run, entry)
+      }
+      // Messages delivered together go to Codex as one turn; what came before them is history.
+      prompt = { messages: rest.map(({ message }) => message), id: rest.at(-1)!.id }
+      id = prompt.id
+      run.userMessageId = id
+      run.batchStart = { index: batch[0].index, id: batch[0].id }
+      run.batchIds = rest.flatMap(({ id: sentId }) => sentId ? [sentId] : [])
     }
     if (id && this.steeredMessages.get(run.key)?.has(id)) {
       this.steeredMessages.get(run.key)?.delete(id)
@@ -1308,10 +1351,10 @@ export class CodexBridge {
     const input = await this.inputs(run, prompt)
     if (!input.length || run.interrupted || this.disposed) return this.finish(run)
     if (run.sessionId && includeHandoff) {
-      const prior = promptHistory(options.prompt)
+      const prior = promptHistory(run.batchStart ? options.prompt.slice(0, run.batchStart.index + 1) : options.prompt)
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
-      const history = raw && sessionHistory(raw, run.userMessageId)
+      const history = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
       const handoff = buildHandoff(history ?? prior, run.profile.id, run.stored)
       if (handoff) {
         input.unshift(textInput(handoff.text))
@@ -1361,6 +1404,11 @@ export class CodexBridge {
     })
     if (run.finishing) return
     if (!turn?.id) throw new Error("Codex did not return a turn ID")
+    if (run.sessionId) {
+      let sent = this.sentMessages.get(run.key)
+      if (!sent) this.sentMessages.set(run.key, sent = new BoundedSet<string>(64))
+      for (const sentId of run.batchIds ?? (run.userMessageId ? [run.userMessageId] : [])) sent.add(sentId)
+    }
     handle.settings = desired
     handle.plan = plan
     const activityKey = run.sessionId ? `${run.profile.id}|${run.sessionId}` : undefined
@@ -2241,6 +2289,7 @@ export class CodexBridge {
     }
     this.steeredMessages.delete(key)
     this.sideAnswers.delete(key)
+    this.sentMessages.delete(key)
     const continuation = this.continuations.get(key)
     if (continuation) this.clearContinuation(continuation)
     if (!await this.threads.get(profileId, sessionId)) return
