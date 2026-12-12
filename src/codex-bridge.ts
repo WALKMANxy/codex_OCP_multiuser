@@ -2426,9 +2426,10 @@ export class CodexBridge {
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
-      // A note this turn was to carry but never sent goes back; a waiting one wakes the chat now.
+      // A note this turn was to carry but never sent goes back; a waiting one wakes the chat now,
+      // unless the turn was stopped (Stop, Reset, deleting the chat): the next turn carries it.
       if (run.wakeNote && !run.turnId) this.restoreWake(run.wakeNote)
-      if (run.sessionId) this.resumeWake(run.key)
+      if (run.sessionId && !run.interrupted) this.resumeWake(run.key)
       // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
       // now, then every minute.
       const chatKey = run.sessionId && `${run.profile.id}|${run.sessionId}`
@@ -2704,6 +2705,8 @@ export class CodexBridge {
     if (run) {
       this.interrupt(run)
       await run.done.promise
+      // A note the turn held but never sent was put back as it ended.
+      this.takeWake(key)
     }
     const handle = this.handles.get(key)
     if (handle) {

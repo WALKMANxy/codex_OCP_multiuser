@@ -2066,6 +2066,61 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
     }
   })
 
+  test("a woken turn stopped before Codex starts it: no second wake, the next turn carries the note", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ], handlers: {
+      "thread/resume": { before: [{ sleep: 600 }], result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [] } } },
+    } })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      // Codex restarted meanwhile: the woken turn waits for its thread, and is stopped then.
+      await fixture.manager.stop(fixture.profile.id)
+      const stop = new AbortController()
+      setTimeout(() => stop.abort(), 200)
+      await drain((await model.doStream({ ...wakeCall(user(wakes[0], "w1")), abortSignal: stop.signal })).stream).catch(() => [])
+      await sleep(600)
+      expect(wakes).toHaveLength(1)
+      expect(await methods("turn/start")).toHaveLength(1)
+      await drain((await model.doStream(wakeCall(user(wakes[0], "w1"), user("and?", "u2")))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input[0]).toContain("`npm test` exited with code 0")
+      expect(input.at(-1)).toBe("and?")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Reset while a woken turn waits for Codex: the old thread's note is dropped, nothing wakes the chat", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ], handlers: {
+      "thread/resume": { before: [{ sleep: 600 }], result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [] } } },
+    } })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await fixture.manager.stop(fixture.profile.id)
+      const woken = model.doStream(wakeCall(user(wakes[0], "w1"))).then((result) => drain(result.stream)).catch(() => [])
+      await sleep(200)
+      await bridge.forget(fixture.profile.id, "chat")
+      await woken
+      await sleep(600)
+      expect(wakes).toHaveLength(1)
+      await drain((await model.doStream(call("fresh start", "u3"))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input.at(-1)).toBe("fresh start")
+      expect(input.some((text: string) => text.includes("exited with code"))).toBe(false)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("a failed wake is tried once more, then the chat's next turn carries the note", async () => {
     const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
       [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
