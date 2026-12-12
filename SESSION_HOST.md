@@ -17,8 +17,8 @@ interrupt, background terminals, sample, fork) is Codex's own code. Scripts and 
 
 | # | Probe | Result |
 |---|---|---|
-| A | `turn/steer` during a foreground `exec_command` (25 s, yield 30 s) | Accepted in 4 ms. Read at the next tool boundary: after the command returned (27 s), as a `userMessage` item, then the model's next request. |
-| B | `turn/steer` during an empty `write_stdin` poll (yield 120 s) of a background session | Accepted at once, read only when the poll returned (the process exited 28 s later). A steer never cuts a poll short. |
+| A | `turn/steer` during a foreground `exec_command` (25 s, yield 30 s) | Accepted in 4 ms. Read at the next tool boundary: after the command returned (27 s), as a `userMessage` item, then the model's next request. **0.177.3 (real model): read at once.** The steer ends the command's wait; the command runs on as a background terminal and completes after the turn. |
+| B | `turn/steer` during an empty `write_stdin` poll (yield 120 s) of a background session | Accepted at once, read only when the poll returned (the process exited 28 s later). A steer never cuts a poll short. **0.177.3: the steer ends the poll at once.** |
 | C | `exec_command` longer than its yield (10–30 s on Windows) | Returns a session ID and the process **keeps running** (a background terminal). Its `commandExecution` item stays `inProgress` until the process exits, also after the turn ends; `item/completed` then arrives outside any turn. Empty polls emit no item. |
 | D | `turn/interrupt` while a background terminal runs | Turn `interrupted` in 11 ms; **the terminal keeps running** (listed, finished, wrote its marker). |
 | E | `turn/interrupt` during a foreground `exec_command` | Turn ends in 3 ms; **the command is not killed**: it becomes a background terminal and finishes. Codex's Stop is already Claude's "spare interrupt" plus "background". |
@@ -38,7 +38,8 @@ found: `thread/shellCommand` (a user shell command, unsandboxed), `thread/queue/
 **Consequences**
 - A Codex command can never hold the model for more than its yield (≤ 30 s): longer work turns
   into a background terminal by itself. What can hold Codex is the model *polling* a terminal
-  (`write_stdin`, up to 5 min per poll), and a steered message waits for that poll.
+  (`write_stdin`, up to 5 min per poll). On 0.174 a steered message waited for that poll; from
+  0.177.3 a steer ends the poll (and a foreground command's wait) at once.
 - Stop (`turn/interrupt`) never kills commands, so it is always safe: the answer ends, commands
   run on. The user's next message starts a new turn at once (F).
 - What kills background work is the plugin itself: the server manager stops an app-server 10
@@ -132,15 +133,47 @@ and a send-now `/btw` are answered by `thread/sample`, the app-server outlives i
 while the command runs, Running now's Stop ends it, and the idle stop then goes ahead. Not
 verified with a real model: the only signed-in profile had no quota left.
 
+7. Gaps closed after the 0.177.3 probes (`D:\coding\wt\probes\codex\REPORT-177.md`):
+   - **Wake.** A command that outlived its turn and ends while the chat is idle wakes the chat
+     (OpenCode's `session.synthetic`, a fixed wake text never sent to Codex). Its turn sends Codex
+     one note: each command, its exit code and the last 2,000 characters of its output. Ends
+     within 3 s share one wake; one wake per chat at a time. A running turn gets the note as a
+     steer; the user's own message, if first, carries it. No note after Running now's Stop, Reset,
+     deleting the chat or dispose. A failed wake is retried once after 30 s, then the next turn
+     carries the note. Each wake costs a model turn.
+   - **Subagent commands.** Commands in subagent threads this chat spawned are tracked like the
+     chat's own: Running now (labelled with the subagent), the app-server lease, Stop on their
+     own thread, and the wake.
+   - **Warnings.** Only stopping the app-server ends commands. Removing the profile, a replaced
+     Codex folder or program, a reload, a hung or exited app-server: the chat's next reply names
+     the commands that were stopped and why (local text, kept with the chat's thread over a
+     reload). The remove dialog lists them before, its toast after. Reset (the old thread's
+     commands run on until they end), sign-out (`account/logout` on the same app-server), Code
+     Mode (takes effect through Reset) and settings changes (`thread/resume` of the same thread)
+     keep them: no warning.
+   - **`/btw` in a batch.** Every `/btw` OpenCode delivers with other messages as one new turn is
+     answered beside the conversation; only the others go to Codex.
+   - **Idle `/btw` and running commands.** Sampling an idle thread, Codex 0.177.3 said a running
+     command had finished. The idle prompt now lists the chat's running commands (time running,
+     last output, output tail) and no longer says Codex is working.
+   - **Persistent reasoning** (gpt-6.3-astra's `persistent` effort, a turn of up to 24 h): its
+     `clock.sleep` shows as a `sleep` item with `durationMs`; the silence notice counts from the
+     sleep's end. Not tested with a real persistent turn (quota).
+   - The resumes for side questions and compaction set `approvalsReviewer: "user"` like turns
+     (0.177 defaults to `auto_review` for some sessions).
+
+Verified with a real model (codex-cli 0.177.3, gpt-6.1-terra at low effort, through the
+plugin's own `CodexBridge` before step 7, `e2e-bridge-177.ts`): background command shown at
+10 s, the app-server kept while it runs, Stop ends the answer in 0.3 s and the command finishes,
+idle and send-now `/btw` answered in 3–4 s and never in the thread, a steer handed over in
+0.2 s, Running now's Stop then the idle stop, titles from the first message.
+
 ## 5. Known limits
-- A steered message still waits for a running `write_stdin` poll (up to 5 min): Codex reads
-  steers only at tool boundaries. `/btw` answers meanwhile; Stop frees Codex at once.
-- Subagent threads' own background terminals are not tracked (they live in their own threads).
-- The GUI's Running now Stop button is in `src/gui.tsx`; the shipped bundle (`dist`) needs a
-  build to include it.
+- Each wake spends a model turn. A chat whose commands end often (a watcher that restarts)
+  wakes each time one ends while it is idle.
+- The silence notice can't tell a persistent turn's long reasoning from a hang; only its
+  announced sleeps are excluded.
 - "Codex moved on" is read from the request's usage report. A provider that reports no usage
   leaves a command shown as running until a steer is delivered or the turn ends.
-- A `/btw` queued behind another message that OpenCode delivers as one new turn (not a
-  continuation) is not answered: only a turn's latest message starts it.
 - A real model may still try a tool for a side question despite the prompt; the reply then says
   so (`thread/sample` returns no text).
