@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (2026-12-12)
 
 ### Added
 - `/btw <question>` asks Codex without interrupting it (also with send now during a turn), answered from the live conversation with Codex's `thread/sample` and never added to it.
