@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `/btw <question>` asks Codex without interrupting it (also with send now during a turn), answered from the live conversation with Codex's `thread/sample` and never added to it.
+- Running now lists the commands Codex keeps running in the background, with time since their last output and a Stop button for each.
+- A turn with no Codex event for 10 minutes gets a notice saying what still runs and how to get Codex back. Nothing is stopped. A sleep Codex announces (GPT-6.3 Astra's Persistent mode) doesn't count as silence.
+- A background command that finishes while the chat is idle wakes the chat, and Codex gets a short note with its exit code and the end of its output. Commands ending close together share one wake.
+- Commands run by Codex's own subagents show in Running now, labelled with the subagent, can be stopped, and keep their app-server.
+- When the plugin has to stop Codex (profile removed, Codex folder or program changed, reload, Codex hung or exited), the chat's next reply names the commands that were stopped. The remove-profile dialog lists them before you confirm.
+
+### Fixed
+- Commands Codex left running in the background (dev servers, long tests) were killed 10 minutes after the turn, when the idle Codex app-server was stopped. The app-server now stays while any runs.
+- A command still running in the background held a send-now message's placement for 30 seconds and a Code Mode step for minutes, then showed as never reported. It now shows as still running in the background as soon as Codex moves on.
+- Chat titles: a chat started on Codex was named after OpenCode's title request ("Here is the first message of the conversation:"). It is now named after your first message. Regenerating picks your latest request from the conversation, or another line of the first message, so the title changes.
+- A `/btw` sent together with other queued messages wasn't answered. Every one is now answered, and only the other messages go to Codex.
+- A `/btw` while Codex was idle could say a command still running had finished. Codex now gets the list of running commands with the question.
+- Side questions and compaction now also keep you as the approvals reviewer (Codex 0.177 defaults some sessions to automatic review).
+
 ## 0.1.3 (2026-12-11)
 
 ### Added

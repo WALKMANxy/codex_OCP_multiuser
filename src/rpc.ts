@@ -27,19 +27,19 @@ const sessionInput = {
   required: ["profileId", "sessionID"],
   additionalProperties: false,
 } as const
-/** A subagent running now in a chat (live status; never stored). */
+/** A subagent or a command running now in a chat (live status; never stored). */
 const activityItem = {
   type: "object",
   properties: {
-    id: str, kind: { type: "string", enum: ["subagent"] }, label: str, description: str,
-    startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str,
+    id: str, kind: { type: "string", enum: ["subagent", "command"] }, label: str, description: str, agent: str,
+    startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str, quietSince: { type: "number" },
   },
   required: ["id", "kind", "label", "startedAt", "tools"],
   additionalProperties: false,
 } as const
 const activityList = { type: "array", items: activityItem } as const
 const removed = {
-  type: "object", properties: { ...list.properties, deletedHome: bool },
+  type: "object", properties: { ...list.properties, deletedHome: bool, stoppedCommands: { type: "array", items: str } },
   required: ["profiles", "deletedHome"], additionalProperties: false,
 } as const
 const ok = { type: "object", properties: { ok: bool }, required: ["ok"], additionalProperties: false } as const
@@ -162,9 +162,18 @@ export const CodexMultiuserRpc = Rpc.define({
       input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
       output: usage,
     },
+    stopCommand: {
+      input: { ...sessionInput, properties: { ...sessionInput.properties, id: str }, required: ["profileId", "sessionID", "id"] },
+      output: ok,
+    },
     getActivity: {
       input: sessionInput,
       output: { type: "object", properties: { items: activityList }, required: ["items"], additionalProperties: false },
+    },
+    /** Commands running in a profile's chats: removing the profile stops them. */
+    runningCommands: {
+      input: profileInput,
+      output: { type: "object", properties: { commands: { type: "array", items: str } }, required: ["commands"], additionalProperties: false },
     },
     getChatDefaults: { input: { type: "object", additionalProperties: false }, output: chatDefaults },
     setChatDefaults: { input: chatDefaultsPatch, output: chatDefaults },

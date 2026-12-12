@@ -111,6 +111,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       return { title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd }
     },
     history: ctx.session.context ? (sessionID) => ctx.session.context({ sessionID }) : undefined,
+    // Starts a turn in an idle chat (a queued synthetic message), only while it uses this profile:
+    // another model would get the wake text as the user's words.
+    wakeSession: ctx.session.synthetic ? async (profileId, sessionID, text) => {
+      if (stopping) return false
+      const session = await ctx.session.get({ sessionID })
+      if (session.model && session.model.providerID !== profileId) return false
+      await ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true })
+      return true
+    } : undefined,
     modelContext: (profile, model, window) => background(catalog.context(profile, model, window)),
     assertPermission: ctx.permission?.assert ? (input) => ctx.permission.assert(input) : undefined,
     cancelPermission: ctx.permission?.list ? async (sessionID, approvalId) => {
@@ -153,6 +162,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         await Promise.all(replaced.map(async ({ id }) => {
           const job = auth.loginJob(id)
           job?.cancel()
+          bridge.stopProfile(id, "replaced")
           await servers.stop(id)
           await bridge.settleProfile(id)
           await job?.done
@@ -286,13 +296,14 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         try {
           const job = auth.loginJob(profileId)
           job?.cancel()
+          const stoppedCommands = bridge.stopProfile(profileId, "removed")
           await servers.stop(profileId)
           await bridge.settleProfile(profileId)
           await job?.done
           await catalog.settle(profile)
           const { deletedHome } = await removeProfileFromRegistry({ ...paths, homeDir: paths.homeDir ?? homedir(), id: profileId, deleteHome })
           await refreshProfiles()
-          return { profiles: effective.profiles, deletedHome }
+          return { profiles: effective.profiles, deletedHome, ...(stoppedCommands.length ? { stoppedCommands } : {}) }
         } finally {
           removing.delete(profileId)
         }
@@ -404,6 +415,16 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       getActivity: async (input) => {
         const { profileId, sessionID } = input as ProfileInput & { sessionID: string }
         return { items: bridge.getActivity(profileId, sessionID) }
+      },
+      stopCommand: async (input) => {
+        const { profileId, sessionID, id } = input as SessionInput & { id: string }
+        profileFor(profileId)
+        return { ok: await bridge.stopCommand(profileId, sessionID, id) }
+      },
+      runningCommands: async (input) => {
+        const { profileId } = input as ProfileInput
+        profileFor(profileId)
+        return { commands: bridge.runningCommands(profileId) }
       },
       getChatDefaults: async () => defaults,
       setChatDefaults: async (input) => {

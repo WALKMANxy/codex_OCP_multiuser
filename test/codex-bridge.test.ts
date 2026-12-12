@@ -111,7 +111,10 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
     child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: "." } }),
     child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: "." } }),
   ]
+  // The commands end with the task (one still running would be shown as such).
   const childEnd = [
+    child("item/completed", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
+    child("item/completed", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
     child("item/completed", { turnId: "kt", item: { type: "agentMessage", id: "m1", text: "42 files" } }),
     child("turn/completed", { turn: { id: "kt", status: "completed", items: [], error: null, durationMs: 1200 } }),
   ]
@@ -139,6 +142,7 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
     child("item/completed", { turnId: "kt", item: { type: "collabAgentToolCall", id: "sp2", tool: "spawnAgent", status: "completed", receiverThreadIds: ["gk"], prompt: "Dig", model: null, agentsStates: { gk: { status: "running", message: null } } } }),
     grandkid("turn/started", { turn: { id: "gt", status: "inProgress", items: [] } }),
     grandkid("item/started", { turnId: "gt", item: { type: "commandExecution", id: "g1", command: "find .", commandActions: [], cwd: "." } }),
+    grandkid("item/completed", { turnId: "gt", item: { type: "commandExecution", id: "g1", command: "find .", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
     grandkid("turn/completed", { turn: { id: "gt", status: "completed", items: [], error: null, durationMs: 500 } }),
     ...childWork.slice(1), { sleep: 50 }, parentStart, ...childEnd, parentEnd,
   ]
@@ -231,6 +235,10 @@ test("Codex's message phase reaches OpenCode as native.phase under the profile's
       { phase: "final_answer", codexMultiuser: true },
     ])
     expect(starts.every((p) => !("codexPhase" in (p.providerMetadata ?? {})))).toBe(true)
+    // Two blocks, never one run-on text: commentary ends before the answer starts.
+    const blocks = parts.filter((p) => p.type === "text-start" || p.type === "text-delta" || p.type === "text-end").map((p: any) => `${p.type}:${p.id}${p.delta ? `:${p.delta}` : ""}`)
+    expect(new Set(starts.map((p) => p.id)).size).toBe(2)
+    expect(blocks).toEqual([`text-start:${starts[0].id}`, `text-delta:${starts[0].id}:Checking.`, `text-end:${starts[0].id}`, `text-start:${starts[1].id}`, `text-delta:${starts[1].id}:Done.`, `text-end:${starts[1].id}`])
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -286,6 +294,80 @@ test("an admitted follow-up steers the active turn and is not resubmitted", asyn
     expect(log.find((message) => message.method === "turn/steer")?.params).toMatchObject({
       threadId: "thread-1", expectedTurnId: "turn-1", clientUserMessageId: "u2",
     })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a message OpenCode sends while a turn runs is steered once, never sent to Codex again with the next one", async () => {
+  const fixture = await serverFixture({
+    turns: [[delta("partial"), { sleep: 400 }, { complete: "completed" }], [delta("ok"), { complete: "completed" }]],
+    steers: [[]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const at = (prompt: LanguageModelV3CallOptions["prompt"], id: string): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-variant": "low" }, prompt,
+  })
+  try {
+    const reader = (await model.doStream(at([user("start", "u1")], "u1"))).stream.getReader()
+    while ((await reader.read()).value?.type !== "text-delta") {}
+    // OpenCode's own request for a message sent meanwhile: Codex takes it as a steer, no reply of its own.
+    const second = await drain((await model.doStream(at([user("start", "u1"), user("also this", "u2")], "u2"))).stream)
+    expect(second.filter((part) => part.type === "text-delta")).toEqual([])
+    while (!(await reader.read()).done) {}
+    const history = [user("start", "u1"), { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] }, user("also this", "u2")]
+    await drain((await model.doStream(at([...history, user("next", "u3")], "u3"))).stream)
+    const log = await fixture.log()
+    expect(log.filter((message) => message.method === "turn/steer").map((message) => message.params.clientUserMessageId)).toEqual(["u2"])
+    expect(log.filter((message) => message.method === "turn/start").at(-1)!.params.input.map((part: any) => part.text)).toEqual(["next"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("messages merged into a follow-up turn that is stopped early are all known as sent", async () => {
+  const fixture = await serverFixture({
+    turns: [
+      [delta("partial"), { sleep: 100 }, { complete: "completed" }],
+      [{ waitInterrupt: true }, { complete: "interrupted" }],
+      [delta("ok"), { complete: "completed" }],
+    ],
+    steers: [[]],
+  })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+  })
+  const model = bridge.model(fixture.profile, "gpt-test")
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const at = (prompt: LanguageModelV3CallOptions["prompt"], id: string, abortSignal?: AbortSignal): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-variant": "low" }, prompt, abortSignal,
+  })
+  try {
+    const first = drain((await model.doStream(at([user("one", "u1")], "u1"))).stream)
+    expect(await bridge.steerSession("chat", "u2", "two")).toBe(true)
+    await first
+    await sleep(300)
+    // The turn ended before OpenCode's request: the two messages it brings start one follow-up turn.
+    const history = [user("one", "u1"), { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] }, user("two", "u2"), user("three", "u3"), user("four", "u4")]
+    const stop = new AbortController()
+    const followUp = drain((await model.doStream(at(history, "u4", stop.signal))).stream)
+    const start = Date.now()
+    while ((await fixture.log()).filter((message) => message.method === "turn/start").length < 2 && Date.now() - start < 3_000) await sleep(20)
+    stop.abort()
+    await followUp
+    await drain((await model.doStream(at([...history, user("five", "u5")], "u5"))).stream)
+    const starts = (await fixture.log()).filter((message) => message.method === "turn/start").map((message) => message.params.input.map((part: any) => part.text))
+    expect(starts).toEqual([["one"], ["three", "four"], ["five"]])
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -906,6 +988,7 @@ test("compact runs thread/compact/start on the live thread, or resumes and unsub
     const methods = log.map((m) => m.method).filter((m) => typeof m === "string" && m.startsWith("thread/"))
     expect(methods.slice(-3)).toEqual(["thread/resume", "thread/compact/start", "thread/unsubscribe"])
     expect(log.filter((m) => m.method === "thread/compact/start").at(-1)?.params).toEqual({ threadId })
+    expect(log.filter((m) => m.method === "thread/resume").at(-1)?.params).toEqual({ threadId, excludeTurns: true, approvalsReviewer: "user" })
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -1095,6 +1178,70 @@ test("a steer during a native command ends the step only after the command's res
     const rest = await drain((await model.doStream(followUp)).stream)
     expect(rest.some((part) => part.type === "tool-result")).toBe(false)
     expect(rest.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["after"])
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a command Codex left running in the background doesn't hold a steer's hand-over", async () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }),
+    // The exec yielded: Codex reports the request's usage and samples again while the command runs on.
+    usage(100, 5),
+    delta("before"), { sleep: 3_000 }, delta("after"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), handOverWaitMs: 2_000,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    const first: LanguageModelV3StreamPart[] = []
+    while (!first.some((part) => part.type === "text-delta")) first.push((await reader.read()).value!)
+    const steered = Date.now()
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      first.push(value)
+    }
+    // Ended for the message at once, not after the command or the hand-over's bound.
+    expect(Date.now() - steered).toBeLessThan(1_500)
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+    expect(first.find((part) => part.type === "tool-result")).toMatchObject({ toolCallId: "cmd-bg", isError: false, result: { status: "background" } })
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("Codex 0.177: a steer ends a running command's wait, and the command shows as running in the background", async () => {
+  const command = { type: "commandExecution", id: "cmd-fg", command: "npm test", commandActions: [], cwd: ".", processId: "8", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }), { sleep: 400 },
+    // The steer ended the wait: Codex reports the request's usage and samples again; the command runs on.
+    usage(100, 5), delta("on it"), { sleep: 3_000 }, { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), handOverWaitMs: 2_000,
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+    const first: LanguageModelV3StreamPart[] = []
+    while (!first.some((part) => part.type === "tool-call")) first.push((await reader.read()).value!)
+    const steered = Date.now()
+    expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      first.push(value)
+    }
+    expect(Date.now() - steered).toBeLessThan(1_500)
+    expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+    expect(first.find((part) => part.type === "tool-result")).toMatchObject({ toolCallId: "cmd-fg", isError: false, result: { status: "background" } })
   } finally {
     await bridge.dispose()
     await fixture.dispose()
@@ -1357,4 +1504,858 @@ test("a step ended for a steer that no request comes back for stops the turn aft
     await bridge.dispose()
     await fixture.dispose()
   }
+})
+
+describe("commands Codex keeps running in the background", () => {
+  const command = {
+    type: "commandExecution", id: "cmd-bg", command: String.raw`"C:\Program Files\PowerShell\pwsh.exe" -Command 'npm run dev'`,
+    commandActions: [], cwd: ".", processId: "4242", source: "unifiedExecStartup", status: "inProgress",
+  }
+  const ended = notify("item/completed", { item: { ...command, status: "failed", exitCode: -1 } })
+  const setup = async (scenario: unknown, checks: { commandCheckMs?: number; commandGraceMs?: number } = {}) => {
+    const fixture = await serverFixture(scenario, 300)
+    const events: any[][] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), ...checks,
+      onActivity: (_profileId, _sessionId, items) => events.push([...items]),
+    })
+    let exited = false
+    fixture.manager.subscribe({ exit: () => { exited = true } })
+    return { fixture, bridge, events, exited: () => exited }
+  }
+
+  test("one still running when the turn ends keeps its app-server, shows in Running now and can be stopped", async () => {
+    const { fixture, bridge, events, exited } = await setup({
+      turns: [[notify("item/started", { item: command }), delta("started"), { complete: "completed" }]],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [ended] } },
+    })
+    try {
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("start the dev server", "u1"))).stream)
+      const running = bridge.getActivity(fixture.profile.id, "chat")
+      expect(running).toEqual([expect.objectContaining({ kind: "command", label: "npm run dev", tools: 0 })])
+      expect(events.at(-1)).toEqual(running)
+      // Past the server's idle time: the command's process would die with it.
+      await sleep(700)
+      expect(exited()).toBe(false)
+      expect(await bridge.stopCommand(fixture.profile.id, "chat", running[0].id)).toBe(true)
+      expect((await fixture.log()).find((message) => message.method === "thread/backgroundTerminals/terminate")?.params)
+        .toEqual({ threadId: "thread-1", processId: "4242" })
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(events.at(-1)).toEqual([])
+      // Nothing runs any more: the idle stop goes ahead.
+      while (!exited() && Date.now() - start < 3_000) await sleep(20)
+      expect(exited()).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  describe("a subagent's", () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const spawn = notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } })
+    const kidWork = [
+      kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd", processId: "88", command: "pytest -x" } }),
+      kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+    ]
+    const orders: Record<string, unknown[]> = {
+      "commands are tracked like the chat's own, labelled with it, and Stop ends them on its thread": [spawn, ...kidWork],
+      "commands are tracked when its events come before the item that names it": [...kidWork, { sleep: 50 }, spawn],
+    }
+    for (const [name, steps] of Object.entries(orders)) {
+      test(name, async () => {
+        const { fixture, bridge, exited } = await setup({
+          turns: [[...steps, { complete: "completed" }]],
+          handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [notify("item/completed", { item: { ...command, id: "kid-cmd", status: "failed", exitCode: -1 } })] } },
+        })
+        try {
+          await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("spawn a tester", "u1"))).stream)
+          const running = bridge.getActivity(fixture.profile.id, "chat")
+          expect(running).toEqual([expect.objectContaining({ id: "kid:kid-cmd", kind: "command", label: "pytest -x", agent: "helper" })])
+          // Its app-server outlives its idle time while the subagent's command runs.
+          await sleep(700)
+          expect(exited()).toBe(false)
+          expect(await bridge.stopCommand(fixture.profile.id, "chat", "kid:kid-cmd")).toBe(true)
+          expect((await fixture.log()).find((message) => message.method === "thread/backgroundTerminals/terminate")?.params)
+            .toEqual({ threadId: "kid", processId: "88" })
+          const start = Date.now()
+          while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+          expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+        } finally {
+          await bridge.dispose()
+          await fixture.dispose()
+        }
+      })
+    }
+
+    test("commands in a thread an agent call only names are not the chat's", async () => {
+      const { fixture, bridge } = await setup({
+        turns: [[
+          notify("item/completed", { item: { type: "collabAgentToolCall", id: "si", tool: "sendInput", status: "completed", receiverThreadIds: ["kid"], agentsStates: {} } }),
+          ...kidWork, { complete: "completed" },
+        ]],
+      })
+      try {
+        await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("poke another thread", "u1"))).stream)
+        expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
+  })
+
+  test("its end after the turn releases the app-server; Codex's list drops one whose end never came", async () => {
+    const { fixture, bridge, exited } = await setup({
+      turns: [[notify("item/started", { item: command }), notify("item/started", { item: { ...command, id: "cmd-lost", processId: "77" } }),
+        { complete: "completed" }, { sleep: 600 }, ended]],
+      handlers: { "thread/backgroundTerminals/list": { result: { data: [{ itemId: "cmd-bg", processId: "4242", command: "npm run dev" }], nextCursor: null } } },
+    }, { commandCheckMs: 100, commandGraceMs: 150 })
+    try {
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+      // Both are too new to be dropped by the turn's-end check.
+      expect(bridge.getActivity(fixture.profile.id, "chat").map((item) => item.id)).toEqual(["thread-1:cmd-bg", "thread-1:cmd-lost"])
+      // Codex no longer runs cmd-lost (no end reported): a later check drops it.
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length > 1 && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat").map((item) => item.id)).toEqual(["thread-1:cmd-bg"])
+      expect(exited()).toBe(false)
+      // cmd-bg's end comes after the turn: nothing runs, the idle stop goes ahead.
+      while (!exited() && Date.now() - start < 3_000) await sleep(20)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(exited()).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
+
+describe("side questions (/btw) are answered beside the conversation", () => {
+  const sample = (text: string | null, steps: unknown[] = []) => ({ "thread/sample": { result: { sourceTurnId: "x", responseId: "r", text }, steps } })
+  const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+  const setup = async (scenario: unknown) => {
+    const fixture = await serverFixture(scenario)
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    return { fixture, bridge, model: bridge.model(fixture.profile, "gpt-test"), methods }
+  }
+
+  test("a /btw message on an idle chat samples its latest turn and starts no Codex turn", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("first answer"), { complete: "completed" }]],
+      handlers: { ...sample("All good, tests are green."), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("run the tests", "u1"))).stream)
+      const reply = await drain((await model.doStream(call("/btw is everything okay?", "u2"))).stream)
+      expect(texts(reply)).toEqual(["All good, tests are green."])
+      expect(reply.at(-1)).toMatchObject({ type: "finish" })
+      expect(await methods("turn/start")).toHaveLength(1)
+      const [asked] = await methods("thread/sample")
+      expect(asked.params).toMatchObject({ threadId: "thread-1", expectedTurnId: "turn-1" })
+      expect(asked.params.allowInProgressTurn).toBeUndefined()
+      expect(asked.params.prompt).toStartWith("is everything okay?")
+      // The next real message is a normal turn; Codex never got the side question.
+      await drain((await model.doStream(call("next", "u3"))).stream)
+      expect((await methods("turn/start")).map((message) => message.params.input.at(-1).text)).toEqual(["run the tests", "next"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("an idle /btw tells Codex which commands still run (it guesses they ended otherwise)", async () => {
+    const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup", status: "inProgress" }
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [
+        [delta("nothing runs"), { complete: "completed" }],
+        [notify("item/started", { item: command }), notify("item/commandExecution/outputDelta", { itemId: "cmd-bg", delta: "ready on :5173\n" }), { complete: "completed" }],
+      ],
+      handlers: { ...sample("It still runs."), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("hi", "u1"))).stream)
+      await drain((await model.doStream(call("/btw anything running?", "u2"))).stream)
+      await drain((await model.doStream(call("start the dev server", "u3"))).stream)
+      await drain((await model.doStream(call("/btw did it finish?", "u4"))).stream)
+      const [none, running] = (await methods("thread/sample")).map((message) => message.params.prompt as string)
+      for (const prompt of [none, running]) {
+        expect(prompt).toContain("you aren't working on anything right now")
+        expect(prompt).not.toContain("while you work")
+      }
+      expect(none).toEndWith("No command you started is running now.")
+      expect(running).toContain("Commands you started that are still running now (they have not finished):\n- `npm run dev`: running for ")
+      expect(running).toContain("Its output ends with:\nready on :5173")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a thread no longer loaded is resumed first; a chat without one gets a note", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }]],
+      handlers: {
+        ...sample("Resumed answer"),
+        "thread/resume": { result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [{ id: "turn-1", status: "completed", items: [] }] } } },
+      },
+    })
+    try {
+      const none = await drain((await model.doStream(call("/btw anything?", "u0", "fresh"))).stream)
+      expect(texts(none)).toEqual(["This chat has no Codex conversation yet, so there's nothing to ask about. Send it as a normal message."])
+      await drain((await model.doStream(call("hello", "u1"))).stream)
+      await fixture.manager.stop(fixture.profile.id)
+      const reply = await drain((await model.doStream(call("/btw what did you do?", "u2"))).stream)
+      expect(texts(reply)).toEqual(["Resumed answer"])
+      expect((await methods("thread/resume")).at(-1)?.params).toMatchObject({ threadId: "thread-1", approvalsReviewer: "user" })
+      // Loaded only for the question: let go again.
+      const start = Date.now()
+      while (!(await methods("thread/unsubscribe")).length && Date.now() - start < 2_000) await sleep(20)
+      expect((await methods("thread/unsubscribe")).map((message) => message.params)).toEqual([{ threadId: "thread-1" }])
+      expect((await methods("thread/sample")).map((message) => message.params.expectedTurnId)).toEqual(["turn-1"])
+      expect(await methods("turn/start")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("one delivered with a steered message into the running turn is answered there; only the other goes to Codex", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("before"), { sleep: 500 }, delta("after"), { complete: "completed" }]],
+      handlers: sample("Fine so far."),
+    })
+    const user = (text: string, messageId: string) => ({
+      role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+    })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      while (true) {
+        const { value } = await reader.read()
+        if (value?.type === "text-delta") break
+      }
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      while (!(await reader.read()).done) {}
+      // OpenCode's next request carries the steered message and a /btw queued with it.
+      const base = call("start", "u1")
+      const next: LanguageModelV3CallOptions = {
+        ...base, headers: { ...base.headers, "x-opencode-user-message-id": "inbox-2" },
+        prompt: [...base.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+          user("also this", "inbox-1"), user("/btw all fine?", "inbox-2")],
+      }
+      const rest = await drain((await model.doStream(next)).stream)
+      expect(texts(rest)).toEqual(["/btw all fine?\n\nFine so far.", "after"])
+      expect((await methods("turn/steer")).map((message) => message.params.input[0].text)).toEqual(["also this"])
+      expect(await methods("thread/sample")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("sent with send now during a turn: answered from the live turn in its reply, never steered, never asked twice", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("working"), { sleep: 400 }, delta(" done"), { complete: "completed" }]],
+      handlers: sample("Still compiling, no errors so far."),
+    })
+    try {
+      const reader = (await model.doStream(call("build it", "u1"))).stream.getReader()
+      const parts: LanguageModelV3StreamPart[] = []
+      while (!parts.some((part) => part.type === "text-delta")) parts.push((await reader.read()).value!)
+      expect(await bridge.steerSession("chat", "inbox-btw", "/btw how is it going?")).toBe(true)
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        parts.push(value)
+      }
+      expect(texts(parts)).toEqual(["working", "/btw how is it going?\n\nStill compiling, no errors so far.", " done"])
+      const [asked] = await methods("thread/sample")
+      expect(asked.params).toMatchObject({ threadId: "thread-1", expectedTurnId: "turn-1", allowInProgressTurn: true })
+      expect(await methods("turn/steer")).toHaveLength(0)
+      // OpenCode delivers the message after the turn: shown already, so nothing more.
+      const later = await drain((await model.doStream(call("/btw how is it going?", "inbox-btw"))).stream)
+      expect(texts(later)).toEqual([])
+      expect(await methods("thread/sample")).toHaveLength(1)
+      expect(await methods("turn/start")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a sample that tried a tool says so", async () => {
+    const { fixture, bridge, model } = await setup({
+      turns: [[{ complete: "completed" }]],
+      handlers: { ...sample(null), "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } },
+    })
+    try {
+      await drain((await model.doStream(call("hello", "u1"))).stream)
+      expect(texts(await drain((await model.doStream(call("/btw check the logs", "u2"))).stream)))
+        .toEqual(["Codex wanted to use a tool to answer this side question. Send it as a normal message, or ask it differently."])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
+
+test("a turn silent for long gets a notice naming what runs, and is not stopped", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "npm test", commandActions: [], cwd: ".", processId: "9", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }), delta("testing"), { sleep: 900 }, delta(" passed"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), silenceNoticeMs: 300,
+  })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("run the tests", "u1"))).stream)
+    const texts = parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+    expect(texts).toHaveLength(3)
+    expect(texts[0]).toBe("testing")
+    expect(texts[1]).toStartWith("No output from Codex for 0s. It isn't stopped. Still running: `npm test` (no output for 0s).")
+    expect(texts[2]).toBe(" passed")
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    expect((await fixture.log()).some((message) => message.method === "turn/interrupt")).toBe(false)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+test("a sleep Codex announces (persistent reasoning) isn't silence; past its end, silence is noticed again", async () => {
+  const command = { type: "commandExecution", id: "cmd-1", command: "npm test", commandActions: [], cwd: ".", processId: "9", source: "unifiedExecStartup" }
+  const fixture = await serverFixture({ turns: [[
+    notify("item/started", { item: command }), delta("trying"),
+    notify("item/started", { item: { type: "sleep", id: "s1", durationMs: 600 } }), { sleep: 700 },
+    notify("item/completed", { item: { type: "sleep", id: "s1", durationMs: 600 } }), delta(" again"), { sleep: 1_000 },
+    delta(" done"), { complete: "completed" },
+  ]] })
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), silenceNoticeMs: 300,
+  })
+  try {
+    const parts = await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("keep trying", "u1"))).stream)
+    const texts = parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+    expect(texts[0]).toBe("trying")
+    expect(texts[1]).toBe(" again")
+    expect(texts[2]).toStartWith("No output from Codex for 0s.")
+    expect(texts[3]).toBe(" done")
+    expect(texts).toHaveLength(4)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
+describe("review fixes: background commands and side questions", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", source: "unifiedExecStartup", status: "inProgress" }
+
+  test("deleting a chat stops its commands after its turn, also one whose process ID only Codex's list has", async () => {
+    const fixture = await serverFixture({
+      turns: [[notify("item/started", { item: command }), { complete: "completed" }]],
+      handlers: { "thread/backgroundTerminals/list": { result: { data: [{ itemId: "cmd-bg", processId: "555", command: "npm run dev" }], nextCursor: null } } },
+    })
+    const bridge = new CodexBridge(fixture.manager, { cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }) })
+    try {
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toHaveLength(1)
+      await bridge.deleteSession(fixture.profile.id, "chat")
+      expect((await fixture.log()).filter((message) => message.method === "thread/backgroundTerminals/terminate").map((message) => message.params))
+        .toEqual([{ threadId: "thread-1", processId: "555" }])
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("an app-server that doesn't stop a turn and doesn't answer is stopped even with commands tracked", async () => {
+    const fixture = await serverFixture({
+      turns: [
+        [notify("item/started", { item: { ...command, processId: "1" } }), { complete: "completed" }],
+        [delta("stuck"), { waitFile: join(tmpdir(), "codex-never-there") }],
+      ],
+      // Codex no longer answers anything about the thread.
+      handlers: { "thread/backgroundTerminals/list": { reply: false } },
+    })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }), interruptTimeoutMs: 200,
+    })
+    let exited = false
+    fixture.manager.subscribe({ exit: () => { exited = true } })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toHaveLength(1)
+      const reader = (await model.doStream(call("again", "u2"))).stream.getReader()
+      while ((await reader.read()).value?.type !== "text-delta") {}
+      bridge.interruptSession("chat")
+      while (!(await reader.read()).done) {}
+      const start = Date.now()
+      while (!exited && Date.now() - start < 8_000) await sleep(50)
+      expect(exited).toBe(true)
+      // Stopping it ended the command: the chat's next reply says so.
+      const next = await drain((await model.doStream(call("hello", "u3"))).stream)
+      expect(next.find((part) => part.type === "text-delta")).toMatchObject({
+        delta: "Stopped a command Codex was running, because Codex stopped responding and was restarted: `npm run dev`. Ask Codex to start it again if needed.",
+      })
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 15_000)
+
+  test("Stop isn't held up by a side question still waiting for its answer", async () => {
+    const fixture = await serverFixture({
+      turns: [[delta("before"), { sleep: 300 }, delta("after"), { waitInterrupt: true }, { complete: "interrupted" }]],
+      handlers: { "thread/sample": { before: [{ sleep: 5_000 }], result: { text: "late" } } },
+    })
+    const bridge = new CodexBridge(fixture.manager, { cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }) })
+    const user = (text: string, messageId: string) => ({
+      role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      while ((await reader.read()).value?.type !== "text-delta") {}
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      while (!(await reader.read()).done) {}
+      const base = call("start", "u1")
+      const next: LanguageModelV3CallOptions = {
+        ...base, headers: { ...base.headers, "x-opencode-user-message-id": "inbox-2" },
+        prompt: [...base.prompt.slice(0, -1), user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+          user("also this", "inbox-1"), user("/btw all fine?", "inbox-2")],
+      }
+      const second = (await model.doStream(next)).stream.getReader()
+      while ((await second.read()).value?.type !== "text-delta") {}
+      const stopped = Date.now()
+      bridge.interruptSession("chat")
+      while (!(await second.read()).done) {}
+      expect(Date.now() - stopped).toBeLessThan(2_000)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 15_000)
+})
+
+describe("messages OpenCode delivers together as one new turn", () => {
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const batch = (...messages: ReturnType<typeof user>[]): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": messages.at(-1)!.providerOptions.codexMultiuser.messageId },
+    prompt: [user("hello", "u1"), { role: "assistant", content: [{ type: "text", text: "hi" }] }, ...messages],
+  })
+  const texts = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta)
+  const setup = async (scenario: unknown) => {
+    const fixture = await serverFixture(scenario)
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    return { fixture, bridge, model: bridge.model(fixture.profile, "gpt-test"), methods }
+  }
+  const turnsList = { "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } }
+
+  test("a /btw after a message: the message goes to Codex, the /btw is answered beside it", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }], [delta("working on it"), { sleep: 300 }, { complete: "completed" }]],
+      handlers: { "thread/sample": { result: { text: "All fine." } }, ...turnsList },
+    })
+    try {
+      const first = call("hello", "u1")
+      first.prompt = first.prompt.slice(-1)
+      await drain((await model.doStream(first)).stream)
+      const reply = await drain((await model.doStream(batch(user("fix the build", "u2"), user("/btw is it safe?", "u3")))).stream)
+      expect(texts(reply)).toContain("/btw is it safe?\n\nAll fine.")
+      expect(texts(reply)).toContain("working on it")
+      const turns = (await methods("turn/start")).map((message) => message.params)
+      expect(turns.at(-1)).toMatchObject({ clientUserMessageId: "u2", input: [{ type: "text", text: "fix the build" }] })
+      expect(await methods("thread/sample")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a /btw before a message and two /btw alone are all answered", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ complete: "completed" }], [delta("done"), { complete: "completed" }]],
+      handlers: { "thread/sample": { result: { text: "Yes." } }, ...turnsList },
+    })
+    try {
+      const first = call("hello", "u1")
+      first.prompt = first.prompt.slice(-1)
+      await drain((await model.doStream(first)).stream)
+      const both = await drain((await model.doStream(batch(user("/btw one?", "u2"), user("/btw two?", "u3")))).stream)
+      expect(texts(both)).toEqual(["/btw one?\n\nYes.", "/btw two?\n\nYes."])
+      expect(await methods("turn/start")).toHaveLength(1)
+      const mixed = await drain((await model.doStream(batch(user("/btw three?", "u4"), user("go on", "u5")))).stream)
+      expect(texts(mixed)).toContain("/btw three?\n\nYes.")
+      expect((await methods("turn/start")).at(-1)?.params).toMatchObject({ clientUserMessageId: "u5", input: [{ type: "text", text: "go on" }] })
+      expect(await methods("thread/sample")).toHaveLength(3)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("two messages delivered together both reach Codex in one turn; one Codex already has is not sent again", async () => {
+    const { fixture, bridge, model, methods } = await setup({ turns: [[{ complete: "interrupted" }], [{ complete: "completed" }], [{ complete: "completed" }]] })
+    try {
+      // u1's turn left no reply in the chat: OpenCode's next request still has it before u2.
+      await drain((await model.doStream({ ...batch(user("first", "u1")), prompt: [user("first", "u1")] })).stream)
+      await drain((await model.doStream({ ...batch(user("first", "u1"), user("second", "u2")), prompt: [user("first", "u1"), user("second", "u2")] })).stream)
+      await drain((await model.doStream(batch(user("third", "u3"), user("fourth", "u4")))).stream)
+      expect((await methods("turn/start")).map((message) => message.params.input.map((part: any) => part.text))).toEqual([
+        ["first"], ["second"], ["third", "fourth"],
+      ])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
+
+describe("a command that ends after its turn wakes the idle chat, and Codex gets one note about it", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm test", commandActions: [], cwd: ".", processId: "41", source: "unifiedExecStartup", status: "inProgress" }
+  const end = (id: string, exitCode: number, aggregatedOutput: string | null) =>
+    notify("item/completed", { item: { ...command, id, status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput } })
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const wakeCall = (...messages: ReturnType<typeof user>[]): LanguageModelV3CallOptions => ({
+    headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": messages.at(-1)!.providerOptions.codexMultiuser.messageId },
+    prompt: [user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "started" }] }, ...messages],
+  })
+  const setup = async (scenario: unknown, wake: (text: string) => Promise<boolean> = async () => true) => {
+    const fixture = await serverFixture(scenario)
+    const wakes: string[] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+      wakeDelayMs: 100, wakeRetryMs: 200,
+      wakeSession: (profileId, sessionId, text) => {
+        expect([profileId, sessionId]).toEqual([fixture.profile.id, "chat"])
+        wakes.push(text)
+        return wake(text)
+      },
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    const model = bridge.model(fixture.profile, "gpt-test")
+    return { fixture, bridge, wakes, methods, model, start: async () => drain((await model.doStream(call("start", "u1"))).stream) }
+  }
+  const until = async (check: () => boolean | Promise<boolean>, ms = 3_000) => {
+    const start = Date.now()
+    while (!await check() && Date.now() - start < ms) await sleep(20)
+  }
+
+  test("two commands ending close together give one wake; its turn sends Codex the note, never the wake text", async () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [
+        notify("item/started", { item: command }),
+        notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } }),
+        kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+        kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd", command: "cargo build" } }),
+        kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+        { complete: "completed" }, { sleep: 200 },
+        end("cmd-bg", 1, `${"x".repeat(3_000)}\n2 tests failed`),
+        { notify: { method: "item/completed", params: { threadId: "kid", item: { ...command, id: "kid-cmd", command: "cargo build", status: "completed", exitCode: 0, aggregatedOutput: "" } } } },
+      ],
+      [delta("The tests failed."), { complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await sleep(300)
+      expect(wakes).toEqual(["Background work Codex started has finished. Its follow-up is below."])
+      // OpenCode delivers the wake as a queued message: its turn carries the note.
+      const reply = await drain((await model.doStream(wakeCall(user(wakes[0], "w1")))).stream)
+      expect(reply.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["The tests failed."])
+      const turn = (await methods("turn/start")).at(-1)!.params
+      expect(turn.clientUserMessageId).toBe("w1")
+      expect(turn.input).toHaveLength(1)
+      const note: string = turn.input[0].text
+      expect(note).toStartWith("[OpenCode: 2 background commands you started have finished.]")
+      expect(note).toContain("- `npm test` exited with code 1.\nLast output:\n```\n…")
+      expect(note).toContain("2 tests failed\n```")
+      expect(note).toContain("- `cargo build` (run by subagent helper) exited with code 0. No output.")
+      expect(note.length).toBeLessThan(2_600)
+      expect(note).not.toContain(wakes[0])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("the user's own message first: its turn carries the note, and the late wake ends without a model call", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await drain((await model.doStream(wakeCall(user("what now?", "u2")))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input).toHaveLength(2)
+      expect(input[0]).toContain("`npm test` exited with code 0")
+      expect(input[1]).toBe("what now?")
+      const late = await drain((await model.doStream(wakeCall(user("what now?", "u2"), user(wakes[0], "w1")))).stream)
+      expect(late.filter((part) => part.type === "text-delta")).toEqual([])
+      expect(await methods("turn/start")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("no wake for a command the user stopped, one that ended in its turn, or after Reset", async () => {
+    const { fixture, bridge, wakes, start } = await setup({
+      turns: [
+        [notify("item/started", { item: { ...command, id: "quick" } }), end("quick", 0, "done"), notify("item/started", { item: command }), { complete: "completed" }],
+        [notify("item/started", { item: { ...command, id: "late", processId: "42" } }), { complete: "completed" }, { sleep: 400 }, end("late", 0, "")],
+      ],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [end("cmd-bg", -1, "")] } },
+    })
+    try {
+      await start()
+      expect(await bridge.stopCommand(fixture.profile.id, "chat", "thread-1:cmd-bg")).toBe(true)
+      await until(() => !bridge.getActivity(fixture.profile.id, "chat").length)
+      await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("again", "u2"))).stream)
+      await bridge.forget(fixture.profile.id, "chat")
+      await sleep(800)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a woken turn stopped before Codex starts it: no second wake, the next turn carries the note", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ], handlers: {
+      "thread/resume": { before: [{ sleep: 600 }], result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [] } } },
+    } })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      // Codex restarted meanwhile: the woken turn waits for its thread, and is stopped then.
+      await fixture.manager.stop(fixture.profile.id)
+      const stop = new AbortController()
+      setTimeout(() => stop.abort(), 200)
+      await drain((await model.doStream({ ...wakeCall(user(wakes[0], "w1")), abortSignal: stop.signal })).stream).catch(() => [])
+      await sleep(600)
+      expect(wakes).toHaveLength(1)
+      expect(await methods("turn/start")).toHaveLength(1)
+      await drain((await model.doStream(wakeCall(user(wakes[0], "w1"), user("and?", "u2")))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input[0]).toContain("`npm test` exited with code 0")
+      expect(input.at(-1)).toBe("and?")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Reset while a woken turn waits for Codex: the old thread's note is dropped, nothing wakes the chat", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ], handlers: {
+      "thread/resume": { before: [{ sleep: 600 }], result: { thread: { id: "thread-1" }, model: "gpt-test", initialTurnsPage: { data: [] } } },
+    } })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      await fixture.manager.stop(fixture.profile.id)
+      const woken = model.doStream(wakeCall(user(wakes[0], "w1"))).then((result) => drain(result.stream)).catch(() => [])
+      await sleep(200)
+      await bridge.forget(fixture.profile.id, "chat")
+      await woken
+      await sleep(600)
+      expect(wakes).toHaveLength(1)
+      await drain((await model.doStream(call("fresh start", "u3"))).stream)
+      const input = (await methods("turn/start")).at(-1)!.params.input.map((part: any) => part.text)
+      expect(input.at(-1)).toBe("fresh start")
+      expect(input.some((text: string) => text.includes("exited with code"))).toBe(false)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a failed wake is tried once more, then the chat's next turn carries the note", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "completed" }],
+    ] }, async () => { throw new Error("OpenCode is busy") })
+    try {
+      await start()
+      await until(() => wakes.length >= 2)
+      await sleep(600)
+      expect(wakes).toHaveLength(2)
+      await drain((await model.doStream(wakeCall(user("hi", "u2")))).stream)
+      expect((await methods("turn/start")).at(-1)!.params.input[0].text).toContain("`npm test` exited with code 0")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("an earlier turn's command ending while a later turn runs: that turn gets the note as a steer, no wake", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }],
+      [delta("working"), { sleep: 100 }, end("cmd-bg", 0, "all passed"), { sleep: 600 }, { complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await drain((await model.doStream(wakeCall(user("next task", "u2")))).stream)
+      const steer = (await methods("turn/steer")).map((message) => message.params)
+      expect(steer).toHaveLength(1)
+      expect(steer[0].input[0].text).toContain("- `npm test` exited with code 0.")
+      await sleep(300)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a subagent's command ending while the chat's turn runs: the turn gets the note as a steer, no wake", async () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const { fixture, bridge, wakes, methods, start } = await setup({ turns: [[
+      notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } }),
+      kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd" } }),
+      kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+      { sleep: 100 },
+      { notify: { method: "item/completed", params: { threadId: "kid", item: { ...command, id: "kid-cmd", status: "completed", exitCode: 0, aggregatedOutput: "fine" } } } },
+      { sleep: 600 }, { complete: "completed" },
+    ]] })
+    try {
+      await start()
+      const steer = (await methods("turn/steer")).map((message) => message.params)
+      expect(steer).toHaveLength(1)
+      expect(steer[0].input[0].text).toContain("- `npm test` (run by subagent helper) exited with code 0.")
+      await sleep(300)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})
+
+describe("commands the plugin's stops end are named in the chat's next reply", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm run dev", commandActions: [], cwd: ".", processId: "7", source: "unifiedExecStartup", status: "inProgress" }
+  const options = (dir: string) => ({ cwd: dir, paths: { homeDir: dir }, selection: (_: unknown, model: string) => ({ model, fast: false }) })
+  const local = (parts: LanguageModelV3StreamPart[]) => parts.filter((part: any) => part.type === "text-delta" && part.providerMetadata?.["codex-default"]?.codexLocal)
+    .map((part: any) => part.delta)
+
+  test("a profile's stop: the caller learns the commands, the next reply names them once, Codex never sees it", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      expect(bridge.runningCommands(fixture.profile.id)).toEqual(["npm run dev"])
+      expect(bridge.stopProfile(fixture.profile.id, "replaced")).toEqual(["npm run dev"])
+      await fixture.manager.stop(fixture.profile.id)
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      const next = await drain((await model.doStream(call("hello", "u2"))).stream)
+      expect(local(next)).toEqual([
+        "Stopped a command Codex was running, because the profile's Codex folder or the Codex program changed, which restarted Codex: `npm run dev`. Ask Codex to start it again if needed.",
+      ])
+      expect(JSON.stringify((await fixture.log()).filter((message) => message.method === "turn/start"))).not.toContain("Stopped")
+      expect(local(await drain((await model.doStream(call("again", "u3"))).stream))).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a removed profile: the caller learns the commands, nothing is kept for its chats", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const first = new CodexBridge(fixture.manager, options(fixture.dir))
+    await drain((await first.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+    expect(first.stopProfile(fixture.profile.id, "removed")).toEqual(["npm run dev"])
+    await first.dispose()
+    const { ServerManager } = await import("../src/server-manager.js")
+    const manager = new ServerManager(fixture.serverOptions)
+    const second = new CodexBridge(manager, options(fixture.dir))
+    try {
+      expect(local(await drain((await second.model(fixture.profile, "gpt-test").doStream(call("hello", "u2"))).stream))).toEqual([])
+    } finally {
+      await second.dispose()
+      await manager.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Codex exiting on its own ends them too", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, { exit: 1 }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      const start = Date.now()
+      while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+      expect(local(await drain((await model.doStream(call("hello", "u2"))).stream))[0]).toStartWith(
+        "Stopped a command Codex was running, because Codex stopped unexpectedly: `npm run dev`.",
+      )
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a plugin reload: the next plugin's first reply in the chat names them", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const first = new CodexBridge(fixture.manager, options(fixture.dir))
+    await drain((await first.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+    await first.dispose()
+    const { ServerManager } = await import("../src/server-manager.js")
+    const manager = new ServerManager(fixture.serverOptions)
+    const second = new CodexBridge(manager, options(fixture.dir))
+    try {
+      const model = second.model(fixture.profile, "gpt-test")
+      expect(local(await drain((await model.doStream(call("hello", "u2"))).stream))).toEqual([
+        "Stopped a command Codex was running, because OpenCode closed or reloaded the Codex plugin: `npm run dev`. Ask Codex to start it again if needed.",
+      ])
+      expect(local(await drain((await model.doStream(call("again", "u3"))).stream))).toEqual([])
+    } finally {
+      await second.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Reset keeps them running and listed, with nothing to say", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      await drain((await model.doStream(call("start", "u1"))).stream)
+      await bridge.forget(fixture.profile.id, "chat")
+      expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([expect.objectContaining({ label: "npm run dev" })])
+      const next = await drain((await model.doStream(call("hello", "u2"))).stream)
+      expect(local(next)).toEqual([])
+      const log = await fixture.log()
+      expect(log.some((message) => message.method === "thread/backgroundTerminals/terminate")).toBe(false)
+      expect(log.filter((message) => message.method === "thread/start")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
 })

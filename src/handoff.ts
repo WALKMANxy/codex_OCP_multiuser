@@ -49,6 +49,30 @@ export function checkpointSummary(text: string): string | undefined {
   return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() || undefined
 }
 
+/**
+ * The question of a `/btw <question>` message (empty for a bare `/btw`), else null. Like Codex's
+ * and Claude Code's own /btw, it is answered beside the conversation and never becomes part of it.
+ */
+export function parseSideQuestion(text: string): string | null {
+  const match = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text.trim())
+  return match ? (match[1] ?? "").trim() : null
+}
+
+/**
+ * The message the plugin queues to wake an idle chat when background commands Codex started have
+ * ended. Recognized by its exact text: never sent to Codex or to another model as the user's words.
+ */
+export const WAKE_TEXT = "Background work Codex started has finished. Its follow-up is below."
+
+export function isWakeText(text: string): boolean {
+  return text.trim() === WAKE_TEXT
+}
+
+/** A user message's text as history: a side question or a wake stays a boundary, without its text. */
+function userText(text: string): string {
+  return parseSideQuestion(text) === null && !isWakeText(text) ? text : ""
+}
+
 export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
   const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
   return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {
@@ -57,8 +81,9 @@ export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
     if (!text) return []
     if (message.role === "user") {
       const summary = checkpointSummary(text)
+      // A side question stays a boundary, without its text (it isn't part of the conversation).
       return summary ? [{ role: "checkpoint", text: summary }] : [{
-        role: "user", text, id: string(message.providerOptions?.codexMultiuser?.messageId),
+        role: "user", text: userText(text), id: string(message.providerOptions?.codexMultiuser?.messageId),
       }]
     }
     const profileId = marker(message)?.profileId ?? message.content.map(marker).find((meta) => meta && !meta.local)?.profileId
@@ -78,7 +103,8 @@ export function sessionHistory(messages: readonly unknown[], beforeUserId?: stri
     if (!message) return []
     if (message.type === "user") {
       // Keep attachment-only user IDs as session boundaries without replaying the files.
-      return [{ role: "user", text: string(message.text) ?? "", id }]
+      const text = string(message.text) ?? ""
+      return [{ role: "user", text: userText(text), id }]
     }
     if (message.type === "assistant") {
       const text = partText(message.content, true)

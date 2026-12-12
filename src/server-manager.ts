@@ -62,19 +62,7 @@ export class ServerManager {
       entry = this.start(profile)
     }
     const active = entry
-    clearTimeout(active.idle)
-    active.users++
-    let released = false
-    const release = () => {
-      if (released) return
-      released = true
-      if (--active.users === 0 && !active.closing && this.entries.get(profile.id) === active) {
-        active.idle = setTimeout(() => {
-          if (active.users === 0) void this.stop(profile.id)
-        }, this.options.idleMs ?? IDLE_MS)
-        active.idle.unref?.()
-      }
-    }
+    const release = this.use(profile.id, active)
     try {
       await active.ready
       if (active.closing || active.client.closed) throw new Error("Codex app-server has stopped")
@@ -82,6 +70,33 @@ export class ServerManager {
     } catch (error) {
       release()
       throw error
+    }
+  }
+
+  /**
+   * One more lease on a profile's running server, only while it is still `client` (no new server
+   * is started): it keeps the server from its idle stop, e.g. while background commands run.
+   */
+  hold(profileId: string, client: AppServerClient): ServerLease | undefined {
+    const entry = this.entries.get(profileId)
+    if (this.disposed || !entry || entry.client !== client || entry.closing || client.closed) return undefined
+    return { client, release: this.use(profileId, entry) }
+  }
+
+  /** Counts a user of a server; the returned release starts its idle stop once nobody uses it. */
+  private use(profileId: string, active: ServerEntry): () => void {
+    clearTimeout(active.idle)
+    active.users++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--active.users === 0 && !active.closing && this.entries.get(profileId) === active) {
+        active.idle = setTimeout(() => {
+          if (active.users === 0) void this.stop(profileId)
+        }, this.options.idleMs ?? IDLE_MS)
+        active.idle.unref?.()
+      }
     }
   }
 

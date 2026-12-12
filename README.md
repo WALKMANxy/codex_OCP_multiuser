@@ -129,6 +129,19 @@ Files are saved in the plugin's own folder, never in a Codex home: on Windows un
 
 Each chat keeps one persistent Codex thread across restarts. Each turn sends only your new message while Codex keeps and caches the history. A message sent while Codex is working joins the running turn (Codex's own steer) instead of starting over. Once Codex takes it, the reply step ends, so your message shows where Codex read it, and Codex's answer continues after it.
 
+### While Codex works
+
+The chat stays reachable while Codex works:
+
+- **Ask without interrupting**: send `/btw <question>` (also with send now during a turn). Codex answers from the conversation as it is right now (Codex's `thread/sample`), beside the conversation: neither the question nor the answer becomes part of it, and the running turn goes on untouched.
+- **Stop** ends the current answer only. Commands Codex started keep running in the background, and your next message starts a new turn at once.
+- **Background commands**: Codex's commands that outlive their tool call (dev servers, long tests and builds) show as "still running in the background" in the reply and in **Running now** in the Codex popover, with time since their last output and a **Stop** button for each. Commands run by Codex's own subagents show there too, labelled with the subagent. The plugin keeps their Codex app-server running while any runs (it used to stop it 10 minutes after the turn, ending them). Deleting the chat stops them; Reset leaves them running until they end.
+- **When a background command finishes** while the chat is idle, the chat wakes and Codex gets a short note: which command ended, its exit code and the end of its output. It then reports the result or carries on. Commands ending within a few seconds share one wake. No wake for a command you stopped yourself. Each wake is a model turn.
+- **Stopped commands are named**: only stopping Codex itself ends its commands (removing the profile, a changed Codex folder or program, reloading the plugin, Codex hanging or exiting). The chat's next reply then says which commands were stopped and why. The remove-profile dialog lists them before you confirm.
+- **Silence**: a turn with no Codex event for 10 minutes gets a notice saying what still runs and how to get Codex back. Nothing is stopped for silence. A sleep Codex announces (GPT-6.3 Astra's Persistent mode) doesn't count.
+
+From Codex 0.177.3, a message you send while a command runs reaches Codex at once; the command goes on in the background. On older Codex versions it waits until Codex stops polling the command.
+
 When a chat that started on another model switches to a Codex profile, the first Codex turn receives a summary of the earlier conversation (up to about 16k characters). OpenCode's own system prompt is not sent; Codex brings its own instructions and reads `AGENTS.md` itself.
 
 OpenCode's compaction requests are answered locally without a model call. Once OpenCode applies that checkpoint, the next turn first has Codex compact the thread (shown as "Compacting context…", and Stop interrupts it), once per checkpoint, then sends your message. Codex's own limit for each thread is set 2% of the window above OpenCode's compaction trigger, as a backstop for growth during a long turn. `/codex-compact` asks Codex to compact now. A turn waiting for OpenCode tool results keeps them when a compaction hides them from the chat; if a result is lost anyway, Codex is told the tool may already have run. Interrupting stops the Codex turn and withdraws its open prompts.
@@ -187,7 +200,8 @@ Weekly: 40% used
 - Each chat keeps one thread with a stable prompt prefix: model, effort, sandbox, and the OpenCode tool set are fixed at thread start, and only your new message is sent each turn.
 - Switching model, toggling Plan, changing mode (Codex adds a short permissions note), or running Reset can invalidate or add to the cache.
 - No hidden calls: no warm-up turns, no title model calls, and no automatic free-reset use. Titles come from OpenCode. OpenCode's compaction summary is made locally; Codex compacts its thread only when OpenCode applies that summary, when the thread reaches Codex's own limit, or when you run `/codex-compact`.
-- Fast and `ultra` use your limits faster.
+- Fast and `ultra` use your limits faster. GPT-6.3 Astra's `persistent` effort can keep one turn working for up to 24 hours and uses far more.
+- A background command that finishes while the chat is idle wakes it: one model turn per wake.
 - Your default profile's baseline includes your own Codex config (MCP servers, plugins), the same as in the Codex CLI.
 
 ## Known limits

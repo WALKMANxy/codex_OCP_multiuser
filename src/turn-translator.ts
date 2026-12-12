@@ -6,6 +6,13 @@ export const MAX_TOOL_RESULT_CHARS = 30_000
 /** Max characters of a progress/subagent line snippet. */
 const MAX_PROGRESS_SNIPPET = 160
 const MAX_TITLE_CHARS = 80
+/**
+ * Items Codex makes only between model requests, once every tool call of the last one returned (a
+ * delivered steer, a compaction). Not reasoning or messages: Codex runs a call while the rest of its
+ * response streams, so those can come while a command is still in the foreground.
+ */
+const MOVED_ON_ITEMS: ReadonlySet<string> = new Set(["userMessage", "contextCompaction"])
+export const BACKGROUND_NOTE = "Still running in the background. Codex can check on it later; Running now in the Codex popover can stop it."
 /** Max characters of a subagent's latest action in the live status. */
 const MAX_ACTIVITY_ACTION = 120
 
@@ -285,6 +292,10 @@ export class TurnTranslator {
   private readonly emittedTools = new Map<string, EmittedTool>()
   /** Buffered commandExecution output deltas, keyed by item id. */
   private readonly commandOutputs = new Map<string, string>()
+  /** Commands started in this turn and not ended yet, with their titles, keyed by item id. */
+  private readonly runningCommands = new Map<string, string>()
+  /** Commands shown as running in the background (their tool call already has its result). */
+  private readonly backgroundCommands = new Set<string>()
   /** Latest fileChange patches, keyed by item id. */
   private readonly fileChanges = new Map<string, NormalizedFileChange[]>()
   /** Queued progress lines (subagents, warnings, etc.) flushed between text/reasoning blocks. */
@@ -314,6 +325,11 @@ export class TurnTranslator {
     return [...this.agents.values()].map(({ id, kind, label, description, startedAt, tools, lastAction }) => ({
       id, kind, label, ...(description ? { description } : {}), startedAt, tools, ...(lastAction ? { lastAction } : {}),
     }))
+  }
+
+  /** A subagent's name, once known (its spawn, its thread or its path). */
+  agentLabel(threadId: string): string | undefined {
+    return this.agents.get(threadId)?.label ?? this.agentInfo.get(threadId)?.label
   }
 
   private activityChanged(): void {
@@ -486,6 +502,8 @@ export class TurnTranslator {
    */
   endTurn(): LanguageModelV3StreamPart[] {
     const out: LanguageModelV3StreamPart[] = []
+    // Commands outlive the turn (Stop doesn't end them either): shown as still running.
+    this.backgroundRunningCommands(out)
     if (this.agents.size === 0) return out
     for (const agent of [...this.agents.values()]) {
       if (agent.parentEnd) {
@@ -566,6 +584,33 @@ export class TurnTranslator {
       default:
         return out
     }
+  }
+
+  /**
+   * Commands still running whose tool call has no result yet get one now: what they printed so
+   * far, and that they go on in the background (Codex's unified exec keeps them running past a
+   * tool call, a turn and Stop). Their tool call then no longer holds the step.
+   */
+  private backgroundRunningCommands(out: LanguageModelV3StreamPart[]): void {
+    for (const id of this.runningCommands.keys()) {
+      const tool = this.emittedTools.get(id)
+      if (!tool || tool.resolved || this.backgroundCommands.has(id)) continue
+      this.backgroundCommands.add(id)
+      const sofar = this.commandOutputs.get(id) ?? ""
+      this.commandOutputs.delete(id)
+      const output = truncate(`${sofar}${sofar && !sofar.endsWith("\n") ? "\n" : ""}${sofar ? "\n" : ""}${BACKGROUND_NOTE}`, MAX_TOOL_RESULT_CHARS)
+      this.emitToolResult(id, "bash", { output, status: "background" }, false, out)
+    }
+  }
+
+  /**
+   * A model request of the turn is done, its tool calls returned (Codex reports its usage only
+   * then): a command still running went on in the background (unified exec yielded).
+   */
+  requestDone(): LanguageModelV3StreamPart[] {
+    const out: LanguageModelV3StreamPart[] = []
+    this.backgroundRunningCommands(out)
+    return out
   }
 
   /** A tool call shown to OpenCode is still waiting for its result. */
@@ -813,6 +858,9 @@ export class TurnTranslator {
     const type = asString(rawItem.type)
     const id = asString(rawItem.id)
     if (!type || !id) return
+    // Codex goes on only once every tool call of its last request returned: a command still
+    // running then went on in the background (unified exec yields).
+    if (MOVED_ON_ITEMS.has(type)) this.backgroundRunningCommands(out)
 
     switch (type) {
       case "agentMessage":
@@ -828,6 +876,7 @@ export class TurnTranslator {
 
       case "commandExecution": {
         const { toolName, title, input } = describeCommandItem(rawItem)
+        if (!this.emittedTools.has(id)) this.runningCommands.set(id, title)
         this.emitToolStart(id, toolName, input, title, out)
         return
       }
@@ -1010,6 +1059,17 @@ export class TurnTranslator {
         const status = asString(rawItem.status) ?? "completed"
         const exitCode = asNumber(rawItem.exitCode)
         const durationMs = asNumber(rawItem.durationMs)
+        const title = this.runningCommands.get(id)
+        this.runningCommands.delete(id)
+        if (this.backgroundCommands.delete(id)) {
+          // Its tool call already says it went on in the background: a line says how it ended.
+          this.commandOutputs.delete(id)
+          const failed = status === "failed" || (exitCode !== undefined && exitCode !== 0)
+          const how = status === "declined" ? "was declined" : `${failed ? "failed" : "finished"}${exitCode !== undefined ? ` (exit ${exitCode})` : ""}`
+          const after = durationMs !== undefined ? ` after ${formatDuration(durationMs)}` : ""
+          this.queueProgress(`${failed ? "✗" : "✓"} Background command ${title ?? "command"} ${how}${after}`, out)
+          return
+        }
         const buffered = this.commandOutputs.get(id) ?? ""
         this.commandOutputs.delete(id)
         const aggregated = asString(rawItem.aggregatedOutput)
