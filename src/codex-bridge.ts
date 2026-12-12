@@ -2518,7 +2518,34 @@ function settles(promise: Promise<void>, ms: number, signal?: AbortSignal): Prom
 }
 
 export function chatTitle(text: string): string {
-  return text.trim().split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 80) || "Codex chat"
+  return titleFromRequest(text) || "Codex chat"
+}
+
+/**
+ * A title from OpenCode's title request, without a model. The request wraps the chat's first message
+ * (`<message>`) or, to regenerate, the conversation (`<conversation>`, "Original request:" then
+ * "Recent conversation:" with `User:` / `Assistant:` turns) and the current title, which the answer
+ * must differ from. Empty when the request has no usable text (an attachment-only first message).
+ */
+export function titleFromRequest(text: string): string {
+  const line = (value: string) => value.trim().split(/\r?\n/).find((part) => part.trim())?.trim().slice(0, 80) ?? ""
+  const current = /\nCurrent title: ([^\n]*)\nReply with only a different title\.\s*$/.exec(text)?.[1]?.trim()
+  const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(text)?.[1]
+  const conversation = /<conversation>\n([\s\S]*?)\n<\/conversation>/.exec(text)?.[1]
+  const candidates: string[] = []
+  if (conversation !== undefined) {
+    const [original, recent = ""] = conversation.replace(/^Original request:\n/, "").split("\n\nRecent conversation:\n")
+    // The latest request first: a regenerated title should say where the chat is now.
+    const users = recent.split(/\n\n(?=User: |Assistant: )/).filter((turn) => turn.startsWith("User: "))
+    for (const turn of users.reverse()) candidates.push(line(turn.slice("User: ".length)))
+    candidates.push(line(original), ...original.split(/\r?\n/).slice(1).map(line))
+  } else if (message !== undefined) {
+    candidates.push(line(message), ...message.split(/\r?\n/).slice(1).map(line))
+  } else {
+    candidates.push(line(text))
+  }
+  const usable = candidates.filter(Boolean)
+  return usable.find((title) => title !== current) ?? usable[0] ?? ""
 }
 
 /**

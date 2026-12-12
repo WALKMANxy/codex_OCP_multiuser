@@ -10,6 +10,7 @@
 ### Fixed
 - Commands Codex left running in the background (dev servers, long tests) were killed 10 minutes after the turn, when the idle Codex app-server was stopped. The app-server now stays while any runs.
 - A command still running in the background held a send-now message's placement for 30 seconds and a Code Mode step for minutes, then showed as never reported. It now shows as still running in the background as soon as Codex moves on.
+- Chat titles: a chat started on Codex was named after OpenCode's title request ("Here is the first message of the conversation:"). It is now named after your first message. Regenerating picks your latest request from the conversation, or another line of the first message, so the title changes.
 
 ## 0.1.3 (2026-12-11)
 
