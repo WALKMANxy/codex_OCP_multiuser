@@ -50,6 +50,8 @@ export interface CommandActivity {
   readonly kind: "command"
   label: string
   description?: string
+  /** The subagent running it (absent for the chat's own thread). */
+  agent?: string
   readonly startedAt: number
   tools: number
   /** When it last printed anything (absent while it is printing). */
@@ -76,6 +78,8 @@ interface CommandWatch {
   readonly profileId: string
   readonly client: AppServerClient
   readonly threadId: string
+  /** The subagent whose thread this is (absent for the chat's own thread). */
+  agent?: string
   readonly items: Map<string, WatchedCommand>
   lease?: ServerLease
   timer?: ReturnType<typeof setTimeout>
@@ -435,6 +439,8 @@ function slimEvent(params: any) {
       : undefined
     return {
       type: raw.type, id: raw.id, command: text(raw.command), server: text(raw.server), tool: text(raw.tool),
+      // A command's process, so it can be stopped once the thread is adopted.
+      processId: typeof raw.processId === "string" ? raw.processId.slice(0, 100) : undefined,
       commandActions: Array.isArray(raw.commandActions)
         ? raw.commandActions.slice(0, 2).map((action: any) => ({ type: action?.type, command: text(action?.command), name: text(action?.name), path: text(action?.path) }))
         : undefined,
@@ -575,9 +581,31 @@ export class CodexBridge {
       return
     }
     const run = this.routes.get(client)?.get(threadId)
-    if (!run?.sessionId || run.handle?.threadId !== threadId || run.handle.client !== client || watch?.items.has(item.id)) return
+    if (run) this.trackCommand(run, threadId, item)
+  }
+
+  /**
+   * Follows a command a chat's turn started: in the chat's own thread, or in a subagent thread Codex
+   * reports this chat spawned (a thread only named by an agent call isn't the chat's).
+   */
+  private trackCommand(run: Run, threadId: string, item: any): void {
+    const client = run.handle?.client
+    if (!run.sessionId || !client || typeof item?.id !== "string" || !item.id) return
+    const main = run.handle!.threadId === threadId
+    if (!main && !run.spawnedChildren.has(threadId)) return
+    const profileId = run.profile.id
+    const key = `${profileId}\0${threadId}`
+    let watch = this.commands.get(key)
+    if (watch && watch.client !== client) {
+      this.dropWatch(watch)
+      watch = undefined
+    }
+    if (watch?.items.has(item.id)) return
     if (!watch) {
-      watch = { key, chatKey: `${profileId}|${run.sessionId}`, profileId, client, threadId, items: new Map() }
+      watch = {
+        key, chatKey: `${profileId}|${run.sessionId}`, profileId, client, threadId, items: new Map(),
+        ...(main ? {} : { agent: run.translator?.agentLabel(threadId) ?? "subagent" }),
+      }
       this.commands.set(key, watch)
     }
     const now = Date.now()
@@ -669,6 +697,7 @@ export class CodexBridge {
     return [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) =>
       [...watch.items.values()].map((item) => ({
         id: `${watch.threadId}:${item.itemId}`, kind: "command" as const, label: item.label, startedAt: item.startedAt, tools: 0,
+        ...(watch.agent ? { agent: watch.agent } : {}),
         ...(now - item.lastOutputAt > 60_000 ? { quietSince: item.lastOutputAt } : {}),
       })))
   }
@@ -1462,9 +1491,9 @@ export class CodexBridge {
       if (quiet >= limit && !run.silenceNoticed && !run.approvals.size && !run.pendingTools.size && (run.step || run.detached || run.deliveredTools.size)) {
         run.silenceNoticed = true
         for (const part of run.translator?.finish() ?? []) this.emit(run, part)
-        const threadId = run.handle?.threadId
-        const watch = threadId ? this.commands.get(`${run.profile.id}\0${threadId}`) : undefined
-        this.localText(run, silenceNotice(quiet, [...watch?.items.values() ?? []]))
+        const chatKey = `${run.profile.id}|${run.sessionId}`
+        const running = [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) => [...watch.items.values()])
+        this.localText(run, silenceNotice(quiet, running))
       }
       this.watchSilence(run)
     }, Math.max(limit - silent, Math.min(limit, 30_000)))
@@ -1738,6 +1767,14 @@ export class CodexBridge {
     if (child) {
       // A subagent's own turns and items: its start/finish lines and live status only.
       for (const part of run.translator?.noteChildEvent(threadId, method, params) ?? []) this.emit(run, part)
+      // Its commands, from events held until the chat adopted it (live ones were followed as they came).
+      if (params.held && params.item?.type === "commandExecution") {
+        if (method === "item/started") this.trackCommand(run, threadId, params.item)
+        else if (method === "item/completed") {
+          const watch = this.commands.get(`${run.profile.id}\0${threadId}`)
+          if (watch?.items.delete(params.item.id)) this.commandsChanged(watch)
+        }
+      }
       const root = params.turn?.rootTurnId
       if (method === "turn/started" && params.turn?.status !== "completed" && typeof root === "string" && root &&
           run.chatRoots.has(root) && typeof params.turn?.id === "string") {
@@ -2014,9 +2051,11 @@ export class CodexBridge {
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
-      // Commands the turn leaves running: checked against Codex's list now, then every minute.
-      const watch = handle && this.commands.get(`${run.profile.id}\0${handle.threadId}`)
-      if (watch && watch.client === handle.client) {
+      // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
+      // now, then every minute.
+      const chatKey = run.sessionId && `${run.profile.id}|${run.sessionId}`
+      for (const watch of this.commands.values()) {
+        if (!handle || watch.client !== handle.client || watch.chatKey !== chatKey) continue
         clearTimeout(watch.timer)
         watch.timer = undefined
         this.scheduleCommandCheck(watch, 0)

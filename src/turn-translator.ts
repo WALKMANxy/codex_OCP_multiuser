@@ -327,6 +327,11 @@ export class TurnTranslator {
     }))
   }
 
+  /** A subagent's name, once known (its spawn, its thread or its path). */
+  agentLabel(threadId: string): string | undefined {
+    return this.agents.get(threadId)?.label ?? this.agentInfo.get(threadId)?.label
+  }
+
   private activityChanged(): void {
     try {
       this.onActivity?.()

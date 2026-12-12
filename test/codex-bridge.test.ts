@@ -111,7 +111,10 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
     child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: "." } }),
     child("item/started", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: "." } }),
   ]
+  // The commands end with the task (one still running would be shown as such).
   const childEnd = [
+    child("item/completed", { turnId: "kt", item: { type: "commandExecution", id: "c1", command: "ls", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
+    child("item/completed", { turnId: "kt", item: { type: "commandExecution", id: "c2", command: "wc -l", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
     child("item/completed", { turnId: "kt", item: { type: "agentMessage", id: "m1", text: "42 files" } }),
     child("turn/completed", { turn: { id: "kt", status: "completed", items: [], error: null, durationMs: 1200 } }),
   ]
@@ -139,6 +142,7 @@ describe("a subagent's child-thread work feeds the live status only; the chat ge
     child("item/completed", { turnId: "kt", item: { type: "collabAgentToolCall", id: "sp2", tool: "spawnAgent", status: "completed", receiverThreadIds: ["gk"], prompt: "Dig", model: null, agentsStates: { gk: { status: "running", message: null } } } }),
     grandkid("turn/started", { turn: { id: "gt", status: "inProgress", items: [] } }),
     grandkid("item/started", { turnId: "gt", item: { type: "commandExecution", id: "g1", command: "find .", commandActions: [], cwd: "." } }),
+    grandkid("item/completed", { turnId: "gt", item: { type: "commandExecution", id: "g1", command: "find .", commandActions: [], cwd: ".", status: "completed", exitCode: 0 } }),
     grandkid("turn/completed", { turn: { id: "gt", status: "completed", items: [], error: null, durationMs: 500 } }),
     ...childWork.slice(1), { sleep: 50 }, parentStart, ...childEnd, parentEnd,
   ]
@@ -1437,6 +1441,61 @@ describe("commands Codex keeps running in the background", () => {
       await bridge.dispose()
       await fixture.dispose()
     }
+  })
+
+  describe("a subagent's", () => {
+    const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
+    const spawn = notify("item/started", { item: { type: "subAgentActivity", id: "a1", kind: "started", agentThreadId: "kid", agentPath: "helper" } })
+    const kidWork = [
+      kid("turn/started", { turn: { id: "k1", rootTurnId: "$TURN", status: "inProgress", items: [] } }),
+      kid("item/started", { turnId: "k1", item: { ...command, id: "kid-cmd", processId: "88", command: "pytest -x" } }),
+      kid("turn/completed", { turn: { id: "k1", rootTurnId: "$TURN", status: "completed", items: [], error: null } }),
+    ]
+    const orders: Record<string, unknown[]> = {
+      "commands are tracked like the chat's own, labelled with it, and Stop ends them on its thread": [spawn, ...kidWork],
+      "commands are tracked when its events come before the item that names it": [...kidWork, { sleep: 50 }, spawn],
+    }
+    for (const [name, steps] of Object.entries(orders)) {
+      test(name, async () => {
+        const { fixture, bridge, exited } = await setup({
+          turns: [[...steps, { complete: "completed" }]],
+          handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [notify("item/completed", { item: { ...command, id: "kid-cmd", status: "failed", exitCode: -1 } })] } },
+        })
+        try {
+          await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("spawn a tester", "u1"))).stream)
+          const running = bridge.getActivity(fixture.profile.id, "chat")
+          expect(running).toEqual([expect.objectContaining({ id: "kid:kid-cmd", kind: "command", label: "pytest -x", agent: "helper" })])
+          // Its app-server outlives its idle time while the subagent's command runs.
+          await sleep(700)
+          expect(exited()).toBe(false)
+          expect(await bridge.stopCommand(fixture.profile.id, "chat", "kid:kid-cmd")).toBe(true)
+          expect((await fixture.log()).find((message) => message.method === "thread/backgroundTerminals/terminate")?.params)
+            .toEqual({ threadId: "kid", processId: "88" })
+          const start = Date.now()
+          while (bridge.getActivity(fixture.profile.id, "chat").length && Date.now() - start < 3_000) await sleep(20)
+          expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+        } finally {
+          await bridge.dispose()
+          await fixture.dispose()
+        }
+      })
+    }
+
+    test("commands in a thread an agent call only names are not the chat's", async () => {
+      const { fixture, bridge } = await setup({
+        turns: [[
+          notify("item/completed", { item: { type: "collabAgentToolCall", id: "si", tool: "sendInput", status: "completed", receiverThreadIds: ["kid"], agentsStates: {} } }),
+          ...kidWork, { complete: "completed" },
+        ]],
+      })
+      try {
+        await drain((await bridge.model(fixture.profile, "gpt-test").doStream(call("poke another thread", "u1"))).stream)
+        expect(bridge.getActivity(fixture.profile.id, "chat")).toEqual([])
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
   })
 
   test("its end after the turn releases the app-server; Codex's list drops one whose end never came", async () => {

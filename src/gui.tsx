@@ -73,6 +73,8 @@ interface Activity {
   readonly startedAt: number
   readonly tools: number
   readonly lastAction?: string
+  /** A command: the subagent running it (absent for the chat's own commands). */
+  readonly agent?: string
   /** A command: when it last printed anything (absent while it prints). */
   readonly quietSince?: number
 }
@@ -673,7 +675,7 @@ export default Plugin.define({
                   <div class="cxm-act">
                     <div class="cxm-act-top">
                       <ctx.ui.Loader size="small" />
-                      <span class="cxm-act-label" title={item.description ?? item.label}>{item.label}</span>
+                      <span class="cxm-act-label" title={item.description ?? item.label}>{item.agent ? `${item.agent}: ${item.label}` : item.label}</span>
                       <span class="cxm-act-stats">
                         {formatElapsed(clock() - item.startedAt)}
                         {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}

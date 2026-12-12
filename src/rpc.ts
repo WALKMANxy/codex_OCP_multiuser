@@ -31,7 +31,7 @@ const sessionInput = {
 const activityItem = {
   type: "object",
   properties: {
-    id: str, kind: { type: "string", enum: ["subagent", "command"] }, label: str, description: str,
+    id: str, kind: { type: "string", enum: ["subagent", "command"] }, label: str, description: str, agent: str,
     startedAt: { type: "number" }, tools: { type: "number" }, lastAction: str, quietSince: { type: "number" },
   },
   required: ["id", "kind", "label", "startedAt", "tools"],
