@@ -2213,6 +2213,25 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
     }
   })
 
+  test("an earlier turn's command ending while a later turn runs: that turn gets the note as a steer, no wake", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }],
+      [delta("working"), { sleep: 100 }, end("cmd-bg", 0, "all passed"), { sleep: 600 }, { complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await drain((await model.doStream(wakeCall(user("next task", "u2")))).stream)
+      const steer = (await methods("turn/steer")).map((message) => message.params)
+      expect(steer).toHaveLength(1)
+      expect(steer[0].input[0].text).toContain("- `npm test` exited with code 0.")
+      await sleep(300)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("a subagent's command ending while the chat's turn runs: the turn gets the note as a steer, no wake", async () => {
     const kid = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "kid", ...params } } })
     const { fixture, bridge, wakes, methods, start } = await setup({ turns: [[

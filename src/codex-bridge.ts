@@ -764,13 +764,15 @@ export class CodexBridge {
 
   /**
    * A watched command ended (Codex reported it, or it left Codex's list). One that outlived its turn
-   * and ends while its thread is idle gets a note to Codex (see queueWake), unless the user stopped it.
+   * gets a note to Codex (see queueWake), unless the user stopped it.
    */
   private commandEnded(watch: CommandWatch, itemId: string, completed?: { exitCode?: unknown; aggregatedOutput?: unknown }): void {
     const item = watch.items.get(itemId)
     if (!item) return
     watch.items.delete(itemId)
-    if (item.outlived && !item.stopping && !watch.turnRunning) {
+    // Also while a later turn runs: Codex tells it nothing about an earlier turn's command (the note
+    // goes to it as a steer, see fireWake).
+    if (item.outlived && !item.stopping) {
       const output = typeof completed?.aggregatedOutput === "string" && completed.aggregatedOutput ? tail(completed.aggregatedOutput) : item.output
       this.queueWake(watch, {
         label: item.label, output, ...(watch.agent ? { agent: watch.agent } : {}),
