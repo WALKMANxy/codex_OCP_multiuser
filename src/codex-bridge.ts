@@ -977,7 +977,8 @@ export class CodexBridge {
   stopProfile(profileId: string, cause: StopCause): string[] {
     const watches = [...this.commands.values()].filter((watch) => watch.profileId === profileId)
     const running = this.runningByChat(watches)
-    this.noteStopped(running, cause)
+    // A removed profile's chats get no reply on it any more: the caller's toast names them instead.
+    if (cause !== "removed") this.noteStopped(running, cause)
     for (const watch of watches) this.dropWatch(watch)
     return [...running.values()].flat()
   }

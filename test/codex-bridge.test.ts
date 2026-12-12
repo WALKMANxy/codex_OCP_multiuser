@@ -2266,6 +2266,24 @@ describe("commands the plugin's stops end are named in the chat's next reply", (
     }
   })
 
+  test("a removed profile: the caller learns the commands, nothing is kept for its chats", async () => {
+    const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }]] })
+    const first = new CodexBridge(fixture.manager, options(fixture.dir))
+    await drain((await first.model(fixture.profile, "gpt-test").doStream(call("start", "u1"))).stream)
+    expect(first.stopProfile(fixture.profile.id, "removed")).toEqual(["npm run dev"])
+    await first.dispose()
+    const { ServerManager } = await import("../src/server-manager.js")
+    const manager = new ServerManager(fixture.serverOptions)
+    const second = new CodexBridge(manager, options(fixture.dir))
+    try {
+      expect(local(await drain((await second.model(fixture.profile, "gpt-test").doStream(call("hello", "u2"))).stream))).toEqual([])
+    } finally {
+      await second.dispose()
+      await manager.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("Codex exiting on its own ends them too", async () => {
     const fixture = await serverFixture({ turns: [[notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, { exit: 1 }]] })
     const bridge = new CodexBridge(fixture.manager, options(fixture.dir))
