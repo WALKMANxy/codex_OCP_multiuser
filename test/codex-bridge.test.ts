@@ -235,6 +235,10 @@ test("Codex's message phase reaches OpenCode as native.phase under the profile's
       { phase: "final_answer", codexMultiuser: true },
     ])
     expect(starts.every((p) => !("codexPhase" in (p.providerMetadata ?? {})))).toBe(true)
+    // Two blocks, never one run-on text: commentary ends before the answer starts.
+    const blocks = parts.filter((p) => p.type === "text-start" || p.type === "text-delta" || p.type === "text-end").map((p: any) => `${p.type}:${p.id}${p.delta ? `:${p.delta}` : ""}`)
+    expect(new Set(starts.map((p) => p.id)).size).toBe(2)
+    expect(blocks).toEqual([`text-start:${starts[0].id}`, `text-delta:${starts[0].id}:Checking.`, `text-end:${starts[0].id}`, `text-start:${starts[1].id}`, `text-delta:${starts[1].id}:Done.`, `text-end:${starts[1].id}`])
   } finally {
     await bridge.dispose()
     await fixture.dispose()
