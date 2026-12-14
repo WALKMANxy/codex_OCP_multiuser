@@ -303,6 +303,9 @@ test("OpenCode's real compaction: the new message folded into the checkpoint goe
     expect(turns).toHaveLength(2)
     // The message itself, not the checkpoint, and no handoff: the plugin made it for this thread.
     expect(inputText(turns[1])).toBe("what is the code word?")
+    // Codex compacts its thread first, once, where OpenCode compacted.
+    const methods = (await fixture.log()).map((message) => message.method).filter((method) => method === "thread/compact/start" || method === "turn/start")
+    expect(methods).toEqual(["turn/start", "thread/compact/start", "turn/start"])
 
     // A checkpoint whose messages this plugin instance didn't keep (a restart since): the kept
     // message comes from OpenCode's stored messages, by the checkpoint's keepID.

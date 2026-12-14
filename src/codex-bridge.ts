@@ -1756,7 +1756,11 @@ export class CodexBridge {
         input.unshift(textInput(handoff.text))
         run.handoffCheckpoint = handoff.checkpoint
       }
-      const checkpoint = history && checkpointToCompact(prior, history, run.profile.id, run.stored)
+      // OpenCode stores the compaction after the message that triggered it, so the checkpoint the
+      // prompt starts from is looked for in the whole stored history, not only before that message.
+      // (Codex's compaction leaves its background terminals running: probed on app-server.)
+      const whole = raw && sessionHistory(raw)
+      const checkpoint = whole && checkpointToCompact(prior, whole, run.profile.id, run.stored)
       if (checkpoint) await this.compactForCheckpoint(run, checkpoint)
     }
     if (run.interrupted || this.disposed) return this.finish(run)
