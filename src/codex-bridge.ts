@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type {
   LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3StreamPart,
   LanguageModelV3Usage, LanguageModelV3ToolResultOutput, SharedV3ProviderMetadata,
@@ -9,7 +9,7 @@ import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, isWakeText, needsSessionHistory, parseSideQuestion, promptHistory,
-  sessionHistory, WAKE_TEXT,
+  sessionHistory, WAKE_TEXT, type HistoryMessage,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -602,6 +602,10 @@ export class CodexBridge {
   private readonly handles = new Map<string, Handle>()
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
   private readonly steeredMessages = new Map<string, Set<string>>()
+  /** User messages folded into a checkpoint the plugin made, by chat and summary hash (memory only). */
+  private readonly checkpointTails = new Map<string, any[]>()
+  /** The thread a checkpoint the plugin made covers, by chat and summary hash (see noteCheckpointCoverage). */
+  private readonly checkpointCoverage = new Map<string, { profileId: string; threadId: string }>()
   private readonly compacting = new Map<string, Promise<void>>()
   /** Codex threads (profile and thread ID) whose timed-out compaction Codex didn't confirm stopped, by the app-server running it. */
   private readonly heldCompactions = new Map<string, AppServerClient>()
@@ -1743,7 +1747,7 @@ export class CodexBridge {
       input.unshift(textInput(wakeNote(carried.finished, carried.more)))
     }
     if (run.sessionId && includeHandoff) {
-      const prior = promptHistory(run.batchStart ? options.prompt.slice(0, run.batchStart.index + 1) : options.prompt)
+      const prior = this.withCoverage(run.sessionId, promptHistory(run.batchStart ? options.prompt.slice(0, run.batchStart.index + 1) : options.prompt))
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
       const history = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
@@ -2683,6 +2687,42 @@ export class CodexBridge {
       const found = transcriptToolResults(messages, run.deliveredTools)
       if (found.size) run.capturedResults = new Map([...run.capturedResults ?? [], ...found])
     }
+  }
+
+  /** Compaction hook: the user messages a summary the plugin made folds in (see checkpointTail). */
+  rememberCheckpointTail(sessionId: string, summary: string, tail: readonly any[]): void {
+    const key = `${sessionId}\u0000${createHash("sha256").update(summary.trim()).digest("hex")}`
+    this.checkpointTails.delete(key)
+    if (tail.length) this.checkpointTails.set(key, tail.map((message) => ({ ...message })))
+    while (this.checkpointTails.size > 50) this.checkpointTails.delete(this.checkpointTails.keys().next().value as string)
+  }
+
+  /**
+   * Context hook: a checkpoint's stored metadata says this plugin made it for a Codex thread. The
+   * request rebuilds the checkpoint without that metadata; prepare reads it from here.
+   */
+  noteCheckpointCoverage(sessionId: string, summary: string, covers: unknown): void {
+    const value = covers && typeof covers === "object" ? covers as Record<string, unknown> : undefined
+    if (typeof value?.profileId !== "string" || typeof value?.threadId !== "string") return
+    const key = `${sessionId}\u0000${createHash("sha256").update(summary.trim()).digest("hex")}`
+    this.checkpointCoverage.delete(key)
+    this.checkpointCoverage.set(key, { profileId: value.profileId, threadId: value.threadId })
+    while (this.checkpointCoverage.size > 200) this.checkpointCoverage.delete(this.checkpointCoverage.keys().next().value as string)
+  }
+
+  /** Checkpoints in a request's history get the thread they cover, when the context hook saw it. */
+  private withCoverage(sessionId: string | undefined, history: HistoryMessage[]): HistoryMessage[] {
+    if (!sessionId) return history
+    return history.map((message) => {
+      if (message.role !== "checkpoint" || message.threadId) return message
+      const covers = this.checkpointCoverage.get(`${sessionId}\u0000${createHash("sha256").update(message.text.trim()).digest("hex")}`)
+      return covers ? { ...message, ...covers } : message
+    })
+  }
+
+  /** The user messages a summary the plugin made folded in, if this plugin instance made it. */
+  checkpointTailFor(sessionId: string, summary: string): readonly any[] | undefined {
+    return this.checkpointTails.get(`${sessionId}\u0000${createHash("sha256").update(summary.trim()).digest("hex")}`)
   }
 
   async compactionCoverage(profileId: string, sessionId: string) {

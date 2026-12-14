@@ -8,7 +8,7 @@ const LIMIT = 16_000
 const HEADER = "Earlier conversation from this OpenCode chat (historical context only; the current request follows):"
 const TRUNCATED = "\n[Earlier conversation truncated]"
 
-interface HistoryMessage {
+export interface HistoryMessage {
   role: "assistant" | "user" | "checkpoint"
   text: string
   id?: string
@@ -47,6 +47,35 @@ export function checkpointSummary(text: string): string | undefined {
   if (!text.startsWith("<conversation-checkpoint>") || !text.endsWith("</conversation-checkpoint>") ||
       !text.includes("The following is a summary and serialized record of earlier conversation.")) return
   return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() || undefined
+}
+
+/**
+ * The user messages after the last reply in what OpenCode compacts: the new message that
+ * triggered the compaction, and any others since. OpenCode folds them into the checkpoint's recent
+ * context as text, so the request after the compaction has only the checkpoint (checked against a
+ * real OpenCode compaction): the plugin puts them back after it (see checkpointWithTail).
+ */
+/** A message's text parts, joined (a checkpoint's text, for checkpointSummary). */
+export function messageText(message: any): string {
+  return partText(message?.content)
+}
+
+export function checkpointTail(messages: readonly any[]): any[] {
+  const last = messages.findLastIndex((message) => message?.role === "assistant")
+  return messages.slice(last + 1).filter((message) =>
+    message?.role === "user" && !checkpointSummary(partText(message.content)))
+}
+
+/**
+ * The request's messages with the tail put back after its checkpoint, when the checkpoint is
+ * the last message and its summary is one the plugin made (`tailFor` knows it); else unchanged.
+ */
+export function checkpointWithTail(messages: readonly any[], tailFor: (summary: string) => readonly any[] | undefined): any[] {
+  const last = messages.findLastIndex((message) => message?.role === "user" || message?.role === "assistant")
+  const checkpoint = messages[last]
+  const summary = checkpoint?.role === "user" ? checkpointSummary(partText(checkpoint.content)) : undefined
+  const tail = summary ? tailFor(summary) : undefined
+  return tail?.length ? [...messages.slice(0, last + 1), ...tail.map((message) => ({ ...message })), ...messages.slice(last + 1)] : [...messages]
 }
 
 /**

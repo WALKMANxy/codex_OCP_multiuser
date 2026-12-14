@@ -241,6 +241,74 @@ test("Codex compacts its thread once OpenCode applies the plugin's checkpoint, n
   }
 })
 
+test("OpenCode's real compaction: the new message folded into the checkpoint goes to Codex as the turn's input", async () => {
+  const fixture = await serverFixture({ turns: [[{ complete: "completed" }], [{ complete: "completed" }]] })
+  const registrations = new Map<string, any>()
+  const register = (key: string, value: any) => {
+    registrations.set(key, value)
+    return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+  }
+  let history: unknown[] = []
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+    agent: { transform: (fn: any) => register("agent", fn) },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }), context: async () => history },
+    rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+    event: { async *subscribe() {} },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const profileId = fixture.profile.id
+    const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
+    registrations.get("language")(binding)
+    const send = async (id: string, prompt: unknown[]) => {
+      const { stream } = await (binding as any).language.doStream({
+        prompt, headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
+      })
+      for await (const _ of stream) {}
+    }
+    const contextHook = async (messages: any[]) => {
+      const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages }
+      await registrations.get("context")(input)
+      // The request: the context hook's messages, tagged as the AI SDK passes them on.
+      return input.messages.map(({ id: _id, metadata: _metadata, providerMetadata, ...message }: any) => ({ ...message, ...(providerMetadata ? { providerOptions: providerMetadata } : {}) }))
+    }
+    history = [{ type: "user", id: "u1", text: "remember OTTER" }]
+    await send("u1", await contextHook([{ id: "u1", role: "user", content: [{ type: "text", text: "remember OTTER" }] }]))
+    history.push({ type: "assistant", id: "a1", model: { providerID: profileId }, content: [{ type: "text", text: "ready" }] })
+
+    // The hook gets the new message too; the request after it has only the checkpoint, the
+    // message folded into its recent context, and OpenCode's keepID next to the plugin's metadata.
+    const fresh = { id: "u2", role: "user", content: [{ type: "text", text: "what is the code word?" }] }
+    const input: any = { model: { providerID: profileId }, sessionID: "chat", messages: [
+      { id: "u1", role: "user", content: [{ type: "text", text: "remember OTTER" }] },
+      { id: "a1", role: "assistant", content: [{ type: "text", text: "ready" }] },
+      fresh,
+    ] }
+    await registrations.get("compaction")(input)
+    const { summary, metadata } = input.result
+    history.push({ type: "user", id: "u2", text: "what is the code word?" }, { id: "c1", type: "compaction", status: "completed", summary, metadata: { keepID: "u2", ...metadata } })
+    const checkpoint = {
+      id: "c1", role: "user", metadata: { keepID: "u2", ...metadata, recent: "[User]: what is the code word?" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: what is the code word?\n</recent-context>\n</conversation-checkpoint>` }],
+    }
+    await send("u2", await contextHook([checkpoint]))
+    const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+    const inputText = (turn: any) => turn.params.input.map((part: any) => part.text).join("\n")
+    expect(turns).toHaveLength(2)
+    // The message itself, not the checkpoint, and no handoff: the plugin made it for this thread.
+    expect(inputText(turns[1])).toBe("what is the code word?")
+  } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})
+
 test("a compaction at a tool step keeps the tool results it summarizes for the waiting Codex turn", async () => {
   const fixture = await serverFixture({
     handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
