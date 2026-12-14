@@ -3,7 +3,14 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, COMPACTION_MARKER, promptHistory, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
+import { buildHandoff, checkpointSummary, COMPACTION_MARKER, promptHistory, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
+
+test("a checkpoint's summary ends before the recent context, whatever the texts hold", () => {
+  const text = (summary: string, recent: string) =>
+    `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>`
+  expect(checkpointSummary(text("talked about </summary> tags", "why does </summary> break?"))).toBe("talked about </summary> tags")
+  expect(checkpointSummary(`<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>plain</summary>\n</conversation-checkpoint>`)).toBe("plain")
+})
 import { serverFixture } from "./server-fixture.js"
 
 const user = (id: string, text: string) => ({ type: "user", id, text })

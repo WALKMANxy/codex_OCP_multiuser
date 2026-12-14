@@ -8,7 +8,7 @@ import { samePath } from "./app-server-client.js"
 import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
 import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
-import { COMPACTION_MARKER, checkpointSummary, checkpointTail, checkpointWithTail, messageText } from "./handoff.js"
+import { COMPACTION_MARKER, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
@@ -238,11 +238,19 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       const profile = available(input.model.providerID)
       if (profile) input.language = bridge.model(profile, input.model.modelID ?? input.model.id)
     }))
-    registrations.push(await ctx.session.hook("context", (input) => {
+    registrations.push(await ctx.session.hook("context", async (input) => {
       if (!available(input.model.providerID)) return
       // After a compaction OpenCode sends only the checkpoint, the new message folded into it as
       // text: put the messages back after it, so Codex gets the message, not the checkpoint.
       input.messages = checkpointWithTail(input.messages as any[], (summary) => bridge.checkpointTailFor(input.sessionID, summary)) as any
+      // Not kept in memory (a restart since the compaction): from OpenCode's stored messages.
+      const last = (input.messages as any[]).findLast((message) => message?.role === "user" || message?.role === "assistant")
+      const keepId = last?.role === "user" && checkpointSummary(messageText(last)) ? last.metadata?.keepID : undefined
+      if (typeof keepId === "string" && ctx.session.context) {
+        const stored = await Promise.resolve(ctx.session.context({ sessionID: input.sessionID } as any)).catch(() => undefined)
+        const tail = Array.isArray(stored) ? storedCheckpointTail(stored, keepId) : []
+        if (tail.length) input.messages = [...input.messages, ...tail] as any
+      }
       // The checkpoint's stored metadata names the thread a summary this plugin made covers; the
       // request rebuilds the checkpoint without it, so the bridge is told here.
       for (const message of input.messages as any[]) {

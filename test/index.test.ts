@@ -303,6 +303,15 @@ test("OpenCode's real compaction: the new message folded into the checkpoint goe
     expect(turns).toHaveLength(2)
     // The message itself, not the checkpoint, and no handoff: the plugin made it for this thread.
     expect(inputText(turns[1])).toBe("what is the code word?")
+
+    // A checkpoint whose messages this plugin instance didn't keep (a restart since): the kept
+    // message comes from OpenCode's stored messages, by the checkpoint's keepID.
+    history.push({ type: "assistant", id: "a2", model: { providerID: profileId }, content: [{ type: "text", text: "OTTER" }] }, { type: "user", id: "u9", text: "from the store </summary>" })
+    const restarted = await contextHook([{
+      id: "c2", role: "user", metadata: { keepID: "u9" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nnot made by this instance\n</summary>\n\n<recent-context>\n[User]: from the store </summary>\n</recent-context>\n</conversation-checkpoint>` }],
+    }])
+    expect(restarted.map((message: any) => message.content[0].text.slice(0, 25))).toEqual(["<conversation-checkpoint>", "from the store </summary>"])
   } finally {
     await dispose?.()
     await fixture.dispose()

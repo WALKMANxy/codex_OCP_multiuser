@@ -46,7 +46,13 @@ function localStatus(text: unknown) {
 export function checkpointSummary(text: string): string | undefined {
   if (!text.startsWith("<conversation-checkpoint>") || !text.endsWith("</conversation-checkpoint>") ||
       !text.includes("The following is a summary and serialized record of earlier conversation.")) return
-  return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() || undefined
+  // The summary is the conversation's own text and may hold the tags; OpenCode appends the recent
+  // context (the user's text) after it: the summary ends at the last </summary> before that.
+  const start = text.indexOf("<summary>")
+  const recent = text.lastIndexOf("<recent-context>")
+  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
+  if (start < 0 || end < start) return
+  return text.slice(start + "<summary>".length, end).trim() || undefined
 }
 
 /**
@@ -61,9 +67,26 @@ export function messageText(message: any): string {
 }
 
 export function checkpointTail(messages: readonly any[]): any[] {
-  const last = messages.findLastIndex((message) => message?.role === "assistant")
-  return messages.slice(last + 1).filter((message) =>
-    message?.role === "user" && !checkpointSummary(partText(message.content)))
+  const last = messages.findLastIndex((message) => message?.role === "assistant" ||
+    (message?.role === "user" && !!checkpointSummary(partText(message.content))))
+  return messages.slice(last + 1).filter((message) => message?.role === "user")
+}
+
+/**
+ * The tail of a checkpoint whose messages the plugin didn't keep (a restart since the compaction):
+ * from OpenCode's stored messages, the user messages after the last reply from the kept message
+ * (`keepID`) on. Text only: their attachments can't be rebuilt from the store.
+ */
+export function storedCheckpointTail(stored: readonly unknown[], keepId: string): any[] {
+  const start = stored.findIndex((entry) => record(entry)?.id === keepId)
+  if (start < 0) return []
+  const kept = stored.slice(start).map(record).filter((entry) => entry?.type === "user" || entry?.type === "assistant")
+  const last = kept.findLastIndex((entry) => entry?.type === "assistant")
+  return kept.slice(last + 1).flatMap((entry) => {
+    const id = string(entry?.id)
+    const text = string(entry?.text)
+    return id && text ? [{ id, role: "user", content: [{ type: "text", text }] }] : []
+  })
 }
 
 /**
