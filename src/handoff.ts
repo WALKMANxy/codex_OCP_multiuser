@@ -49,8 +49,10 @@ export function checkpointSummary(text: string): string | undefined {
   // The summary is the conversation's own text and may hold the tags; OpenCode appends the recent
   // context (the user's text) after it: the summary ends at the last </summary> before that.
   const start = text.indexOf("<summary>")
-  const recent = text.lastIndexOf("<recent-context>")
-  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
+  // Only OpenCode's own trailing block counts: the checkpoint ends with it.
+  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
+  if (end <= start) end = text.lastIndexOf("</summary>")
   if (start < 0 || end < start) return
   return text.slice(start + "<summary>".length, end).trim() || undefined
 }

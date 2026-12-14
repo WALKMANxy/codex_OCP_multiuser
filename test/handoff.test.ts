@@ -10,6 +10,8 @@ test("a checkpoint's summary ends before the recent context, whatever the texts 
     `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>`
   expect(checkpointSummary(text("talked about </summary> tags", "why does </summary> break?"))).toBe("talked about </summary> tags")
   expect(checkpointSummary(`<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>plain</summary>\n</conversation-checkpoint>`)).toBe("plain")
+  // <recent-context> inside the summary, with no trailing block: not taken for OpenCode's.
+  expect(checkpointSummary(`<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>mentions <recent-context> here</summary>\n</conversation-checkpoint>`)).toBe("mentions <recent-context> here")
 })
 import { serverFixture } from "./server-fixture.js"
 
