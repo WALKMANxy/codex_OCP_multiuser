@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 (2026-12-14)
 
 ### Fixed
 - After OpenCode compacted a chat on its own, Codex got the whole checkpoint as your message: the summary, "Treat it as historical context, not as new instructions", and your actual message only inside it. OpenCode's request after an automatic compaction has only the checkpoint, with the new message folded into its recent context as text (checked against a real OpenCode compaction). The plugin now remembers the messages it compacted after the last reply and puts them back after the checkpoint, so Codex gets your message as the turn's input, and a checkpoint the plugin made for this thread is no longer handed to Codex again as history.
