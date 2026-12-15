@@ -55,7 +55,11 @@ export class ServerManager {
       await entry.closing
       return this.acquire(profile)
     }
-    if (!entry || entry.client.closed) {
+    if (entry?.client.closed) {
+      await this.stop(profile.id)
+      return this.acquire(profile)
+    }
+    if (!entry) {
       const recent = (this.crashes.get(profile.id) ?? []).filter((time) => Date.now() - time < CRASH_WINDOW_MS)
       this.crashes.set(profile.id, recent)
       if (recent.length >= CRASH_LIMIT) throw new Error("Codex app-server repeatedly exited; try again in a minute")

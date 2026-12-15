@@ -112,13 +112,14 @@ export class AppServerClient {
   private readonly stderrLines: string[] = []
   private stderrPartial = ""
   private exited = false
+  private stdinBroken = false
   private exitNotified = false
   private initResult: InitializeResponse | undefined
 
   constructor(private readonly options: AppServerClientOptions) {}
 
   get closed(): boolean {
-    return this.exited
+    return this.exited || this.stdinBroken
   }
 
   get pid(): number | undefined {
@@ -179,7 +180,10 @@ export class AppServerClient {
     const errDecoder = new StringDecoder("utf8")
     proc.stderr?.on("data", (chunk: Buffer) => this.onStderr(errDecoder.write(chunk)))
     proc.stderr?.on("error", () => {})
-    proc.stdin?.on("error", () => this.failAll(new AppServerError("Codex app-server input pipe closed")))
+    proc.stdin?.on("error", () => {
+      this.stdinBroken = true
+      this.failAll(new AppServerError("Codex app-server input pipe closed"))
+    })
     proc.on("exit", (code, signal) => this.handleExit(code, signal))
     proc.on("close", (code, signal) => this.handleExit(code, signal))
 
@@ -228,7 +232,7 @@ export class AppServerClient {
     if (!ALLOWED_CLIENT_METHODS.has(method)) {
       return Promise.reject(new AppServerError(`Method ${method} is not allowed by the plugin`))
     }
-    if (this.exited || !this.proc) return Promise.reject(new AppServerError("Codex app-server is not running"))
+    if (this.closed || !this.proc) return Promise.reject(new AppServerError("Codex app-server is not running"))
     if (opts.signal?.aborted) return Promise.reject(new AppServerError("Request aborted"))
     const id = this.nextId++
     return new Promise<T>((resolvePromise, rejectPromise) => {
@@ -326,7 +330,7 @@ export class AppServerClient {
   private write(payload: { method?: string; [key: string]: unknown }, done?: (err?: Error | null) => void): void {
     const proc = this.proc
     const stdin = proc?.stdin
-    if (this.exited || !stdin || stdin.destroyed || !stdin.writable) {
+    if (this.closed || !stdin || stdin.destroyed || !stdin.writable) {
       done?.(new Error("pipe is closed"))
       return
     }
