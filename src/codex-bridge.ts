@@ -262,7 +262,8 @@ type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 type Controller = ReadableStreamDefaultController<Part>
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean; contextWindow?: number }
-type SessionDetails = { title?: string; cwd?: string }
+/** `subagent`: OpenCode gave the chat a parent session (see holdForCommands). */
+type SessionDetails = { title?: string; cwd?: string; subagent?: boolean }
 type Selection = {
   model: string; effort?: string; fast: boolean; mode?: ApprovalMode; codeMode?: boolean; sandboxReady?: boolean
   /** The model's context window as reported to OpenCode (its limit.context). */
@@ -329,6 +330,8 @@ interface Handle {
 interface Run {
   readonly key: string
   readonly profile: ProfileInfo
+  /** A subagent's chat: its parent takes the end of the reply as the subagent's result. */
+  subagent?: boolean
   readonly sessionId?: string
   readonly modelId: string
   step?: Step
@@ -636,6 +639,10 @@ export class CodexBridge {
   private readonly stoppedNotices = new Map<string, string>()
   /** Notes about commands that ended after their turn, by chat (run key), until a turn carries them. */
   private readonly wakes = new Map<string, PendingWake>()
+  /** A subagent's reply held open for the commands its turn left running (see holdForCommands), by run key. */
+  private readonly heldSteps = new Map<string, Run>()
+  /** Whether each chat is a subagent's, as OpenCode last said (by run key). */
+  private readonly subagentChats = new Map<string, boolean>()
   /** IDs of the user messages a chat's turns sent to Codex (bounded; see deliveredBatch). */
   private readonly sentMessages = new Map<string, BoundedSet<string>>()
 
@@ -828,6 +835,19 @@ export class CodexBridge {
       if (!steered) this.restoreWake(wake)
       return
     }
+    // A subagent's held reply: once nothing it started runs, Codex gets the note in a new turn of
+    // that reply (a command still running sends its own note when it ends).
+    const held = this.heldSteps.get(key)
+    if (held) {
+      if (this.chatCommandsRunning(wake.profileId, wake.sessionId) || !held.step) return
+      this.heldSteps.delete(key)
+      this.takeWake(key)
+      this.forward(held, { input: [textInput(wakeNote(wake.finished, wake.more))] }, wake)
+      return
+    }
+    // A subagent's chat isn't woken: its parent already has its result, and each wake would hand it
+    // another. The note waits for the chat's next turn.
+    if (this.subagentChats.get(key)) return
     if (this.compacting.has(key) || !this.options.wakeSession || wake.requests >= MAX_WAKE_REQUESTS) return
     wake.requested = true
     wake.requests++
@@ -890,6 +910,8 @@ export class CodexBridge {
     watch.lease?.release()
     watch.lease = undefined
     this.pushActivity(watch.chatKey)
+    // A subagent's reply held for these commands goes on (a note) or ends (none).
+    this.settleHeld(watch.profileId, watch.sessionId)
   }
 
   private scheduleCommandCheck(watch: CommandWatch, ms = this.options.commandCheckMs ?? COMMAND_CHECK_MS): void {
@@ -1037,6 +1059,58 @@ export class CodexBridge {
     return `${profileId}:${sessionId}`
   }
 
+  /** Commands a chat's turns left running, in its own thread or its subagents' threads. */
+  private chatCommandsRunning(profileId: string, sessionId: string): boolean {
+    const chatKey = `${profileId}|${sessionId}`
+    return [...this.commands.values()].some((watch) => watch.chatKey === chatKey && watch.items.size > 0)
+  }
+
+  /**
+   * A subagent's parent takes the end of its reply as its result. A turn that ended while commands
+   * it started still run isn't the end: the reply is held open, and once they finish Codex gets the
+   * note about them in a new turn of the same reply (see fireWake). True when the run is held.
+   */
+  private holdForCommands(run: Run): boolean {
+    if (!run.subagent || !run.sessionId || !run.cleanEnd || !run.step || run.step.options.abortSignal?.aborted || this.disposed) return false
+    return this.chatCommandsRunning(run.profile.id, run.sessionId)
+  }
+
+  /** Ends a held reply (its commands are gone with no note, Stop, a new request, the chat deleted). */
+  private endHeld(run: Run, raw: string): void {
+    if (this.heldSteps.get(run.key) !== run) return
+    this.heldSteps.delete(run.key)
+    if (!run.step) return
+    this.emit(run, { type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens), finishReason: { unified: "stop", raw } })
+    this.closeStep(run)
+  }
+
+  /** A held reply whose commands are all done with no note to carry (stopped, or gone from Codex's list) ends. */
+  private settleHeld(profileId: string, sessionId: string): void {
+    const key = this.key(profileId, sessionId)
+    const run = this.heldSteps.get(key)
+    if (!run || this.wakes.has(key) || this.chatCommandsRunning(profileId, sessionId)) return
+    this.endHeld(run, "completed")
+  }
+
+  /** Stopping a subagent stops what it left running too: its parent cancelled it. */
+  private async terminateChatCommands(profileId: string, sessionId: string): Promise<void> {
+    const chatKey = `${profileId}|${sessionId}`
+    for (const watch of [...this.commands.values()]) {
+      if (watch.chatKey !== chatKey) continue
+      if ([...watch.items.values()].some((item) => !item.processId)) await this.checkCommands(watch)
+      await Promise.all([...watch.items.values()].map(async (item) => {
+        if (!item.processId) return
+        // Its end is the stop's doing: Codex isn't told about it.
+        item.stopping = true
+        await watch.client.request("thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId: item.processId }, { timeoutMs: 5_000 })
+          .catch(this.options.onBackgroundError ?? (() => {}))
+      }))
+    }
+    // A note about commands that ended before the stop goes with them.
+    const wake = this.takeWake(this.key(profileId, sessionId))
+    if (wake) wake.requested = false
+  }
+
   model(profile: ProfileInfo, modelId: string): LanguageModelV3 {
     return {
       specificationVersion: "v3",
@@ -1088,6 +1162,10 @@ export class CodexBridge {
         endsWithOwnToolResults(options.prompt, profile.id)) {
       return this.localReply(profile, DEAD_TURN_TOOL_RESULT, "dead_turn_continuation")
     }
+    // A new request in a subagent's chat whose reply is held: that reply ends; any note about its
+    // commands goes to this turn (see prepare).
+    const heldRun = sessionId ? this.heldSteps.get(key) : undefined
+    if (heldRun && kind !== "title" && kind !== "compaction") this.endHeld(heldRun, "superseded")
     let step: Step
     const stream = new ReadableStream<Part>({
       start: (controller) => {
@@ -1727,6 +1805,10 @@ export class CodexBridge {
     const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
+    if (session) {
+      run.subagent = session.subagent === true
+      if (run.sessionId) this.subagentChats.set(run.key, run.subagent)
+    }
     const desired: TurnSettings = {
       ...settings, mode: settings.mode ?? "ask", sandboxReady: settings.sandboxReady !== false, cwd: session?.cwd ?? this.options.cwd,
     }
@@ -2380,6 +2462,7 @@ export class CodexBridge {
   private async finalize(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
+    const hold = !next && this.holdForCommands(run)
     // Everything up to the cleanup below may fail (a stream gone, a store error): the run still ends.
     const handle = run.handle
     try {
@@ -2416,7 +2499,7 @@ export class CodexBridge {
           const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
           this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
         }
-        if (!next) this.emit(run, {
+        if (!next && !hold) this.emit(run, {
           type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
           finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
         })
@@ -2488,7 +2571,11 @@ export class CodexBridge {
       run.lease?.release()
       run.finalized = true
       if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
-      else if (run.step) this.closeStep(run)
+      else if (run.step && hold && run.sessionId) {
+        this.heldSteps.set(run.key, run)
+        // The commands may have ended meanwhile, with or without a note (a note continues it).
+        this.settleHeld(run.profile.id, run.sessionId)
+      } else if (run.step) this.closeStep(run)
       if (this.continuations.get(run.key) === run) {
         clearTimeout(run.continuationTimer)
         run.continuationTimer = setTimeout(() => this.clearContinuation(run), this.options.toolTimeoutMs ?? TOOL_TIMEOUT_MS)
@@ -2652,12 +2739,19 @@ export class CodexBridge {
   }
 
   private interrupt(run: Run) {
+    // A subagent's held reply: Stop ends what it waits for, and the reply.
+    if (this.heldSteps.get(run.key) === run) {
+      if (run.sessionId) void this.terminateChatCommands(run.profile.id, run.sessionId)
+      return this.endHeld(run, "interrupted")
+    }
     if (run.interrupted || run.finishing) return
     run.interrupted = true
     run.stopped.abort()
     for (const [id, pending] of run.pendingTools) this.completeTool(run, id, pending.cancel("The Codex turn was interrupted."))
     for (const id of run.approvals.keys()) this.withdrawApproval(run, id, true)
     if (run.turnId) this.sendInterrupt(run)
+    // A stopped subagent is stopped with the commands it started (its parent cancelled it).
+    if (run.subagent && run.sessionId) void this.terminateChatCommands(run.profile.id, run.sessionId)
   }
 
   private sendInterrupt(run: Run) {
@@ -2686,6 +2780,7 @@ export class CodexBridge {
   interruptSession(sessionId: string) {
     this.abandonToolStep(sessionId)
     for (const run of this.active.values()) if (run.sessionId === sessionId) this.interrupt(run)
+    for (const run of [...this.heldSteps.values()]) if (run.sessionId === sessionId) this.interrupt(run)
   }
 
   abandonToolStep(sessionId: string) {
@@ -2991,6 +3086,9 @@ export class CodexBridge {
 
   async deleteSession(profileId: string, sessionId: string) {
     const chatKey = `${profileId}|${sessionId}`
+    const held = this.heldSteps.get(this.key(profileId, sessionId))
+    if (held) this.endHeld(held, "deleted")
+    this.subagentChats.delete(this.key(profileId, sessionId))
     this.clearActivity(chatKey)
     // The turn first (it can start no command after), then its commands: nothing could reach them
     // any more, so Codex ends them.
@@ -3007,6 +3105,7 @@ export class CodexBridge {
   }
 
   async dispose() {
+    for (const run of [...this.heldSteps.values()]) this.endHeld(run, "plugin_unloaded")
     this.disposed = true
     for (const wake of this.wakes.values()) clearTimeout(wake.timer)
     this.wakes.clear()

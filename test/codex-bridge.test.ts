@@ -2359,3 +2359,103 @@ describe("commands the plugin's stops end are named in the chat's next reply", (
     }
   })
 })
+
+describe("a subagent's chat (OpenCode gave it a parent)", () => {
+  const command = { type: "commandExecution", id: "cmd-bg", command: "npm test", commandActions: [], cwd: ".", processId: "41", source: "unifiedExecStartup", status: "inProgress" }
+  const end = (id: string, exitCode: number, aggregatedOutput: string | null) =>
+    notify("item/completed", { item: { ...command, id, status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput } })
+  const setup = async (scenario: unknown, subagent = true) => {
+    const fixture = await serverFixture(scenario)
+    const wakes: string[] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+      wakeDelayMs: 100, wakeRetryMs: 200,
+      session: async () => ({ subagent }),
+      wakeSession: async (_profileId, _sessionId, text) => {
+        wakes.push(text)
+        return true
+      },
+    })
+    const methods = async (name: string) => (await fixture.log()).filter((message) => message.method === name)
+    const model = bridge.model(fixture.profile, "gpt-test")
+    return { fixture, bridge, wakes, methods, model }
+  }
+  const finishes = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "finish")
+  const textOf = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta).join("")
+
+  test("a turn ending while its command runs holds the reply; Codex gets the note in the same reply, which then ends once", async () => {
+    const { fixture, bridge, wakes, methods, model } = await setup({ turns: [
+      [notify("item/started", { item: command }), delta("Started the suite."), { complete: "completed" }, { sleep: 300 }, end("cmd-bg", 0, "325 passed")],
+      [delta(" All 325 suites passed."), { complete: "completed" }],
+    ] })
+    try {
+      const parts = await drain((await model.doStream(call("run the suite", "u1"))).stream)
+      expect(textOf(parts)).toBe("Started the suite. All 325 suites passed.")
+      expect(finishes(parts)).toHaveLength(1)
+      const turns = await methods("turn/start")
+      expect(turns).toHaveLength(2)
+      expect(turns[1].params.input[0].text).toStartWith("[OpenCode: a background command you started has finished.]")
+      expect(turns[1].params.input[0].text).toContain("325 passed")
+      await sleep(300)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a normal chat still ends its reply at once and is woken when the command ends", async () => {
+    const { fixture, bridge, wakes, model } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 300 }, end("cmd-bg", 0, "ok")],
+    ] }, false)
+    try {
+      const started = Date.now()
+      const parts = await drain((await model.doStream(call("run the suite", "u1"))).stream)
+      expect(Date.now() - started).toBeLessThan(300)
+      expect(finishes(parts)).toHaveLength(1)
+      const until = Date.now() + 3_000
+      while (!wakes.length && Date.now() < until) await sleep(20)
+      expect(wakes).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Stop on a held reply terminates the command and ends the reply; nothing wakes it", async () => {
+    const { fixture, bridge, wakes, methods, model } = await setup({
+      turns: [[notify("item/started", { item: command }), { complete: "completed" }]],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [end("cmd-bg", -1, "")] } },
+    })
+    try {
+      const stop = new AbortController()
+      setTimeout(() => stop.abort(), 300)
+      const parts = await drain((await model.doStream({ ...call("run the suite", "u1"), abortSignal: stop.signal })).stream)
+      expect(finishes(parts)).toHaveLength(1)
+      await sleep(400)
+      expect((await methods("thread/backgroundTerminals/terminate")).map((message) => message.params.processId)).toEqual(["41"])
+      expect(await methods("turn/start")).toHaveLength(1)
+      expect(wakes).toEqual([])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("Stop during the turn terminates the commands it started too", async () => {
+    const { fixture, bridge, methods, model } = await setup({
+      turns: [[notify("item/started", { item: command }), { waitInterrupt: true }, { complete: "interrupted" }]],
+      handlers: { "thread/backgroundTerminals/terminate": { result: { terminated: true }, steps: [end("cmd-bg", -1, "")] } },
+    })
+    try {
+      const stop = new AbortController()
+      setTimeout(() => stop.abort(), 300)
+      await drain((await model.doStream({ ...call("run the suite", "u1"), abortSignal: stop.signal })).stream).catch(() => [])
+      await sleep(400)
+      expect((await methods("thread/backgroundTerminals/terminate")).map((message) => message.params.processId)).toEqual(["41"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})

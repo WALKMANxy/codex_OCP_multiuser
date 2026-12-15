@@ -109,7 +109,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     session: async (sessionID) => {
       const session = await ctx.session.get({ sessionID })
       const base = session.location?.directory ?? cwd
-      return { title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd }
+      const parent = (session as { parentID?: unknown }).parentID
+      return {
+        title: session.title, cwd: isAbsolute(base) ? resolve(base, session.subpath ?? "") : cwd,
+        subagent: typeof parent === "string" && parent.length > 0,
+      }
     },
     history: ctx.session.context ? (sessionID) => ctx.session.context({ sessionID }) : undefined,
     // Starts a turn in an idle chat (a queued synthetic message), only while it uses this profile:

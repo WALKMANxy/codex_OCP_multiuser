@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A subagent run on Codex (an OpenCode subagent chat) counted as finished while commands it started in the background still ran: Codex ends its turn while they run, which hands the parent a "completed" result, and each command's end woke the subagent and handed the parent another one. In a subagent's chat the reply now stays open while they run; when they finish, Codex gets the note about them in the same reply, and its report ends it. Nothing wakes a subagent's chat afterwards.
+- Stopping (or cancelling) a subagent run on Codex left the commands it started running; they are now stopped too.
+
 ## 0.1.6 (2026-12-15)
 
 ### Fixed
