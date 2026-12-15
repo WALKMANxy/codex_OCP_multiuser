@@ -749,3 +749,114 @@ test("a message delivered after a compaction dropped the tool results still reac
     await fixture.dispose()
   }
 })
+
+describe("a tool result for a turn that has ended", () => {
+  const markedResume = (
+    initial: LanguageModelV3CallOptions,
+    profileId: string,
+    id: string,
+    text = "tool output",
+    after: LanguageModelV3CallOptions["prompt"] = [],
+  ): LanguageModelV3CallOptions => ({
+    ...initial,
+    prompt: [
+      ...initial.prompt,
+      {
+        role: "assistant",
+        content: [{
+          type: "tool-call", toolCallId: id, toolName: "execute", input: {},
+          providerOptions: { [profileId]: { codexMultiuser: true } },
+        }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value: text } }],
+      },
+      ...after,
+    ],
+  })
+
+  test("after an interrupt, the late result ends locally and Codex doesn't get the old message again", async () => {
+    const fixture = await serverFixture({ turns: [
+      [request(), { complete: "interrupted" }],
+      [delta("should not run"), { complete: "completed" }],
+    ] })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const initial = call("u1", "Run a tool")
+      const first = await drain((await model.doStream(initial)).stream)
+      expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+
+      bridge.interruptSession("chat")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      const late = await drain((await model.doStream(markedResume(initial, fixture.profile.id, "tool-1", "late output"))).stream)
+      const deltas = late.filter((part) => part.type === "text-delta") as Array<{ delta: string; providerMetadata?: Record<string, any> }>
+      expect(deltas.map((part) => part.delta).join("")).toBe(
+        "Codex's turn ended while OpenCode was running its tool, so the result wasn't passed on. Send a message to continue.",
+      )
+      expect(deltas[0]?.providerMetadata?.[fixture.profile.id]).toMatchObject({ codexLocal: true, codexMultiuser: true })
+      expect(late.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "dead_turn_continuation" } })
+      const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+      expect(turns).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a user message after the late result still reaches Codex", async () => {
+    const fixture = await serverFixture({ turns: [
+      [request(), { complete: "interrupted" }],
+      [delta("retried"), { complete: "completed" }],
+    ] })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const initial = call("u1", "Run a tool")
+      await drain((await model.doStream(initial)).stream)
+
+      bridge.interruptSession("chat")
+      const next: LanguageModelV3CallOptions = {
+        ...markedResume(initial, fixture.profile.id, "tool-1", "late output", [
+          { role: "user", content: [{ type: "text", text: "try again" }], providerOptions: { codexMultiuser: { messageId: "u2" } } },
+        ]),
+        headers: { ...initial.headers, "x-opencode-user-message-id": "u2" },
+      }
+      const reply = await drain((await model.doStream(next)).stream)
+      expect(reply.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["retried"])
+      const turns = (await fixture.log()).filter((message) => message.method === "turn/start")
+      expect(turns.map((message) => message.params.clientUserMessageId)).toEqual(["u1", "u2"])
+      expect(turns[1]?.params.input.map((part: any) => part.text)).toEqual(["try again"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a turn still waiting for the result gets it as before", async () => {
+    const fixture = await serverFixture({ turns: [[request(), delta("done"), { complete: "completed" }]] })
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const initial = call("u1", "Run a tool")
+      await drain((await model.doStream(initial)).stream)
+      const second = await drain((await model.doStream(markedResume(initial, fixture.profile.id, "tool-1", "loaded"))).stream)
+      expect(second.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["done"])
+      const log = await fixture.log()
+      expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+      expect(log.filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([
+        { success: true, contentItems: [{ type: "inputText", text: "loaded" }] },
+      ])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+})

@@ -256,3 +256,21 @@ export function buildHandoff(history: readonly HistoryMessage[], profileId: stri
   const content = trimToBudget(lines, budget)
   return { text: [HEADER, ...(pinned ? [pinned] : []), ...content].join("\n\n"), checkpoint: saved && checkpointKey(saved) }
 }
+
+/**
+ * The request ends with results of OpenCode tools this profile's Codex called, with nothing after
+ * them: a turn's continuation (a new message from the user would follow the results).
+ */
+export function endsWithOwnToolResults(prompt: LanguageModelV3Prompt, profileId: string): boolean {
+  const messages = prompt.filter((message) => message.role !== "system")
+  if (messages.at(-1)?.role !== "tool") return false
+  for (let i = messages.length - 2; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role === "tool") continue
+    if (message.role !== "assistant") return false
+    const own = marker(message)?.profileId === profileId ||
+      message.content.some((part) => marker(part)?.profileId === profileId)
+    return own && message.content.some((part) => part.type === "tool-call")
+  }
+  return false
+}

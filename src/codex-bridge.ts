@@ -8,8 +8,8 @@ import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, typ
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
-  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, isWakeText, needsSessionHistory, parseSideQuestion, promptHistory,
-  sessionHistory, WAKE_TEXT, type HistoryMessage,
+  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isWakeText, needsSessionHistory,
+  parseSideQuestion, promptHistory, sessionHistory, WAKE_TEXT, type HistoryMessage,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -33,6 +33,7 @@ const COMPACTION_STOP_MS = 30_000
 const COMPACTION_NOT_SENT = "The compaction was stopped before it started."
 const COMPACTION_HELD = "Codex didn't stop a compaction of this chat's Codex thread that ran out of time, so the thread can't " +
   "take messages until it ends. Reset the chat to go on in a new thread."
+const DEAD_TURN_TOOL_RESULT = "Codex's turn ended while OpenCode was running its tool, so the result wasn't passed on. Send a message to continue."
 const MAX_BUFFERED_TOOL_STEP = 4 * 1024 * 1024
 /** How long a continuation reads OpenCode's session for tool results its request lacks. */
 const HISTORY_READ_MS = 5_000
@@ -1080,6 +1081,12 @@ export class CodexBridge {
     // when a compaction dropped the results from its prompt (they're then read from the session).
     if (waiting && !waiting.step && waiting.profile.codexHome === profile.codexHome && kind !== "title" && kind !== "compaction") {
       return this.continueToolStep(waiting, options, resultFromPrompt(options.prompt, waiting.deliveredTools))
+    }
+    // Results of tools Codex called in a turn that has since ended: no continuation waits for them,
+    // and starting a new run would re-send the last user message Codex already received.
+    if (!generate && kind !== "generate" && kind !== "title" && kind !== "compaction" &&
+        endsWithOwnToolResults(options.prompt, profile.id)) {
+      return this.localReply(profile, DEAD_TURN_TOOL_RESULT, "dead_turn_continuation")
     }
     let step: Step
     const stream = new ReadableStream<Part>({
@@ -2337,6 +2344,27 @@ export class CodexBridge {
     this.emit(run, { type: `${type}-start`, id, providerMetadata })
     this.emit(run, { type: `${type}-delta`, id, delta: text, providerMetadata })
     this.emit(run, { type: `${type}-end`, id, providerMetadata })
+  }
+
+  private localReply(profile: ProfileInfo, text: string, raw?: string) {
+    const id = randomUUID()
+    const providerMetadata = { [profile.id]: { codexLocal: true, codexMultiuser: true } }
+    const stream = new ReadableStream<Part>({
+      start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        controller.enqueue({ type: "text-start", id, providerMetadata })
+        controller.enqueue({ type: "text-delta", id, delta: text, providerMetadata })
+        controller.enqueue({ type: "text-end", id, providerMetadata })
+        controller.enqueue({
+          type: "finish",
+          usage: usageFor(),
+          finishReason: { unified: "stop", raw },
+          providerMetadata: marker(profile.id),
+        })
+        controller.close()
+      },
+    })
+    return { stream }
   }
 
   private finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {

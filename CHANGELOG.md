@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- When Codex's turn ended while OpenCode was running one of its tools (interrupted, failed, or timed out), the tool's result started a new turn that sent Codex your last message again, so it redid what you'd asked. The result now ends with a short note, and Codex gets nothing until you send a message.
+
 ## 0.1.5 (2026-12-14)
 
 ### Fixed
