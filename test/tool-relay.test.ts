@@ -364,6 +364,9 @@ test("the subagent tool tells Codex to delegate to named assistants through Open
   expect(description).toContain("claude1")
   expect(description).toContain("<provider>/<modelID>")
   expect(description).toContain("Don't delegate by running their command-line tools")
+  // Its result comes after the turn: Codex ends its turn instead of sleeping or waiting in it.
+  expect(description).toContain("delivers only after your turn has ended: to wait for it, end your turn")
+  expect(description).toContain("Don't wait with sleep or wait_agent")
 })
 
 describe("a compaction that drops the tool results from the next prompt never leaves the Codex turn waiting", () => {

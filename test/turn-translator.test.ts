@@ -167,6 +167,36 @@ describe("TurnTranslator", () => {
     })
   })
 
+  describe("Codex waiting in its turn (sleep, wait_agent)", () => {
+    // Shapes as the app-server sends them (probed on Codex 0.177).
+    const sleep = (completedAtMs: number | null) => ({ type: "sleep", id: "call-s", durationMs: 20_000, startedAtMs: 1_000, completedAtMs })
+    const wait = (status: string, completedAtMs: number | null, agentsStates: Record<string, unknown> = {}, receiverThreadIds: string[] = []) => ({
+      type: "collabAgentToolCall", id: "call-w", tool: "wait", status, senderThreadId: THREAD, receiverThreadIds,
+      prompt: null, model: null, reasoningEffort: null, agentsStates, startedAtMs: 1_000, completedAtMs,
+    })
+    const cards = (parts: any[]) => parts.filter((part) => part.type === "tool-input-start").map((part) => [part.toolName, part.title])
+    const results = (parts: any[]) => parts.filter((part) => part.type === "tool-result").map((part) => [part.toolName, part.result])
+
+    test("a sleep is a card that closes with the time waited", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      const started = tr.handle("item/started", { ...base(), item: sleep(null) })
+      expect(cards(started)).toEqual([["sleep", "Wait 20s"]])
+      const done = tr.handle("item/completed", { ...base(), item: sleep(21_000) })
+      expect(results(done)).toEqual([["sleep", "Waited 20s."]])
+    })
+
+    test("a wait with no Codex subagent running says so; one with a finished agent says that", () => {
+      const tr = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      expect(cards(tr.handle("item/started", { ...base(), item: wait("inProgress", null) }))).toEqual([["wait_agent", "Wait for Codex subagents"]])
+      expect(results(tr.handle("item/completed", { ...base(), item: wait("completed", 11_000) })))
+        .toEqual([["wait_agent", "No Codex subagent was running; stopped waiting after 10s."]])
+      const other = new TurnTranslator({ threadId: THREAD, turnId: TURN })
+      other.handle("item/started", { ...base(), item: wait("inProgress", null, {}, ["kid"]) })
+      expect(results(other.handle("item/completed", { ...base(), item: wait("completed", 4_000, { kid: { status: "completed", message: "ok" } }, ["kid"]) })))
+        .toEqual([["wait_agent", "1 Codex subagent finished after 3s."]])
+    })
+  })
+
   describe("commandExecution", () => {
     const command = (id: string, extra: Record<string, unknown> = {}) => ({
       type: "commandExecution", id, command: "npm run dev", cwd: "/p", processId: "41", source: "unifiedExecStartup",

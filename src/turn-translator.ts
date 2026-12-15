@@ -117,6 +117,13 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined
 }
 
+/** How long an item took, from Codex's own start and end times. */
+function elapsedMs(item: RecordObj): number | undefined {
+  const started = asNumber(item.startedAtMs)
+  const completed = asNumber(item.completedAtMs)
+  return started !== undefined && completed !== undefined && completed >= started ? completed - started : undefined
+}
+
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined
 }
@@ -726,6 +733,19 @@ export class TurnTranslator {
     })
   }
 
+  /** Codex's own sleep tool, as a card ("Wait 20s"). */
+  private emitSleepStart(id: string, item: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const ms = asNumber(item.durationMs)
+    this.emitToolStart(id, "sleep", ms !== undefined ? { durationMs: ms } : {}, ms !== undefined ? `Wait ${formatDuration(ms)}` : "Wait", out)
+  }
+
+  /** Codex's own wait for its subagents (wait_agent), as a card. */
+  private emitWaitStart(id: string, item: RecordObj, out: LanguageModelV3StreamPart[]): void {
+    const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((t) => typeof t === "string" && t) : []
+    const title = receivers.length ? `Wait for ${receivers.length} Codex subagent${receivers.length === 1 ? "" : "s"}` : "Wait for Codex subagents"
+    this.emitToolStart(id, "wait_agent", { agents: receivers.length }, title, out)
+  }
+
   private emitToolResult(
     toolCallId: string,
     fallbackToolName: string,
@@ -869,9 +889,13 @@ export class TurnTranslator {
       case "userMessage":
       case "hookPrompt":
       case "functionCallOutput":
-      case "sleep":
       case "plan":
       case "reasoning":
+        return
+
+      case "sleep":
+        // Shown, so a turn spent waiting doesn't look frozen.
+        this.emitSleepStart(id, rawItem, out)
         return
 
       case "commandExecution": {
@@ -947,8 +971,11 @@ export class TurnTranslator {
       }
 
       case "collabAgentToolCall":
-        // Agent management calls (spawnAgent, wait, sendInput, ...) aren't chat lines; the agents
-        // they start and finish are. A spawn's prompt and model are kept for the agent's start line.
+        // Agent management calls (spawnAgent, sendInput, ...) aren't chat lines; the agents they
+        // start and finish are. A wait is shown: the turn spends its time in it (and Codex may wait
+        // for agents it doesn't have, such as OpenCode subagents).
+        if (asString(rawItem.tool) === "wait") this.emitWaitStart(id, rawItem, out)
+        // A spawn's prompt and model are kept for the agent's start line.
         if (asString(rawItem.tool) === "spawnAgent") {
           const details = { description: asString(rawItem.prompt), model: asString(rawItem.model) }
           this.spawnDetails.set(id, details)
@@ -1004,8 +1031,14 @@ export class TurnTranslator {
       case "userMessage":
       case "hookPrompt":
       case "functionCallOutput":
-      case "sleep":
         return
+
+      case "sleep": {
+        this.emitSleepStart(id, rawItem, out)
+        const waited = elapsedMs(rawItem) ?? asNumber(rawItem.durationMs)
+        this.emitToolResult(id, "sleep", waited !== undefined ? `Waited ${formatDuration(waited)}.` : "Waited.", false, out)
+        return
+      }
 
       case "agentMessage":
       case "plan": {
@@ -1226,6 +1259,17 @@ export class TurnTranslator {
         const receivers = Array.isArray(rawItem.receiverThreadIds)
           ? rawItem.receiverThreadIds.filter((t): t is string => typeof t === "string" && t.length > 0)
           : []
+        if (tool === "wait") {
+          this.emitWaitStart(id, rawItem, out)
+          const states = isRecord(rawItem.agentsStates) ? Object.values(rawItem.agentsStates).filter(isRecord) : []
+          const waited = elapsedMs(rawItem)
+          const time = waited !== undefined ? ` after ${formatDuration(waited)}` : ""
+          const ended = states.filter((state) => FINISHED_AGENT_STATES.has(asString(state.status) ?? "")).length
+          const text = receivers.length === 0 && states.length === 0
+            ? `No Codex subagent was running; stopped waiting${time}.`
+            : ended > 0 ? `${ended} Codex subagent${ended === 1 ? "" : "s"} finished${time}.` : `Still running; stopped waiting${time}.`
+          this.emitToolResult(id, "wait_agent", text, status === "failed", out)
+        }
         if (tool === "spawnAgent") {
           this.spawnDetails.delete(id)
           if (status === "failed" && receivers.length === 0 && !this.seenItemIds.has(id)) {

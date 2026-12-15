@@ -5,6 +5,8 @@
 ### Fixed
 - A subagent run on Codex (an OpenCode subagent chat) counted as finished while commands it started in the background still ran: Codex ends its turn while they run, which hands the parent a "completed" result, and each command's end woke the subagent and handed the parent another one. In a subagent's chat the reply now stays open while they run; when they finish, Codex gets the note about them in the same reply, and its report ends it. Nothing wakes a subagent's chat afterwards.
 - Stopping (or cancelling) a subagent run on Codex left the commands it started running; they are now stopped too.
+- A Codex chat that starts an OpenCode subagent and is asked to wait for it no longer waits inside its turn with its own sleep or wait_agent (which can't see OpenCode subagents): OpenCode delivers the subagent's result only after the turn ends, so the waiting only delayed it, by 37 to 49 seconds in testing. The subagent tool now tells Codex to end its turn instead; checked live, the result arrives as soon as the subagent finishes.
+- Codex waiting in its turn (its sleep and wait_agent tools) now shows as a tool card that closes with how long it waited, instead of a silent "running".
 
 ## 0.1.6 (2026-12-15)
 
