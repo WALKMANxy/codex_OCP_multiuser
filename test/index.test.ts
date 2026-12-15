@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
+import { CodexBridge } from "../src/codex-bridge.js"
 import { setupCodex } from "../src/index.js"
 import { serverFixture } from "./server-fixture.js"
 
@@ -387,6 +388,63 @@ test("a compaction at a tool step keeps the tool results it summarizes for the w
     // A continuation was waiting: Codex's compaction would have interrupted the turn.
     expect(log.some((message) => message.method === "thread/compact/start")).toBe(false)
   } finally {
+    await dispose?.()
+    await fixture.dispose()
+  }
+})
+
+test("a throwing event handler is logged and does not stop later events like session.deleted", async () => {
+  const fixture = await serverFixture({ models: [{
+    id: "gpt-test", model: "gpt-test", displayName: "Test", hidden: false, isDefault: true,
+    defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+  }] })
+  const register = () => Promise.resolve({ dispose: async () => {} })
+  const deleted: Array<[string, string]> = []
+  const warnings: unknown[][] = []
+  const interrupt = spyOn(CodexBridge.prototype, "interruptSession").mockImplementation(() => {
+    throw new Error("boom sk-12345678901234567890")
+  })
+  const del = spyOn(CodexBridge.prototype, "deleteSession").mockImplementation(async (profileId: string, sessionId: string) => {
+    deleted.push([profileId, sessionId])
+  })
+  const warn = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    warnings.push(args)
+  })
+  const events = [
+    { type: "session.execution.interrupted", data: { sessionID: "ses-bad" } },
+    { type: "session.deleted", data: { sessionID: "ses-gone" } },
+  ]
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: register, reload: async () => {} },
+    agent: { transform: register },
+    aisdk: { hook: register },
+    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    rpc: { register },
+    event: {
+      async *subscribe() {
+        for (const event of events) yield event
+      },
+    },
+  }
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const deadline = Date.now() + 2_000
+    while (deleted.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(interrupt).toHaveBeenCalledTimes(1)
+    expect(deleted).toEqual([[fixture.profile.id, "ses-gone"]])
+    expect(warnings).toHaveLength(1)
+    const payload = warnings[0]?.[1] as { eventType?: string; error?: string } | undefined
+    expect(payload?.eventType).toBe("session.execution.interrupted")
+    expect(payload?.error).toContain("boom")
+    expect(payload?.error).not.toContain("sk-12345678901234567890")
+  } finally {
+    interrupt.mockRestore()
+    del.mockRestore()
+    warn.mockRestore()
     await dispose?.()
     await fixture.dispose()
   }

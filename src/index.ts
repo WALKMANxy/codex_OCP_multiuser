@@ -8,6 +8,7 @@ import { samePath } from "./app-server-client.js"
 import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
 import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
+import { redactSecrets } from "./debug-stream.js"
 import { COMPACTION_MARKER, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
@@ -489,34 +490,42 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         ],
         signal: controller.signal,
       })) {
-        if (event.location?.directory && !samePath(cwd, event.location.directory)) continue
-        const { sessionID } = event.data
-        if (event.type === "permission.asked") {
-          const approvalId = event.data.metadata?.codexApprovalId
-          if (typeof approvalId === "string" && withdrawnApprovals.has(approvalId)) {
-            background(ctx.permission.reply({ sessionID, requestID: event.data.id, decision: "reject" }))
-          }
-        } else if (event.type === "session.inbox.enqueued") {
-          const { item } = event.data
-          if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
-              !item.payload.skills?.length && !item.payload.agents?.length) {
-            const { inboxID } = event.data
-            const pending = new AbortController()
-            steering.set(inboxID, pending)
-            background(bridge.steerSession(sessionID, inboxID, item.payload.text, pending.signal).finally(() => {
-              if (steering.get(inboxID) === pending) steering.delete(inboxID)
-            }))
-          }
-        } else if (event.type === "session.inbox.cancelled" || event.type === "session.inbox.delivery.changed") {
-          if (event.type === "session.inbox.cancelled" || event.data.delivery === "queue") steering.get(event.data.inboxID)?.abort()
-        } else if (event.type === "session.deleted") {
-          latestUser.delete(sessionID)
-          for (const profile of profiles.values()) {
-            background(bridge.deleteSession(profile.id, sessionID))
-            background(settings.forget(profile.id, sessionID))
-          }
-        } else if (event.type === "session.execution.succeeded") bridge.abandonToolStep(sessionID)
-        else bridge.interruptSession(sessionID)
+        try {
+          if (event.location?.directory && !samePath(cwd, event.location.directory)) continue
+          const { sessionID } = event.data
+          if (event.type === "permission.asked") {
+            const approvalId = event.data.metadata?.codexApprovalId
+            if (typeof approvalId === "string" && withdrawnApprovals.has(approvalId)) {
+              background(ctx.permission.reply({ sessionID, requestID: event.data.id, decision: "reject" }))
+            }
+          } else if (event.type === "session.inbox.enqueued") {
+            const { item } = event.data
+            if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
+                !item.payload.skills?.length && !item.payload.agents?.length) {
+              const { inboxID } = event.data
+              const pending = new AbortController()
+              steering.set(inboxID, pending)
+              background(bridge.steerSession(sessionID, inboxID, item.payload.text, pending.signal).finally(() => {
+                if (steering.get(inboxID) === pending) steering.delete(inboxID)
+              }))
+            }
+          } else if (event.type === "session.inbox.cancelled" || event.type === "session.inbox.delivery.changed") {
+            if (event.type === "session.inbox.cancelled" || event.data.delivery === "queue") steering.get(event.data.inboxID)?.abort()
+          } else if (event.type === "session.deleted") {
+            latestUser.delete(sessionID)
+            for (const profile of profiles.values()) {
+              background(bridge.deleteSession(profile.id, sessionID))
+              background(settings.forget(profile.id, sessionID))
+            }
+          } else if (event.type === "session.execution.succeeded") bridge.abandonToolStep(sessionID)
+          else bridge.interruptSession(sessionID)
+        } catch (error) {
+          const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+          console.warn("[codex-multiuser] OpenCode event handler failed", {
+            eventType: event?.type,
+            error: redactSecrets(message),
+          })
+        }
       }
     })())
     return cleanup
