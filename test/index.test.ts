@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import { CodexBridge } from "../src/codex-bridge.js"
 import { setupCodex } from "../src/index.js"
@@ -448,4 +448,81 @@ test("a throwing event handler is logged and does not stop later events like ses
     await dispose?.()
     await fixture.dispose()
   }
+})
+
+describe("a compaction that kept a stretch of recent messages (keepID before the new message)", () => {
+  // As in a real chat: Codex answered u1, u_old and u_mid; the summary request ended with u_old,
+  // whose answer is in the kept stretch with u_mid's exchange and the new message u_new.
+  const run = async (midAnsweredByCodex: boolean) => {
+    const fixture = await serverFixture({ turns: [[{ complete: "completed" }], [{ complete: "completed" }], [{ complete: "completed" }]] })
+    const registrations = new Map<string, any>()
+    const register = (key: string, value: any) => {
+      registrations.set(key, value)
+      return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+    }
+    const context = {
+      location: { directory: fixture.dir },
+      options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+      provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+      agent: { transform: (fn: any) => register("agent", fn) },
+      aisdk: { hook: register },
+      session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }), context: async () => [] },
+      rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+      event: { async *subscribe() {} },
+    }
+    await mkdir(fixture.profile.codexHome)
+    let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+    try {
+      dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+      const profileId = fixture.profile.id
+      const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
+      registrations.get("language")(binding)
+      const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
+      const reply = (id: string, text: string) => ({ id, role: "assistant", content: [{ type: "text", text }] })
+      const turn = async (messages: any[]) => {
+        const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages }
+        await registrations.get("context")(input)
+        const id = messages.at(-1).id
+        const { stream } = await (binding as any).language.doStream({
+          prompt: input.messages.map(({ id: _id, metadata: _metadata, providerMetadata, ...message }: any) => ({ ...message, ...(providerMetadata ? { providerOptions: providerMetadata } : {}) })),
+          headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
+        })
+        for await (const _ of stream) {}
+      }
+      const prompt = (id: string, text: string) => registrations.get("prompt")({ sessionID: "chat", messageID: id, prompt: { text }, delivery: "queue" })
+      await prompt("u1", "set up phase 2")
+      await turn([user("u1", "set up phase 2")])
+      await prompt("u_old", "remove the phrase")
+      await turn([user("u1", "set up phase 2"), reply("a1", "done"), user("u_old", "remove the phrase")])
+      await prompt("u_mid", "next phase?")
+      // Another model's turn never reaches Codex.
+      if (midAnsweredByCodex) await turn([user("u1", "set up phase 2"), reply("a1", "done"), user("u_old", "remove the phrase"), reply("a_old", "removed"), user("u_mid", "next phase?")])
+      await prompt("u_new", "about channels")
+      const compaction: any = { model: { providerID: profileId }, sessionID: "chat", messages: [user("u1", "set up phase 2"), reply("a1", "done"), user("u_old", "remove the phrase")] }
+      await registrations.get("compaction")(compaction)
+      const { summary, metadata } = compaction.result
+      const recent = "[Assistant]: removed\n[User]: next phase?\n[Assistant]: phase 3 ready\n[User]: about channels"
+      const checkpoint = {
+        id: "c1", role: "user", metadata: { keepID: "a_old", recent, ...metadata },
+        content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+      }
+      const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages: [checkpoint] }
+      await registrations.get("context")(input)
+      return input.messages
+    } finally {
+      await dispose?.()
+      await fixture.dispose()
+    }
+  }
+
+  test("the new message goes back after the checkpoint, not the old one already answered", async () => {
+    const messages = await run(true)
+    expect(messages.map((message: any) => message.id)).toEqual(["c1", "u_new"])
+    expect(messages[1].content[0].text).toBe("about channels")
+  })
+
+  test("another model answered in the kept stretch: nothing is put back (never the old message)", async () => {
+    const messages = await run(false)
+    expect(messages.map((message: any) => message.id)).toEqual(["c1"])
+  })
 })

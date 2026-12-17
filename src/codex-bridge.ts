@@ -9,7 +9,7 @@ import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isWakeText, needsSessionHistory,
-  parseSideQuestion, promptHistory, sessionHistory, WAKE_TEXT, type HistoryMessage,
+  keptTailFromPrompts, parseSideQuestion, promptHistory, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -2845,6 +2845,23 @@ export class CodexBridge {
       const covers = this.checkpointCoverage.get(`${sessionId}\u0000${createHash("sha256").update(message.text.trim()).digest("hex")}`)
       return covers ? { ...message, ...covers } : message
     })
+  }
+
+  /** A chat's latest prompts as OpenCode received them (the `prompt` hook), by chat. */
+  private readonly recordedPrompts = new Map<string, RecordedPrompt[]>()
+
+  /** Remembers a prompt sent in a chat (the latest few): a compaction may keep it only as text. */
+  rememberPrompt(sessionId: string, prompt: RecordedPrompt): void {
+    const list = (this.recordedPrompts.get(sessionId) ?? []).filter((x) => x.id !== prompt.id)
+    list.push(prompt)
+    this.recordedPrompts.set(sessionId, list.slice(-20))
+    while (this.recordedPrompts.size > 50) this.recordedPrompts.delete(this.recordedPrompts.keys().next().value as string)
+  }
+
+  /** What is still to be answered after a compaction that kept a stretch (see keptTailFromPrompts). */
+  async keptTailFor(profileId: string, sessionId: string, recent: string | undefined): Promise<any[] | undefined> {
+    const stored = await this.threads.get(profileId, sessionId).catch(() => undefined)
+    return keptTailFromPrompts(recent, this.recordedPrompts.get(sessionId) ?? [], stored?.lastCoveredUserMessageId ?? stored?.lastUserMessageId)
   }
 
   /** The user messages a summary the plugin made folded in, if this plugin instance made it. */

@@ -9,7 +9,7 @@ import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
 import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
 import { redactSecrets } from "./debug-stream.js"
-import { COMPACTION_MARKER, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail } from "./handoff.js"
+import { COMPACTION_MARKER, checkpointRecent, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
@@ -243,12 +243,33 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       const profile = available(input.model.providerID)
       if (profile) input.language = bridge.model(profile, input.model.modelID ?? input.model.id)
     }))
+    // Each prompt as OpenCode receives it: after a compaction that keeps recent messages verbatim,
+    // the new message reaches the plugin only as text, and this is where its ID and text are known.
+    registrations.push(await ctx.session.hook("prompt", (input: any) => {
+      const prompt = input?.prompt
+      if (typeof input?.sessionID !== "string" || typeof input?.messageID !== "string" || typeof prompt?.text !== "string") return
+      bridge.rememberPrompt(input.sessionID, {
+        id: input.messageID,
+        text: prompt.text,
+        attachments: Boolean(prompt.files?.length || prompt.agents?.length || prompt.skills?.length),
+      })
+    }))
     registrations.push(await ctx.session.hook("context", async (input) => {
       if (!available(input.model.providerID)) return
       // After a compaction OpenCode sends only the checkpoint, the new message folded into it as
       // text: put the messages back after it, so Codex gets the message, not the checkpoint.
-      input.messages = checkpointWithTail(input.messages as any[], (summary) => bridge.checkpointTailFor(input.sessionID, summary)) as any
-      // Not kept in memory (a restart since the compaction): from OpenCode's stored messages.
+      const checkpoint = (input.messages as any[]).findLast((message) => message?.role === "user" || message?.role === "assistant")
+      const checkpointText = checkpoint?.role === "user" ? messageText(checkpoint) : ""
+      const keptSummary = checkpointText ? checkpointSummary(checkpointText) : undefined
+      const keptFrom = keptSummary ? checkpoint.metadata?.keepID : undefined
+      // OpenCode kept recent messages verbatim from keepID, which the summary request never had:
+      // messages recorded without it are stale (an old one already answered there). What is still
+      // to be answered: the prompts Codex hasn't covered, checked against the kept stretch's text.
+      const recorded = keptSummary ? bridge.checkpointTailFor(input.sessionID, keptSummary) : undefined
+      const stale = typeof keptFrom === "string" && !recorded?.some((message: any) => message?.id === keptFrom)
+      const kept = stale ? await bridge.keptTailFor(input.model.providerID, input.sessionID, checkpointRecent(checkpoint, checkpointText)) : undefined
+      input.messages = checkpointWithTail(input.messages as any[], (summary) => stale ? kept : bridge.checkpointTailFor(input.sessionID, summary)) as any
+      // Not kept in memory (a restart since the compaction, or a kept stretch): from OpenCode's stored messages.
       const last = (input.messages as any[]).findLast((message) => message?.role === "user" || message?.role === "assistant")
       const keepId = last?.role === "user" && checkpointSummary(messageText(last)) ? last.metadata?.keepID : undefined
       if (typeof keepId === "string" && ctx.session.context) {
