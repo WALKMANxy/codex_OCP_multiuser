@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8 (2026-12-18)
 
 ### Fixed
 - After an automatic compaction that kept several recent messages word for word (OpenCode keeps the latest stretch of a chat when it compacts), Codex could get an old message it had already answered instead of your new one, and act on it again: the plugin put back the last message of what OpenCode summarized, but OpenCode had kept that message's answer, and your new message, outside the summary. The plugin now remembers each message as you send it, and when the kept stretch goes past what it recorded, it gives Codex the messages after the last one Codex answered, checked against the kept stretch. If another model replied in the kept stretch, or a message can't be rebuilt (attachments, or a plugin restart in between), the old message is no longer put back. Checked live: Codex compacted its thread and got your new message.
