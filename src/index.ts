@@ -80,6 +80,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   // Rate limits belong to the signed-in account: drop them when it signs out or changes.
   const resetUsage = (profile: ProfileInfo) => {
     if (available(profile.id)?.codexHome !== profile.codexHome || stopping) return
+    bridge.clearQuota(profile.id)
     usage.forget(profile.id)
     emit("usageChanged", usage.peek(profile.id))
   }
@@ -91,6 +92,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   }
   const auth = new AuthManager(servers, refreshAfterAuth)
   const bridge = new CodexBridge(servers, {
+    usage: (profileId) => usage.peek(profileId),
     paths,
     cwd,
     // Live subagent status for the pill and popover (throttled by the bridge; never stored).

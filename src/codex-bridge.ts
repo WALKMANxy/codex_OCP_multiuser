@@ -6,6 +6,8 @@ import type {
 import { AppServerError, type AppServerClient } from "./app-server-client.js"
 import { approvalFor, approvalReply, isApproval, record, type ApprovalInput, type ApprovalMethod, type Decision } from "./approvals.js"
 import { AttachmentStore, textInput, type UserMessage } from "./attachments.js"
+import type { UsageSummary } from "./usage.js"
+import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isWakeText, needsSessionHistory,
@@ -316,6 +318,8 @@ interface BridgeOptions {
   /** How long command ends are gathered before a wake, and when a failed wake is retried (tests). */
   wakeDelayMs?: number
   wakeRetryMs?: number
+  /** Cached account usage only. Never fetch to check a guard. */
+  usage?(profileId: string): UsageSummary
 }
 
 interface Handle {
@@ -427,6 +431,7 @@ interface Run {
   finishing?: boolean
   /** Codex already reported this turn's failure through an `error` notification. */
   errorReported?: boolean
+  quotaNotice?: string
   interrupted?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
   /** Side questions (/btw) delivered into this turn: its end shows their answers if not shown yet. */
@@ -598,7 +603,44 @@ function slimEvent(params: any) {
   }
 }
 
+function usageRejected(info: unknown, message: unknown): boolean {
+  return info === "usageLimitExceeded" ||
+    (typeof message === "string" && /^(?:you['\u2019]ve hit your usage limit|usage limit (?:reached|exceeded))\b/i.test(message.trim()))
+}
+
 export class CodexBridge {
+  private readonly quotaBlocks = new Map<string, { at: number; until: number; reset: number }>()
+
+  clearQuota(profileId: string): void {
+    this.quotaBlocks.delete(profileId)
+  }
+
+  private rejectQuota(profileId: string, message: unknown): string {
+    const at = Date.now()
+    const usage = this.options.usage?.(profileId)
+    const reset = Math.max(0, ...[usage?.primary, usage?.secondary].map((w) =>
+      w && w.usedPercent >= 100 && w.resetsAt && w.resetsAt * 1000 > at ? w.resetsAt : 0))
+    const reason = typeof message === "string" && message.trim() ? redactSecrets(message) : "Codex usage limit reached."
+    // Keep the upstream message in this chat only. Other chats share just the deadline.
+    this.quotaBlocks.set(profileId, { at, until: reset ? reset * 1000 : at + 60_000, reset })
+    return reset ? reason + " Quota " + resetText(reset, at) + "." : reason
+  }
+
+  private blockedByQuota(profileId: string): string | undefined {
+    const block = this.quotaBlocks.get(profileId)
+    if (!block) return
+    const usage = this.options.usage?.(profileId)
+    if (Date.now() >= block.until || (usage && usage.fetchedAt > block.at && !usage.error &&
+        !usage.limitReached && usage.primary && usage.primary.usedPercent < 100 &&
+        (!usage.secondary || usage.secondary.usedPercent < 100))) {
+      this.clearQuota(profileId)
+      return
+    }
+    return block.reset
+      ? "Codex usage limit reached. Quota " + resetText(block.reset) + "."
+      : "Codex usage limit reached. Try again in a minute or switch profiles."
+  }
+
   private readonly threads: ThreadStore
   private readonly attachments: AttachmentStore
   private readonly active = new Map<string, Run>()
@@ -1004,6 +1046,7 @@ export class CodexBridge {
    * chats' next replies say so. Returns the commands, for the caller to show.
    */
   stopProfile(profileId: string, cause: StopCause): string[] {
+    this.clearQuota(profileId)
     const watches = [...this.commands.values()].filter((watch) => watch.profileId === profileId)
     const running = this.runningByChat(watches)
     // A removed profile's chats get no reply on it any more: the caller's toast names them instead.
@@ -1802,13 +1845,15 @@ export class CodexBridge {
   }
 
   private async prepare(run: Run, modelId: string, options: LanguageModelV3CallOptions, prompt: PromptInput, includeHandoff: boolean) {
-    const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const session = run.sessionId ? await this.options.session?.(run.sessionId).catch(() => undefined) : undefined
     run.title = session?.title
     if (session) {
       run.subagent = session.subagent === true
       if (run.sessionId) this.subagentChats.set(run.key, run.subagent)
     }
+    run.quotaNotice = this.blockedByQuota(run.profile.id)
+    if (run.quotaNotice) return this.finish(run)
+    const settings = await this.options.selection(run.profile, modelId, options.headers?.["x-opencode-variant"], run.sessionId, run.agent)
     const desired: TurnSettings = {
       ...settings, mode: settings.mode ?? "ask", sandboxReady: settings.sandboxReady !== false, cwd: session?.cwd ?? this.options.cwd,
     }
@@ -1871,6 +1916,8 @@ export class CodexBridge {
         .then((result) => result?.config?.sandbox_workspace_write, () => undefined)
       : undefined
     if (run.interrupted || this.disposed) return this.finish(run)
+    run.quotaNotice = this.blockedByQuota(run.profile.id)
+    if (run.quotaNotice) return this.finish(run)
     const { turn } = await client.request<{ turn: TurnInfo }>("turn/start", {
       threadId: handle.threadId,
       input,
@@ -2263,6 +2310,11 @@ export class CodexBridge {
       }
       return
     }
+    if (method === "error" && params.willRetry !== true && usageRejected(params.error?.codexErrorInfo, params.error?.message)) {
+      // The terminal notification precedes turn/completed. Emit a single local notice at finish.
+      run.quotaNotice = this.rejectQuota(run.profile.id, params.error?.message)
+      return
+    }
     if (method === "thread/tokenUsage/updated") {
       const usage = params.tokenUsage as ThreadTokenUsage | undefined
       if (usage?.last) {
@@ -2460,7 +2512,12 @@ export class CodexBridge {
   }
 
   private async finalize(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
-    run.cleanEnd = !error && turn?.status === "completed" && !run.interrupted
+    const failure = turn?.error ?? (error instanceof AppServerError ? record(error.data) : undefined)
+    const message = failure?.message ?? (error instanceof Error ? error.message : undefined)
+    if (!run.quotaNotice && (error || turn?.status === "failed") && usageRejected(failure?.codexErrorInfo, message)) {
+      run.quotaNotice = this.rejectQuota(run.profile.id, message)
+    }
+    run.cleanEnd = !run.quotaNotice && !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
     const hold = !next && this.holdForCommands(run)
     // Everything up to the cleanup below may fail (a stream gone, a store error): the run still ends.
@@ -2495,13 +2552,16 @@ export class CodexBridge {
         }
         const info = turn?.error?.codexErrorInfo
         if (info === "unauthorized") this.options.unauthorized?.(run.profile)
-        if (error || (turn?.status === "failed" && !run.errorReported)) {
+        if (run.quotaNotice) this.localText(run, run.quotaNotice)
+        else if (error || (turn?.status === "failed" && !run.errorReported)) {
           const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
           this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
         }
         if (!next && !hold) this.emit(run, {
           type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
-          finishReason: { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
+          finishReason: run.quotaNotice
+            ? { unified: run.subagent ? "error" : "stop", raw: "rate_limited" }
+            : { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
         })
       }
       // The started turn ID also counts when no turn/completed came (crash, abandoned turn): it is
@@ -2510,7 +2570,7 @@ export class CodexBridge {
       if (run.sessionId && run.stored && lastTurnId && handle) {
         // Only a completed turn consumes the user message: a retry after a failed or interrupted
         // turn must start a new turn instead of being skipped as already sent.
-        const completed = turn?.status === "completed"
+        const completed = !run.quotaNotice && turn?.status === "completed"
         // Named after the first completed turn, not the first turn: a failed first turn still
         // leaves the thread to be named on the retry.
         let named = threadNamed(run.stored)
@@ -2553,7 +2613,7 @@ export class CodexBridge {
       // A note this turn was to carry but never sent goes back; a waiting one wakes the chat now,
       // unless the turn was stopped (Stop, Reset, deleting the chat): the next turn carries it.
       if (run.wakeNote && !run.turnId) this.restoreWake(run.wakeNote)
-      if (run.sessionId && !run.interrupted) this.resumeWake(run.key)
+      if (run.sessionId && !run.interrupted && !run.quotaNotice) this.resumeWake(run.key)
       // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
       // now, then every minute.
       const chatKey = run.sessionId && `${run.profile.id}|${run.sessionId}`
@@ -2595,6 +2655,8 @@ export class CodexBridge {
    */
   private async sideAnswer(profile: ProfileInfo, key: string, sessionId: string | undefined, question: string): Promise<string> {
     if (!question) return SIDE_USAGE
+    const blocked = this.blockedByQuota(profile.id)
+    if (blocked) return blocked
     const sample = async (client: AppServerClient, threadId: string, turnId: string, live: boolean) => {
       const prompt = live ? sidePrompt(question) : sidePrompt(question, { commands: this.sideCommands(key), now: Date.now() })
       const result = await client.request<{ text?: string | null }>("thread/sample", {
@@ -2923,6 +2985,8 @@ export class CodexBridge {
    */
   async compact(profile: ProfileInfo, sessionId: string, timeoutMs = COMPACTION_TIMEOUT_MS): Promise<void> {
     const key = this.key(profile.id, sessionId)
+    const blocked = this.blockedByQuota(profile.id)
+    if (blocked) throw new Error(blocked)
     // Same rule as the turn side: a chat runs one thing at a time. Compaction refuses to start
     // over a reply; a turn that arrives during compaction waits for it (see execute).
     if (this.compacting.has(key)) throw new Error("This chat is already being compacted")

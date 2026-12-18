@@ -701,6 +701,43 @@ test("an abandoned turn stops the server only when no other chat uses it", async
   }
 }, 15_000)
 
+test("terminal quota errors stop once, guard new requests and permit the same message after recovery", async () => {
+  const error = { message: "Quota unavailable", codexErrorInfo: "usageLimitExceeded" }
+  const fixture = await serverFixture({ turns: [
+    [notify("error", { error, willRetry: false }), { complete: "failed", error }],
+    [{ complete: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "other" } }],
+    [delta("retry ok"), { complete: "completed" }],
+  ] })
+  let recovered = false
+  const bridge = new CodexBridge(fixture.manager, {
+    cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    usage: () => ({
+      profileId: fixture.profile.id, fetchedAt: Date.now() + (recovered ? 1000 : -1000),
+      primary: { usedPercent: recovered ? 1 : 100, resetsAt: Math.floor(Date.now() / 1000) + 3600, windowMinutes: 300 },
+      secondary: null, planType: null, credits: null, limitReached: null, resetCredits: 0, error: null,
+    }),
+  })
+  try {
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const run = async () => drain((await model.doStream(call("hi", "u1"))).stream)
+    for (let i = 0; i < 2; i++) {
+      const parts = await run()
+      expect(parts.filter((p) => p.type === "error")).toHaveLength(0)
+      expect(parts.some((p) => p.type === "text-delta" && p.delta.includes("Quota unavailable"))).toBe(i === 0)
+      expect(parts.filter((p) => p.type === "text-delta" && p.delta.includes("Quota resets"))).toHaveLength(1)
+      expect(parts.at(-1)).toMatchObject({ finishReason: { unified: "stop", raw: "rate_limited" } })
+    }
+    expect((await fixture.log()).filter((m) => m.method === "turn/start")).toHaveLength(1)
+    recovered = true
+    expect((await run()).at(-1)).toMatchObject({ finishReason: { raw: "rate_limited" } })
+    bridge.clearQuota(fixture.profile.id)
+    expect((await run()).some((p) => p.type === "text-delta" && p.delta === "retry ok")).toBe(true)
+  } finally {
+    await bridge.dispose()
+    await fixture.dispose()
+  }
+})
+
 test("retrying the same user message after a failed or interrupted turn starts a new turn", async () => {
   const fixture = await serverFixture({ turns: [
     [{ complete: "failed", error: { message: "boom", codexErrorInfo: "other" } }],
