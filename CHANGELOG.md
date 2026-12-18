@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.9 (2026-12-18)
 
 ### Changed
 - Profiles show their family in OpenCode's model picker: a profile named "work" now appears as "Codex · work", so profiles of the Codex and Claude plugins with the same name are told apart. A name that already says it ("codex1", "Work Codex") is shown as it is. Only the displayed name changes: provider IDs, and so existing chats and settings, stay the same.
