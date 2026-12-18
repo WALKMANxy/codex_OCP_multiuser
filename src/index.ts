@@ -15,6 +15,7 @@ import {
   APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
   resolveEffectiveProfiles, suggestProfileSlug, updateChatDefaults, validateProfileHome, validateProfileSlug, type ApprovalMode,
   type ChatDefaults, type ProfileInfo, type ProfileOption, type ResolveProfilesOptions,
+  providerDisplayName,
 } from "./registry.js"
 import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
@@ -218,7 +219,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       for (const profile of profiles.values()) {
         if (editor.get(profile.id)) editor.remove(profile.id)
         editor.add({
-          info: { ...Provider.Info.empty(Provider.ID.make(profile.id)), name: profile.name, activation: "enabled", package: PACKAGE_ID },
+          info: { ...Provider.Info.empty(Provider.ID.make(profile.id)), name: providerDisplayName("Codex", profile.name), activation: "enabled", package: PACKAGE_ID },
           models: catalog.entries(profile, generation.get(profile.id) ?? ""),
         })
       }

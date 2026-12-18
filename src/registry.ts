@@ -729,3 +729,14 @@ export async function removeProfileFromRegistry(input: RemoveProfileInput): Prom
     return { next: { ...registry, profiles, disabledIds }, result: { removed: profile, deletedHome } }
   })
 }
+
+/**
+ * The provider's name in OpenCode's model picker: the profile's name with the family in front
+ * ("Claude · work"), so profiles of different plugins with the same name stay apart. A name that
+ * already says the family ("claude1", "Work Claude") is shown as it is.
+ */
+export function providerDisplayName(family: string, profileName: string): string {
+  const name = profileName.trim()
+  if (!name) return family
+  return new RegExp(`\\b${family}`, "i").test(name) ? name : `${family} · ${name}`
+}
