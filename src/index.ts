@@ -22,6 +22,7 @@ import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 import { isRelayedTool } from "./tool-relay.js"
 import { UsageTracker } from "./usage.js"
+import { ensureGuiExport } from "./gui-compat.js"
 
 type ProfileInput = { profileId: string }
 type SessionInput = ProfileInput & { sessionID: string }
@@ -29,6 +30,12 @@ type SessionInput = ProfileInput & { sessionID: string }
 export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<ServerManagerOptions> = {}) {
   const cwd = ctx.location.directory
   const options = ctx.options ?? {}
+  // Desktop GUI: point ./gui-experimental at the format this OpenCode loads (Psychoscript plugin.toml
+  // from 2.6, the default; legacy .cjs before, applied with one automatic service restart, off with
+  // `guiAutoRestart: false`). Off entirely with `guiAutoSwitch: false`, and under tests.
+  if (options.guiAutoSwitch !== false && process.env.NODE_ENV !== "test") {
+    void ensureGuiExport("codex-opencode-multiuser", { autoRestart: options.guiAutoRestart !== false })
+  }
   const configuredCodexPath = typeof options.codexPath === "string" ? options.codexPath.trim() || undefined : undefined
   const paths: ResolveProfilesOptions = {
     homeDir: typeof options.homeDir === "string" ? options.homeDir : undefined,

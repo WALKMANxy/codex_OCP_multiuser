@@ -37,6 +37,8 @@ Add the checkout to `~/.config/opencode/opencode.jsonc` (on Windows, use `file:/
 
 Run `npm install && npm run build` to build `dist/gui-experimental.cjs` (the GUI for OpenCode 2.5 and older, tracked in git so OpenCode loads it without a build) and `dist/cli.mjs` (the CLI). The GUI for OpenCode 2.6 and newer is `gui/` (a Psychoscript plugin, `gui/plugin.toml` + `gui/init.ts`) and needs no build.
 
+`./gui-experimental` points at `gui/plugin.toml`. On OpenCode 2.5 and older the plugin points it at the bundle and restarts OpenCode's background service once (only within a minute of the service starting, once per plugin version; off with `"guiAutoRestart": false`, after which `opencode service restart` applies it). A checkout used as a `file://` plugin shows `package.json` as changed while it runs on 2.5 or older. Turn the switch off with `"guiAutoSwitch": false`.
+
 If `codex` is not on `PATH`, set `codexPath` in the plugin options or in the registry file.
 
 ## Profiles
