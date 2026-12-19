@@ -141,7 +141,9 @@ function resetText(resetsAt: number | null, now: number): string {
   if (minutes < 60) return `resets in ${minutes} min`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `resets in ${hours} h ${minutes % 60} min`
-  return `resets ${new Date(resetsAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
+  // A trailing timezone in parentheses, as some locales add, is dropped.
+  const when = new Date(resetsAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })
+  return `resets ${when.replace(/\s*\([^()]*\)\s*$/, "").trim()}`
 }
 
 function usageLines(u: Usage, now: number): string[] {
@@ -371,18 +373,6 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  const promptApiKey = async (pid: string, directory?: string) => {
-    const apiKey = await Dialog.PromptAsync({
-      title: `OpenAI API key for ${profileName(pid)}`,
-      body: "Stored in this profile's own CODEX_HOME.",
-      placeholder: "sk-...",
-      confirmLabel: "Save key",
-      secret: true,
-    })
-    if (apiKey == null || !apiKey.trim()) return
-    await startLogin(pid, "apiKey", directory, apiKey.trim())
-  }
-
   const cancelLogin = (pid: string, directory?: string) =>
     rpc("cancelLogin", { profileId: pid }, directory).then(
       () => applyLogin(pid, { phase: "cancelled" }, directory),
@@ -455,18 +445,111 @@ export default plugin.defineWindow((ctx) => {
     return picked ?? undefined
   }
 
-  // -------------------------------------------------------------------------- shared UI pieces
-  const sectionTitle = (text: string) => ui.text(text, { size: 11, weight: "semibold", color: "text-weak" })
-  const hint = (text: string) => ui.text(text, { size: 11, color: "text-weaker", wrap: true })
-  const note = (text: string) => ui.text(text, { size: 11, color: "status-warning", wrap: true })
-  const alert = (text: string, tone: "danger" | "warning") =>
-    ui.row({ gap: 6, pad: 8, radius: 6, fill: "surface-2", align: "start" }, [
-      ui.icon(tone === "danger" ? "circle-exclamation" : "warning", { size: 14, tone }),
-      ui.text(text, { size: 12, wrap: true, maxLines: 4, grow: 1, shrink: true }),
+  // -------------------------------------------------------------------------- shared look
+  // The legacy GUI's CSS (`.cxm-*` in src/gui.tsx), as Psychoscript props: cards on `bg-base` with a
+  // hairline border, 11.5px uppercase section titles, 12px muted hints, small round grey chips.
+  const sectionTitle = (text: string, props: UiTextProps = {}) =>
+    ui.text(text.toUpperCase(), { size: 11.5, weight: 530, color: "text-weak", tracking: 0.3, noWrap: true, ...props })
+  const hint = (text: string) => ui.text(text, { size: 12, color: "text-weak", wrap: true })
+  const note = (text: string) => ui.text(text, { size: 12, color: "status-warning", wrap: true })
+  const plainRow = (text: string) =>
+    ui.row({ gap: 8, align: "center" }, [ui.loader({ size: 14 }), ui.text(text, { size: 12, grow: 1, shrink: true, wrap: true })])
+  const card = (children: (UiNode | null)[]) =>
+    ui.col({ gap: 8, px: 9, py: 8, radius: 7, fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, children)
+  const chip = (text: string, mono = false) =>
+    ui.box({ px: 6, radius: 9, fill: "surface-2", shrink: true }, [ui.text(text, { size: 11, lineHeight: 18, color: "text-weak", mono, noWrap: true, truncate: true })])
+  /** The legacy `.cxm-alert`: a tinted box with text in the tone's color (column form for the sandbox box). */
+  const alertBox = (tone: "danger" | "warning", children: (UiNode | null)[]) =>
+    ui.col(
+      { gap: 6, px: 8, py: 6, radius: 6, fill: tone === "danger" ? "status-danger-bg" : "status-warning-bg", role: tone === "danger" ? "alert" : undefined },
+      children,
+    )
+  const alertText = (text: string, tone: "danger" | "warning") =>
+    ui.text(text, { size: 12, wrap: true, color: tone === "danger" ? "status-danger" : "status-warning" })
+  const alert = (text: string, tone: "danger" | "warning") => alertBox(tone, [alertText(text, tone)])
+  /** The legacy `.cxm-actions`: a wrapping row whose buttons share the width. */
+  const actions = (children: (UiNode | null)[]) => ui.row({ gap: 6, wrap: true, align: "center" }, children)
+  const fieldLabel = (text: string) => ui.text(text, { size: 12, weight: "medium" })
+  // The legacy 2x2 mode grid: the picked mode has a stronger border and fill and a check.
+  const modeGrid = (active: Mode, saving: string | null, disabled: boolean, onPick: (m: Mode) => void) =>
+    ui.col(
+      { gap: 4, cols: 2, role: "group" },
+      MODES.map((m) => {
+        const selected = active === m.id
+        return ui.row(
+          {
+            key: `mode-${m.id}`,
+            gap: 6,
+            px: 8,
+            py: 5,
+            radius: 6,
+            align: "center",
+            justify: "between",
+            fill: selected ? "surface-2" : "bg-base",
+            border: selected ? "border-strong" : "border-weak",
+            borderWidth: 0.5,
+            hover: selected || disabled ? undefined : "surface-hover",
+            cursor: disabled ? "default" : "pointer",
+            role: "button",
+            label: m.label,
+            help: m.detail,
+            disabled,
+            opacity: disabled ? 0.6 : 1,
+            onPress: () => onPick(m.id),
+          },
+          [
+            ui.text(m.label, { size: 13, color: selected ? "text-strong" : "text-base" }),
+            saving === `mode:${m.id}` ? ui.loader({ size: 12 }) : selected ? ui.icon("check-small", { size: 14 }) : null,
+          ],
+        )
+      }),
+    )
+  // The legacy Switch: a small label on the left, its description in full next to it, the toggle on the right.
+  const switchRow = (label: string, description: string, checked: boolean, disabled: boolean, onChange: (v: boolean) => void) =>
+    ui.row({ gap: 12, align: "center" }, [
+      ui.text(label, { size: 11.5, lineHeight: 15, color: "text-weak", w: 90, wrap: true }),
+      ui.text(description, { size: 13, weight: 540, lineHeight: 18, color: "text-strong", wrap: true, grow: 1, shrink: true }),
+      ui.switch({ checked, disabled, label, onChange: (e) => onChange(Boolean(e.checked)) }),
     ])
-  const card = (children: (UiNode | null)[]) => ui.col({ gap: 8, pad: 8, radius: 6, fill: "surface-2" }, children)
+  /** The legacy `.cxm-link`: a bare icon + text button (the rate limits' Refresh). */
+  const linkButton = (text: string, icon: IconName, loading: boolean, onPress: () => void) =>
+    ui.row(
+      { gap: 4, align: "center", cursor: loading ? "default" : "pointer", role: "button", label: text, disabled: loading, onPress },
+      [loading ? ui.loader({ size: 12 }) : ui.icon(icon, { size: 12, color: "text-weak" }), ui.text(text, { size: 12, color: "text-weak" })],
+    )
 
-  /** Sign-in methods, or the running sign-in (device code, link, cancel). `compact` hides it while signed in. */
+  // -------------------------------------------------------------------------- sign-in block
+  // The API-key field is inline, per profile, as the legacy SignInBlock's.
+  const apiKeyOpen = new Set<string>()
+  const apiKeyEditors = new Map<string, Editor>()
+  const apiKeyEditor = (pid: string): Editor => {
+    let ed = apiKeyEditors.get(pid)
+    if (!ed) {
+      ed = ctx.CreateEditor("")
+      ed.Changed.Connect(() => bump())
+      apiKeyEditors.set(pid, ed)
+    }
+    return ed
+  }
+  const toggleApiKey = (pid: string) => {
+    if (apiKeyOpen.has(pid)) apiKeyOpen.delete(pid)
+    else {
+      apiKeyOpen.add(pid)
+      setTimeout(() => apiKeyEditor(pid).Focus(), 50)
+    }
+    bump()
+  }
+  const submitApiKey = async (pid: string, directory?: string) => {
+    const ed = apiKeyEditor(pid)
+    const apiKey = ed.Text()
+    if (!apiKey.trim()) return
+    ed.SetText("")
+    apiKeyOpen.delete(pid)
+    bump()
+    await startLogin(pid, "apiKey", directory, apiKey)
+  }
+
+  /** The legacy SignInBlock: sign-in methods, or the running sign-in (device code, link, cancel). `compact` hides it while signed in. */
   function signInBlock(pid: string, directory: string | undefined, compact: boolean): UiNode | null {
     const login = logins.get(pid)
     const account = accounts.get(pid)
@@ -475,39 +558,46 @@ export default plugin.defineWindow((ctx) => {
     if (active) {
       const url = login?.url
       return card([
-        ui.row({ gap: 6, align: "center" }, [
+        ui.row({ gap: 8, align: "center", justify: "between" }, [
           ui.text(
             login?.phase === "verifying" ? "Verifying..." : login?.userCode ? "Enter this code in the browser" : "Finish signing in in your browser",
-            { size: 12, grow: 1, shrink: true, wrap: true },
+            { size: 12, color: "text-strong", grow: 1, shrink: true, wrap: true },
           ),
           ui.loader({ size: 14 }),
         ]),
-        login?.userCode ? ui.text(login.userCode, { size: 16, weight: "semibold", mono: true, selectable: true }) : null,
-        ui.row({ gap: 6, wrap: true }, [
-          url ? ui.button({ text: "Open link", icon: "link", size: "small", variant: "neutral", onPress: () => System.OpenExternal(url) }) : null,
-          url
-            ? ui.button({
-                text: "Copy link",
-                icon: "copy",
-                size: "small",
-                variant: "neutral",
-                onPress: () => {
-                  System.CopyText(url)
-                  Toast.Info("Link copied")
-                },
-              })
-            : null,
-          ui.button({ text: "Cancel", size: "small", variant: "ghost", onPress: () => void cancelLogin(pid, directory) }),
+        login?.userCode ? ui.text(login.userCode, { size: 16, weight: 600, tracking: 2, mono: true, selectable: true }) : null,
+        actions([
+          url ? ui.button({ text: "Open link", icon: "link", size: "small", variant: "neutral", grow: 1, onPress: () => System.OpenExternal(url) }) : null,
+          url ? ui.button({ text: "Copy link", size: "small", variant: "neutral", grow: 1, onPress: () => System.CopyText(url) }) : null,
+          ui.button({ text: "Cancel", size: "small", variant: "neutral", grow: 1, onPress: () => void cancelLogin(pid, directory) }),
         ]),
       ])
     }
+    const keyOpen = apiKeyOpen.has(pid)
+    const ed = apiKeyEditor(pid)
     return card([
       account?.signInRequired ? hint("This profile isn't signed in.") : null,
-      ui.row({ gap: 6, wrap: true }, [
+      ui.row({ gap: 4, align: "center" }, [
         ui.button({ text: "Browser", icon: "lock", size: "small", variant: "contrast", onPress: () => void startLogin(pid, "chatgpt", directory) }),
         ui.button({ text: "Device code", size: "small", variant: "neutral", onPress: () => void startLogin(pid, "chatgptDeviceCode", directory) }),
-        ui.button({ text: "API key", size: "small", variant: "neutral", onPress: () => void promptApiKey(pid, directory) }),
+        ui.button({ text: "API key", size: "small", variant: "neutral", onPress: () => toggleApiKey(pid) }),
       ]),
+      keyOpen
+        ? ui.col({ gap: 4 }, [
+            fieldLabel("OpenAI API key"),
+            ui.field({
+              key: `apikey-${pid}`,
+              editor: ed,
+              label: "OpenAI API key",
+              placeholder: "sk-...",
+              secure: true,
+              onSubmit: () => void submitApiKey(pid, directory),
+            }),
+          ])
+        : null,
+      keyOpen
+        ? ui.button({ text: "Save key", size: "small", variant: "contrast", w: "full", disabled: !ed.Text().trim(), onPress: () => void submitApiKey(pid, directory) })
+        : null,
     ])
   }
 
@@ -519,12 +609,14 @@ export default plugin.defineWindow((ctx) => {
       if (!w) return null
       const used = Math.max(0, Math.min(100, Math.round(w.usedPercent)))
       const reset = resetText(w.resetsAt, now)
-      return ui.col({ key: `win-${id}`, gap: 4 }, [
-        ui.row({ gap: 6, align: "center" }, [
-          ui.text(windowLabel(w, fallback), { size: 12, weight: "medium", truncate: true, shrink: true }),
-          ui.text(`${used}% used`, { size: 11, color: "text-weak", tabular: true }),
-          ui.spacer(),
-          reset ? ui.text(reset, { size: 11, color: "text-weaker", truncate: true, shrink: true }) : null,
+      return ui.col({ key: `win-${id}`, gap: 6 }, [
+        // Label and percent on the left, the reset on the right; the reset wraps below when it doesn't fit.
+        ui.row({ gap: 8, align: "end", justify: "between", wrap: true }, [
+          ui.row({ gap: 4, align: "end", shrink: true }, [
+            ui.text(windowLabel(w, fallback), { size: 12, wrap: true, shrink: true }),
+            ui.text(`${used}% used`, { size: 12, color: "text-strong", tabular: true, noWrap: true }),
+          ]),
+          reset ? ui.text(reset, { size: 12, color: "text-weak", noWrap: true }) : null,
         ]),
         ui.progressBar({ value: used, max: 100, tone: barTone(used), height: 4 }),
       ])
@@ -546,10 +638,9 @@ export default plugin.defineWindow((ctx) => {
       ]
     }
     return ui.col({ gap: 6 }, [
-      ui.row({ align: "center" }, [
+      ui.row({ gap: 8, align: "center", justify: "between" }, [
         sectionTitle("Rate limits"),
-        ui.spacer(),
-        ui.button({ text: "Refresh", icon: "refresh", size: "small", variant: "ghost", loading, onPress: () => void loadUsage(pid, directory, true) }),
+        linkButton("Refresh", "refresh", loading, () => void loadUsage(pid, directory, true)),
       ]),
       card(body),
     ])
@@ -589,10 +680,6 @@ export default plugin.defineWindow((ctx) => {
       chats.set(key(sid, pid), await rpc<ChatState>("setMode", { profileId: pid, sessionID: sid, mode: m }, dir))
     })
   }
-  const selectCodeMode = (sid: string, pid: string, dir: string, v: boolean) =>
-    void runPop("codeMode", dir, async () => {
-      chats.set(key(sid, pid), await rpc<ChatState>("setCodeMode", { profileId: pid, sessionID: sid, codeMode: v }, dir))
-    })
   const selectFast = (sid: string, pid: string, dir: string, v: boolean, fallback: ChatState) =>
     void runPop("fast", dir, async () => {
       const res = await rpc<{ fast: boolean }>("setFast", { profileId: pid, sessionID: sid, fast: v }, dir)
@@ -661,70 +748,87 @@ export default plugin.defineWindow((ctx) => {
     if (items.length === 0) return null
     const now = System.Now()
     if (pop.runningOpen) ensureClock()
-    return ui.collapsible(
-      {
-        title: "Running now",
-        badge: runningLabel(items),
-        open: pop.runningOpen,
-        size: "small",
-        onToggle: () => {
-          pop.runningOpen = !pop.runningOpen
-          bump()
+    const itemText = (text: string, help?: string) => ui.text(text, { size: 11.5, mono: true, color: "text-weak", truncate: true, pl: 22, help })
+    return ui.col({ gap: 6 }, [
+      // The legacy folding header: "▸ Running now" and the count, both as section titles.
+      ui.row(
+        {
+          gap: 8,
+          align: "center",
+          justify: "between",
+          cursor: "pointer",
+          role: "button",
+          label: "Running now",
+          hoverGroup: true,
+          onPress: () => {
+            pop.runningOpen = !pop.runningOpen
+            bump()
+          },
         },
-      },
-      items.map((item) =>
-        ui.col({ key: `act-${item.id}`, gap: 2, py: 4 }, [
-          ui.row({ gap: 6, align: "center" }, [
-            ui.loader({ size: 12 }),
-            ui.text(item.agent ? `${item.agent}: ${item.label}` : item.label, {
-              size: 12,
-              truncate: true,
-              grow: 1,
-              shrink: true,
-              help: item.description ?? item.label,
-            }),
-            ui.text(`${formatElapsed(now - item.startedAt)}${item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}`, {
-              size: 11,
-              color: "text-weak",
-              tabular: true,
-            }),
-            item.kind === "command"
-              ? ui.button({
-                  text: "Stop",
-                  size: "small",
-                  variant: "neutral",
-                  disabled: pop.stopping.has(item.id),
-                  onPress: () => void stopCommand(sid, pid, dir, item),
-                })
-              : null,
-          ]),
-          item.lastAction ? ui.text(item.lastAction, { size: 11, mono: true, color: "text-weaker", truncate: true, help: item.lastAction }) : null,
-          item.quietSince ? ui.text(`No output for ${formatElapsed(now - item.quietSince)}`, { size: 11, mono: true, color: "text-weaker" }) : null,
-        ]),
+        [
+          sectionTitle(`${pop.runningOpen ? "▾" : "▸"} Running now`, { hoverGroupColor: "text-base" }),
+          sectionTitle(runningLabel(items)),
+        ],
       ),
-    )
+      ...(pop.runningOpen
+        ? items.map((item) =>
+            ui.col({ key: `act-${item.id}`, gap: 2, minW: 0 }, [
+              ui.row({ gap: 6, align: "center", minW: 0 }, [
+                ui.loader({ size: 12 }),
+                ui.text(item.agent ? `${item.agent}: ${item.label}` : item.label, {
+                  size: 12,
+                  truncate: true,
+                  grow: 1,
+                  shrink: true,
+                  help: item.description ?? item.label,
+                }),
+                ui.text(`${formatElapsed(now - item.startedAt)}${item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}`, {
+                  size: 11.5,
+                  color: "text-weak",
+                  tabular: true,
+                  noWrap: true,
+                }),
+                item.kind === "command"
+                  ? ui.button({
+                      text: "Stop",
+                      size: "small",
+                      variant: "neutral",
+                      disabled: pop.stopping.has(item.id),
+                      onPress: () => void stopCommand(sid, pid, dir, item),
+                    })
+                  : null,
+              ]),
+              item.lastAction ? itemText(item.lastAction, item.lastAction) : null,
+              item.quietSince ? itemText(`No output for ${formatElapsed(now - item.quietSince)}`) : null,
+            ]),
+          )
+        : []),
+    ])
   }
 
   function renderSandbox(pid: string, dir: string): UiNode | null {
     const sandbox = sandboxes.get(pid)
     if (sandbox !== "notConfigured" && sandbox !== "updateRequired") return null
-    return ui.col({ gap: 6, pad: 8, radius: 6, fill: "surface-2" }, [
-      ui.row({ gap: 6, align: "start" }, [
-        ui.icon("warning", { size: 14, tone: "warning" }),
-        ui.text(
-          `${sandbox === "updateRequired" ? "The Windows sandbox needs an update." : "The Windows sandbox isn't set up yet."} Until then, Auto works like Ask and every command that isn't known to be safe asks first.`,
-          { size: 12, wrap: true, grow: 1, shrink: true },
-        ),
-      ]),
+    return alertBox("warning", [
+      alertText(
+        `${sandbox === "updateRequired" ? "The Windows sandbox needs an update." : "The Windows sandbox isn't set up yet."} Until then, Auto works like Ask and every command that isn't known to be safe asks first.`,
+        "warning",
+      ),
       pop.sandboxSetup
-        ? hint(pop.sandboxSetup === "elevated" ? "Setting up... approve the administrator prompt if Windows shows one." : "Setting up without administrator rights...")
+        ? alertText(
+            pop.sandboxSetup === "elevated" ? "Setting up... approve the administrator prompt if Windows shows one." : "Setting up without administrator rights...",
+            "warning",
+          )
         : null,
-      pop.sandboxFailed && !pop.sandboxSetup ? hint("Setup didn't finish. You can retry, or set up a sandbox that doesn't need administrator rights.") : null,
-      ui.row({ gap: 6 }, [
+      pop.sandboxFailed && !pop.sandboxSetup
+        ? alertText("Setup didn't finish. You can retry, or set up a sandbox that doesn't need administrator rights.", "warning")
+        : null,
+      actions([
         ui.button({
           text: pop.sandboxFailed ? "Retry" : "Set up",
           size: "small",
           variant: "neutral",
+          grow: 1,
           loading: pop.sandboxSetup === "elevated",
           disabled: pop.sandboxSetup !== null,
           onPress: () => void setupSandbox(pid, dir, "elevated"),
@@ -734,6 +838,7 @@ export default plugin.defineWindow((ctx) => {
               text: "Without admin",
               size: "small",
               variant: "neutral",
+              grow: 1,
               loading: pop.sandboxSetup === "unelevated",
               disabled: pop.sandboxSetup !== null,
               onPress: () => void setupSandbox(pid, dir, "unelevated"),
@@ -749,14 +854,20 @@ export default plugin.defineWindow((ctx) => {
     if (!pid) return ui.col({ pad: 12 }, [hint("Select a Codex profile in the model picker.")])
     const sid = props.sessionId
     const dir = props.directory
-    pop.lastRenderAt = System.Now()
 
-    // Refresh chat state, activity, account, usage and sandbox each time the popover changes target.
+    // The legacy popover reloaded chat state, activity, account, usage and sandbox each time it
+    // opened: do it on a new target, and on a reopen (no render for a few seconds).
     const target = key(sid, pid)
-    if (pop.lastKey !== target) {
+    const now = System.Now()
+    const reopened = now - pop.lastRenderAt > 2_500
+    pop.lastRenderAt = now
+    if (pop.lastKey !== target || reopened) {
+      if (pop.lastKey !== target) {
+        pop.error = null
+        pop.sandboxFailed = false
+        pop.runningOpen = false
+      }
       pop.lastKey = target
-      pop.error = null
-      pop.sandboxFailed = false
       void loadChat(sid, pid, dir)
       loadActivity(sid, pid, dir)
       void refreshAccount(pid, dir)
@@ -781,18 +892,32 @@ export default plugin.defineWindow((ctx) => {
     else if (pop.error) [statusText, dot] = ["Error", "status-danger"]
     else if (account) [statusText, dot] = [account.email ?? "Signed in", "status-success"]
 
-    const modeMeta = MODES.find((m) => m.id === mode) ?? MODES[1]
+    const modeMeta = MODES.find((m) => m.id === mode)
 
-    return ui.col({ key: "cxm-panel", gap: 12, pt: 4, px: 8, pb: 8, w: "full" }, [
-      // Status header
-      ui.row({ gap: 8, align: "center", help: info?.codexHome }, [
-        ui.box({ w: 8, h: 8, radius: 4, fill: dot }),
-        ui.col({ gap: 0, grow: 1, shrink: true }, [
-          ui.text(profileName(pid), { size: 13, weight: "semibold", truncate: true }),
-          statusText ? ui.text(statusText, { size: 11, color: "text-weak", truncate: true }) : null,
-        ]),
-        account?.plan ? ui.badge({ text: account.plan, variant: "subtle" }) : null,
-      ]),
+    return ui.col({ key: "cxm-panel", gap: 10, pt: 2, px: 4, pb: 4, w: "full" }, [
+      // Status: the state dot, the profile name and its status; the plan chip on the right. The folder on hover.
+      ui.row(
+        {
+          gap: 8,
+          px: 9,
+          py: 7,
+          radius: 7,
+          align: "center",
+          justify: "between",
+          fill: "bg-base",
+          border: "border-weak",
+          borderWidth: 0.5,
+          help: info?.codexHome,
+        },
+        [
+          ui.row({ gap: 7, align: "center", shrink: true, minW: 0 }, [
+            ui.box({ w: 7, h: 7, radius: 4, fill: dot }),
+            ui.text(profileName(pid), { size: 13, weight: 530, color: "text-strong", noWrap: true, truncate: true, shrink: true }),
+            statusText ? ui.text(statusText, { size: 12, weight: 530, color: "text-weak", noWrap: true, truncate: true, shrink: true }) : null,
+          ]),
+          account?.plan ? chip(account.plan) : null,
+        ],
+      ),
 
       signInBlock(pid, dir, true),
       pop.error ? alert(pop.error, "danger") : null,
@@ -800,40 +925,14 @@ export default plugin.defineWindow((ctx) => {
       // Mode
       ui.col({ gap: 6 }, [
         sectionTitle("Mode"),
-        ui.segmented({
-          items: MODES.map((m) => ({ id: m.id, label: m.label })),
-          value: pop.saving?.startsWith("mode:") ? pop.saving.slice(5) : mode,
-          w: "full",
-          onChange: (e) => {
-            if (e.value) selectMode(sid, pid, dir, mode, e.value as Mode)
-          },
-        }),
-        hint(modeMeta.detail),
+        modeGrid(mode, pop.saving, busy, (m) => selectMode(sid, pid, dir, mode, m)),
+        modeMeta ? hint(modeMeta.detail) : null,
       ]),
 
-      // OpenCode tools + Fast
+      // Fast (OpenCode tools lives in Manage > Settings only; the note stays when the thread differs).
       ui.col({ gap: 6 }, [
-        ui.row({ gap: 8, align: "center" }, [
-          ui.col({ gap: 0, grow: 1, shrink: true }, [
-            ui.text("OpenCode tools", { size: 12, weight: "medium" }),
-            hint("Subagents, questions, MCP and Code Mode"),
-          ]),
-          ui.switch({ checked: codeMode, disabled: busy, onChange: (e) => selectCodeMode(sid, pid, dir, Boolean(e.checked)) }),
-        ]),
-        chat?.resetRequired
-          ? note(`This chat's thread has OpenCode tools ${chat.activeCodeMode ? "on" : "off"}. Reset the chat to apply.`)
-          : hint("Fixed when the chat's Codex thread starts; a change applies after Reset."),
-        ui.row({ gap: 8, align: "center" }, [
-          ui.col({ gap: 0, grow: 1, shrink: true }, [
-            ui.text("Fast", { size: 12, weight: "medium" }),
-            hint("Priority processing; uses your limits faster"),
-          ]),
-          ui.switch({
-            checked: fast,
-            disabled: busy,
-            onChange: (e) => selectFast(sid, pid, dir, Boolean(e.checked), { mode, codeMode, fast }),
-          }),
-        ]),
+        chat?.resetRequired ? note(`This chat's thread has OpenCode tools ${chat.activeCodeMode ? "on" : "off"}. Reset the chat to apply.`) : null,
+        switchRow("Fast", "Priority processing; uses your limits faster", fast, busy, (v) => selectFast(sid, pid, dir, v, { mode, codeMode, fast })),
         hint("Reasoning effort is the model variant (low to ultra) in the model picker."),
       ]),
 
@@ -842,32 +941,30 @@ export default plugin.defineWindow((ctx) => {
       renderSandbox(pid, dir),
 
       // Actions
-      ui.col({ gap: 6 }, [
-        ui.button({ text: "Reset chat", icon: "reset", size: "small", variant: "neutral", w: "full", loading: pop.saving === "reset", onPress: () => resetChat(sid, pid, dir) }),
-        ui.row({ gap: 6 }, [
-          ui.button({
-            text: "Add profile",
-            icon: "plus",
-            size: "small",
-            variant: "neutral",
-            grow: 1,
-            onPress: () => {
-              Popover.Close()
-              openAddProfile()
-            },
-          }),
-          ui.button({
-            text: "Manage",
-            icon: "sliders",
-            size: "small",
-            variant: "neutral",
-            grow: 1,
-            onPress: () => {
-              Popover.Close()
-              openManage()
-            },
-          }),
-        ]),
+      actions([
+        ui.button({ text: "Reset chat", icon: "reset", size: "small", variant: "neutral", grow: 1, loading: pop.saving === "reset", onPress: () => resetChat(sid, pid, dir) }),
+        ui.button({
+          text: "Add profile",
+          icon: "plus",
+          size: "small",
+          variant: "neutral",
+          grow: 1,
+          onPress: () => {
+            Popover.Close()
+            openAddProfile()
+          },
+        }),
+        ui.button({
+          text: "Manage",
+          icon: "sliders",
+          size: "small",
+          variant: "neutral",
+          grow: 1,
+          onPress: () => {
+            Popover.Close()
+            openManage()
+          },
+        }),
       ]),
     ])
   }
@@ -925,7 +1022,41 @@ export default plugin.defineWindow((ctx) => {
     refreshing: false,
     savingDefaults: false,
     signInOpen: new Set<string>(),
+    usageOpen: new Set<string>(),
     directory: undefined as string | undefined,
+  }
+
+  // A card's "Check usage": the cached figures first, then a live fetch when there are none.
+  async function openProfileUsage(pid: string) {
+    const dir = manage.directory
+    const cached = usages.get(pid) ?? (await loadUsage(pid, dir, false))
+    if (!cached || (!cached.error && !cached.fetchedAt)) await loadUsage(pid, dir, true)
+  }
+
+  function renderUsageToggle(p: Profile): UiNode {
+    const open = manage.usageOpen.has(p.id)
+    return ui.col({ gap: 6 }, [
+      ui.row(
+        {
+          gap: 8,
+          align: "center",
+          cursor: "pointer",
+          role: "button",
+          label: `Check usage for ${p.name}`,
+          hoverGroup: true,
+          onPress: () => {
+            if (open) manage.usageOpen.delete(p.id)
+            else {
+              manage.usageOpen.add(p.id)
+              void openProfileUsage(p.id)
+            }
+            bump()
+          },
+        },
+        [ui.text(`${open ? "▾" : "▸"} Check usage`, { size: 11, weight: 530, color: "text-weaker", hoverGroupColor: "text-weak" })],
+      ),
+      open ? usageCard(p.id, manage.directory) : null,
+    ])
   }
 
   async function refreshManage() {
@@ -948,24 +1079,25 @@ export default plugin.defineWindow((ctx) => {
     Dialog.Open("manage")
   }
 
+  /** Back to the profile manager (opening a dialog closes the other). */
+  const backToManage = () => Dialog.Open("manage")
+
   async function signOut(p: Profile) {
-    if (p.kind === "default") {
-      const ok = await Dialog.ConfirmAsync({
-        title: "Sign out of the default Codex home?",
-        body: "This also signs out the Codex app and CLI that use ~/.codex.",
-        confirmLabel: "Sign out",
-        destructive: true,
-      })
-      if (!ok) return
-    }
     try {
       await rpc("logout", { profileId: p.id, ...(p.kind === "default" ? { confirmDefault: true } : {}) }, manage.directory)
       // The cached quota belongs to the account that just signed out.
       usages.delete(p.id)
+      bump()
       await refreshAccount(p.id, manage.directory)
     } catch (err) {
       toastError("Couldn't sign out", err)
     }
+  }
+  // The default home asks first (it also signs out the Codex app and CLI).
+  const requestSignOut = (p: Profile) => {
+    if (p.kind !== "default") return void signOut(p)
+    signoutConfirm.profile = p
+    Dialog.Open("signout-default")
   }
 
   async function saveDefaults(patch: Partial<ChatDefaults>) {
@@ -994,116 +1126,136 @@ export default plugin.defineWindow((ctx) => {
   function renderDefaults(): UiNode {
     const d = defaults
     const saving = manage.savingDefaults
-    return ui.col({ gap: 8 }, [
+    if (!d) return ui.col({ gap: 6 }, [sectionTitle("Settings: defaults for new chats"), plainRow("Loading settings...")])
+    return ui.col({ gap: 6 }, [
       sectionTitle("Settings: defaults for new chats"),
-      d
-        ? ui.col({ gap: 8 }, [
-            ui.row({ gap: 8, align: "center" }, [
-              ui.col({ gap: 0, grow: 1, shrink: true }, [
-                ui.text("OpenCode tools", { size: 12 }),
-                hint("OpenCode's subagents, questions, MCP servers and Code Mode, next to Codex's own tools."),
-              ]),
-              ui.switch({ checked: d.codeMode, disabled: saving, onChange: (e) => void saveDefaults({ codeMode: Boolean(e.checked) }) }),
-            ]),
-            hint("A Codex thread keeps the tools it started with; changing this mid-chat applies after Reset."),
-            ui.col({ gap: 4 }, [
-              ui.text("Mode", { size: 12 }),
-              ui.segmented({
-                items: MODES.map((m) => ({ id: m.id, label: m.label })),
-                value: d.mode,
-                w: "full",
-                onChange: (e) => {
-                  if (e.value) void saveDefaults({ mode: e.value as Mode })
+      switchRow(
+        "OpenCode tools",
+        "OpenCode's subagents, questions, MCP servers and Code Mode, next to Codex's own tools.",
+        d.codeMode,
+        saving,
+        (v) => void saveDefaults({ codeMode: v }),
+      ),
+      hint("A Codex thread keeps the tools it started with; changing this mid-chat applies after Reset."),
+      sectionTitle("Mode"),
+      modeGrid(d.mode, null, saving, (m) => void saveDefaults({ mode: m })),
+      switchRow("Fast", "Priority processing for new chats; uses your limits faster.", d.fast, saving, (v) => void saveDefaults({ fast: v })),
+      switchRow(
+        "Remember my last choice",
+        "Your latest pick in a chat becomes the default for the next new chat.",
+        d.remember,
+        saving,
+        (v) => void saveDefaults({ remember: v }),
+      ),
+      hint("Stored in the plugin's own settings, never in a Codex home."),
+    ])
+  }
+
+  function renderProfileCard(p: Profile, active: string | undefined): UiNode {
+    const dir = manage.directory
+    const account = accounts.get(p.id)
+    const login = logins.get(p.id)
+    const isActive = active === p.id
+    const signedIn = !!account && !account.signInRequired
+    // The card's sign-in closes once the account is signed in.
+    if (signedIn) manage.signInOpen.delete(p.id)
+    const showSignIn = manage.signInOpen.has(p.id) || LOGIN_ACTIVE.has(login?.phase ?? "idle")
+    return ui.col({ key: `p-${p.id}`, gap: 6, px: 12, py: 10, radius: 8, border: isActive ? "border-strong" : "border-weak", borderWidth: 0.5 }, [
+      ui.row({ gap: 10, align: "start", justify: "between", wrap: true }, [
+        ui.col({ gap: 6, grow: 1, shrink: true, minW: 0 }, [
+          ui.row({ gap: 6, align: "center", wrap: true }, [
+            ui.text(p.name, { size: 13, weight: 530, color: "text-strong", noWrap: true, truncate: true, shrink: true }),
+            chip(p.id, true),
+            p.kind === "default" ? chip("Default") : null,
+            chip(account ? (account.signInRequired ? "Signed out" : "Signed in") : "..."),
+            account?.plan ? chip(account.plan) : null,
+          ]),
+          account?.email ? hint(account.email) : null,
+          ui.row({ gap: 6, align: "center", minW: 0 }, [
+            ui.text(p.codexHome, { size: 12, color: "text-weak", noWrap: true, truncate: true, shrink: true, help: p.codexHome }),
+            ui.iconButton({ icon: "folder", size: "small", variant: "ghost-muted", label: `Reveal folder for ${p.name}`, onPress: () => System.Reveal(p.codexHome) }),
+          ]),
+        ]),
+        actions([
+          ui.button({
+            text: isActive ? "In use" : "Use",
+            size: "small",
+            variant: isActive ? "neutral" : "contrast",
+            grow: 1,
+            disabled: isActive || !currentSessionId(),
+            onPress: () => {
+              if (!useProfile(p.id)) Toast.Info("Open a chat to pick a profile")
+            },
+          }),
+          signedIn
+            ? ui.button({ text: "Sign out", size: "small", variant: "neutral", grow: 1, onPress: () => requestSignOut(p) })
+            : ui.button({
+                text: "Sign in",
+                icon: "lock",
+                size: "small",
+                variant: "neutral",
+                grow: 1,
+                onPress: () => {
+                  if (manage.signInOpen.has(p.id)) manage.signInOpen.delete(p.id)
+                  else manage.signInOpen.add(p.id)
+                  bump()
                 },
               }),
-            ]),
-            ui.row({ gap: 8, align: "center" }, [
-              ui.col({ gap: 0, grow: 1, shrink: true }, [ui.text("Fast", { size: 12 }), hint("Priority processing for new chats; uses your limits faster.")]),
-              ui.switch({ checked: d.fast, disabled: saving, onChange: (e) => void saveDefaults({ fast: Boolean(e.checked) }) }),
-            ]),
-            ui.row({ gap: 8, align: "center" }, [
-              ui.col({ gap: 0, grow: 1, shrink: true }, [
-                ui.text("Remember my last choice", { size: 12 }),
-                hint("Your latest pick in a chat becomes the default for the next new chat."),
-              ]),
-              ui.switch({ checked: d.remember, disabled: saving, onChange: (e) => void saveDefaults({ remember: Boolean(e.checked) }) }),
-            ]),
-            hint("Stored in the plugin's own settings, never in a Codex home."),
-          ])
-        : ui.row({ gap: 6, align: "center" }, [ui.loader({ size: 14 }), hint("Loading settings...")]),
+          p.removable ? ui.button({ text: "Remove", icon: "outline-trash", size: "small", variant: "danger", grow: 1, onPress: () => openRemove(p) }) : null,
+        ]),
+      ]),
+      p.kind === "default" ? hint("Shared with the Codex app and CLI. It can't be removed, and the plugin never writes there.") : null,
+      showSignIn ? signInBlock(p.id, dir, false) : null,
+      renderUsageToggle(p),
     ])
   }
 
   ctx.AddDialog({
     id: "manage",
     title: "Manage Codex Profiles",
-    size: "tall",
+    size: "large",
     render: () => {
       void changed.Version()
       const active = Composer.Model()?.providerId
-      const dir = manage.directory
-      const rows = (profiles ?? []).map((p) => {
-        const account = accounts.get(p.id)
-        const login = logins.get(p.id)
-        const isActive = active === p.id
-        const signedIn = !!account && !account.signInRequired
-        if (signedIn) manage.signInOpen.delete(p.id)
-        const showSignIn = manage.signInOpen.has(p.id) || LOGIN_ACTIVE.has(login?.phase ?? "idle")
-        return ui.col({ key: `p-${p.id}`, gap: 6, pad: 10, radius: 8, fill: "surface-1", border: isActive ? "accent" : "border-weak" }, [
-          ui.row({ gap: 6, align: "center", wrap: true }, [
-            ui.text(p.name, { size: 13, weight: "semibold", truncate: true, shrink: true }),
-            ui.badge({ text: p.id, variant: "neutral", mono: true }),
-            p.kind === "default" ? ui.badge({ text: "Default", variant: "subtle" }) : null,
-            ui.badge({ text: account ? (account.signInRequired ? "Signed out" : "Signed in") : "...", variant: account ? (account.signInRequired ? "warning" : "success") : "neutral" }),
-            account?.plan ? ui.badge({ text: account.plan, variant: "subtle" }) : null,
-          ]),
-          account?.email ? ui.text(account.email, { size: 11, color: "text-weak", truncate: true }) : null,
-          ui.row({ gap: 4, align: "center" }, [
-            ui.text(p.codexHome, { size: 11, mono: true, color: "text-weak", truncate: true, shrink: true, grow: 1, help: p.codexHome }),
-            ui.button({ icon: "folder", size: "small", variant: "ghost-muted", help: `Reveal folder for ${p.name}`, onPress: () => System.Reveal(p.codexHome) }),
-          ]),
-          ui.row({ gap: 6, wrap: true }, [
-            ui.button({
-              text: isActive ? "In use" : "Use",
-              size: "small",
-              variant: isActive ? "neutral" : "contrast",
-              disabled: isActive,
-              onPress: () => {
-                if (useProfile(p.id)) Toast.Success(`Using ${p.name}`)
-                else Toast.Info("Open a chat to pick a profile")
-              },
-            }),
-            signedIn
-              ? ui.button({ text: "Sign out", size: "small", variant: "neutral", onPress: () => void signOut(p) })
-              : ui.button({
-                  text: "Sign in",
-                  icon: "lock",
-                  size: "small",
-                  variant: "neutral",
-                  onPress: () => {
-                    if (manage.signInOpen.has(p.id)) manage.signInOpen.delete(p.id)
-                    else manage.signInOpen.add(p.id)
-                    bump()
-                  },
-                }),
-            p.removable
-              ? ui.button({ text: "Remove", icon: "outline-trash", size: "small", variant: "danger", onPress: () => openRemove(p) })
-              : null,
-          ]),
-          p.kind === "default" ? hint("Shared with the Codex app and CLI. It can't be removed, and the plugin never writes there.") : null,
-          showSignIn ? signInBlock(p.id, dir, false) : null,
-        ])
-      })
-      return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "manage-done" }, [
+      return ui.frame({ direction: "col", gap: 12, pad: 16, h: "full", focusReturn: "manage-done" }, [
         ui.dialogHeader({ title: "Manage Codex Profiles", description: "One profile per Codex account, each with its own CODEX_HOME." }),
-        profiles ? null : ui.row({ gap: 6, align: "center" }, [ui.loader({ size: 14 }), hint("Loading profiles...")]),
-        ...rows,
-        ui.divider(),
-        renderDefaults(),
-        ui.row({ gap: 8, justify: "end" }, [
-          ui.button({ text: "Refresh", icon: "refresh", size: "small", variant: "neutral", loading: manage.refreshing, onPress: () => void refreshManage() }),
-          ui.button({ text: "Add profile", icon: "plus", size: "small", variant: "neutral", onPress: () => openAddProfile() }),
-          ui.button({ key: "manage-done", text: "Done", size: "small", variant: "contrast", onPress: () => Dialog.Close() }),
+        ui.col({ gap: 14, grow: 1, shrink: true, minH: 0, scrollY: true }, [
+          ...(profiles ? profiles.map((p) => renderProfileCard(p, active)) : [plainRow("Loading profiles...")]),
+          renderDefaults(),
+        ]),
+        ui.row({ gap: 8, align: "center", justify: "end" }, [
+          ui.button({ text: "Refresh", icon: "refresh", variant: "neutral", loading: manage.refreshing, onPress: () => void refreshManage() }),
+          ui.button({ text: "Add profile", icon: "plus", variant: "neutral", onPress: () => openAddProfile() }),
+          ui.button({ key: "manage-done", text: "Done", variant: "contrast", onPress: () => Dialog.Close() }),
+        ]),
+      ])
+    },
+  })
+
+  // -------------------------------------------------------------------------- sign-out confirmation
+  // The legacy `dialogs.confirm` for the default home; it returns to the profile manager.
+  const signoutConfirm = { profile: undefined as Profile | undefined }
+  const closeSignoutConfirm = (confirmed: boolean) => {
+    const p = signoutConfirm.profile
+    signoutConfirm.profile = undefined
+    backToManage()
+    if (confirmed && p) void signOut(p)
+  }
+
+  ctx.AddDialog({
+    id: "signout-default",
+    title: "Sign out of the default Codex home?",
+    size: "small",
+    onDismiss: () => {
+      if (signoutConfirm.profile) setTimeout(() => closeSignoutConfirm(false), 0)
+    },
+    render: () => {
+      if (!signoutConfirm.profile) return null
+      return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "signout-cancel" }, [
+        ui.dialogHeader({ title: "Sign out of the default Codex home?", description: "This also signs out the Codex app and CLI that use ~/.codex." }),
+        ui.row({ gap: 8, align: "center", justify: "end" }, [
+          ui.button({ key: "signout-cancel", text: "Cancel", variant: "neutral", autofocus: true, onPress: () => closeSignoutConfirm(false) }),
+          ui.button({ text: "Sign out", variant: "danger", onPress: () => closeSignoutConfirm(true) }),
         ]),
       ])
     },
@@ -1135,9 +1287,6 @@ export default plugin.defineWindow((ctx) => {
     )
     Dialog.Open("remove")
   }
-
-  /** Back to the profile manager (opening a dialog closes the other). */
-  const backToManage = () => Dialog.Open("manage")
 
   async function submitRemove() {
     const p = remove.profile
@@ -1174,28 +1323,22 @@ export default plugin.defineWindow((ctx) => {
       const running = remove.running
       return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "remove-cancel" }, [
         ui.dialogHeader({ title: `Remove ${p.name}?`, description: "The profile disappears from OpenCode. Its chats stay." }),
-        ui.row({ gap: 8, align: "center" }, [
-          ui.col({ gap: 0, grow: 1, shrink: true }, [
-            ui.text("Also delete its Codex home", { size: 12 }),
-            ui.text(p.codexHome, { size: 11, mono: true, color: "text-weak", truncate: true, help: p.codexHome }),
-          ]),
-          ui.switch({
-            checked: remove.deleteHome,
-            onChange: (e) => {
-              remove.deleteHome = Boolean(e.checked)
-              bump()
-            },
+        ui.col({ gap: 14 }, [
+          switchRow("Also delete its Codex home", p.codexHome, remove.deleteHome, false, (v) => {
+            remove.deleteHome = v
+            bump()
           }),
+          remove.deleteHome ? note("This deletes the sign-in, history and settings in that folder.") : null,
+          running.length
+            ? ui.text(
+                `Removing it stops ${running.length === 1 ? "the command" : `the ${running.length} commands`} Codex is running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""}.`,
+                { size: 12, color: "status-warning", wrap: true, role: "status" },
+              )
+            : null,
         ]),
-        remove.deleteHome ? note("This deletes the sign-in, history and settings in that folder.") : null,
-        running.length
-          ? note(
-              `Removing it stops ${running.length === 1 ? "the command" : `the ${running.length} commands`} Codex is running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""}.`,
-            )
-          : null,
-        ui.row({ gap: 8, justify: "end" }, [
-          ui.button({ key: "remove-cancel", text: "Cancel", size: "small", variant: "neutral", onPress: () => backToManage() }),
-          ui.button({ text: "Remove", size: "small", variant: "danger", loading: remove.busy, onPress: () => void submitRemove() }),
+        ui.row({ gap: 8, align: "center", justify: "end" }, [
+          ui.button({ key: "remove-cancel", text: "Cancel", variant: "neutral", onPress: () => backToManage() }),
+          ui.button({ text: "Remove", variant: "danger", loading: remove.busy, onPress: () => void submitRemove() }),
         ]),
       ])
     },
@@ -1276,61 +1419,46 @@ export default plugin.defineWindow((ctx) => {
     render: () => {
       void changed.Version()
       void nameEditor.Version()
+      const header = ui.dialogHeader({ title: "Add Codex Profile", description: "A separate Codex account with its own CODEX_HOME." })
       const created = add.created
       if (created) {
         return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "add-done" }, [
-          ui.dialogHeader({ title: "Add Codex Profile", description: "A separate Codex account with its own CODEX_HOME." }),
-          hint(`${created.name} is ready. Sign in to use it:`),
-          signInBlock(created.id, add.directory, false),
-          ui.row({ gap: 8, justify: "end" }, [
-            ui.button({
-              text: "Use in this chat",
-              size: "small",
-              variant: "neutral",
-              onPress: () => {
-                if (useProfile(created.id)) Toast.Success(`Using ${created.name}`)
-                else Toast.Info("Open a chat to pick a profile")
-              },
-            }),
-            ui.button({ key: "add-done", text: "Done", size: "small", variant: "contrast", onPress: () => Dialog.Close() }),
+          header,
+          ui.col({ gap: 14 }, [hint(`${created.name} is ready. Sign in to use it:`), signInBlock(created.id, add.directory, false)]),
+          ui.row({ gap: 8, align: "center", justify: "end" }, [
+            ui.button({ text: "Use in this chat", variant: "neutral", disabled: !currentSessionId(), onPress: () => void useProfile(created.id) }),
+            ui.button({ key: "add-done", text: "Done", variant: "contrast", onPress: () => Dialog.Close() }),
           ]),
         ])
       }
       const s = add.suggestion
       const fresh = freshSuggestion()
+      const mono = (text: string) => ui.text(text, { size: 12, mono: true, color: "text-weak", wrap: true, shrink: true })
       return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "add-name" }, [
-        ui.dialogHeader({ title: "Add Codex Profile", description: "A separate Codex account with its own CODEX_HOME." }),
-        ui.col({ gap: 4 }, [
-          ui.text("Name", { size: 12, weight: "medium" }),
-          ui.field({
-            key: "add-name",
-            editor: nameEditor,
-            placeholder: "e.g. Work (leave empty for Codex 1, 2, ...)",
-            disabled: add.busy,
-            invalid: Boolean(fresh?.error),
-            onSubmit: () => void submitAddProfile(),
-          }),
+        header,
+        ui.col({ gap: 14 }, [
+          ui.col({ gap: 4 }, [
+            fieldLabel("Name"),
+            ui.field({
+              key: "add-name",
+              editor: nameEditor,
+              label: "Name",
+              placeholder: "e.g. Work (leave empty for Codex 1, 2, ...)",
+              disabled: add.busy,
+              onSubmit: () => void submitAddProfile(),
+            }),
+          ]),
+          s
+            ? ui.col({ gap: 6 }, [
+                ui.row({ gap: 4, align: "start" }, [hint("ID"), mono(s.id)]),
+                ui.row({ gap: 4, align: "start" }, [hint("Folder"), mono(s.codexHome)]),
+                s.error ? alert(s.error, "danger") : null,
+              ])
+            : null,
         ]),
-        s
-          ? ui.col({ gap: 2 }, [
-              ui.row({ gap: 6, align: "center" }, [hint("ID"), ui.text(s.id, { size: 11, mono: true, color: "text-weak" })]),
-              ui.row({ gap: 6, align: "center" }, [
-                hint("Folder"),
-                ui.text(s.codexHome, { size: 11, mono: true, color: "text-weak", truncate: true, shrink: true, help: s.codexHome }),
-              ]),
-            ])
-          : null,
-        s?.error ? alert(s.error, "danger") : null,
-        ui.row({ gap: 8, justify: "end" }, [
-          ui.button({ text: "Cancel", size: "small", variant: "neutral", onPress: () => Dialog.Close() }),
-          ui.button({
-            text: "Add",
-            size: "small",
-            variant: "contrast",
-            loading: add.busy,
-            disabled: Boolean(fresh?.error),
-            onPress: () => void submitAddProfile(),
-          }),
+        ui.row({ gap: 8, align: "center", justify: "end" }, [
+          ui.button({ text: "Cancel", variant: "neutral", onPress: () => Dialog.Close() }),
+          ui.button({ text: "Add", variant: "contrast", loading: add.busy, disabled: Boolean(fresh?.error), onPress: () => void submitAddProfile() }),
         ]),
       ])
     },
