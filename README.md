@@ -35,7 +35,7 @@ Add the checkout to `~/.config/opencode/opencode.jsonc` (on Windows, use `file:/
 }
 ```
 
-Run `npm install && npm run build` to build `dist/gui-experimental.cjs` (the GUI, tracked in git so OpenCode loads it without a build) and `dist/cli.mjs` (the CLI).
+Run `npm install && npm run build` to build `dist/gui-experimental.cjs` (the GUI for OpenCode 2.5 and older, tracked in git so OpenCode loads it without a build) and `dist/cli.mjs` (the CLI). The GUI for OpenCode 2.6 and newer is `gui/` (a Psychoscript plugin, `gui/plugin.toml` + `gui/init.ts`) and needs no build.
 
 If `codex` is not on `PATH`, set `codexPath` in the plugin options or in the registry file.
 
@@ -217,7 +217,7 @@ Weekly: 40% used
 
 ```bash
 npm install
-npm run typecheck
+npm run typecheck # src/, and gui/ against the 2.6 GUI SDK (@opencode/plugin-psychoscript/gui-experimental)
 npm test          # bun test, against a fake app-server; no real account needed
 npm run build
 ```
