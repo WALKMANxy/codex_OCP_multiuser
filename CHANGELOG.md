@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- OpenCode Desktop 2.6+ support for the desktop GUI. 2.6 replaced Electron with Rune and no longer loads the `dist/gui-experimental.cjs` bundle (OpenCode logged "legacy Electron .cjs GUI bundle is no longer supported" and the Codex pill and popover were gone). `gui/` is the same pill, popover, dialogs and commands as a Psychoscript plugin (`gui/plugin.toml` + `gui/init.ts`, no build step).
+- Both GUIs ship in one package and the plugin picks the one the running OpenCode loads. OpenCode reads a GUI from a single `./gui-experimental` export, and no target serves both versions, so the package ships the 2.6+ GUI and the server half asks the running OpenCode's own resolver which format it loads. On OpenCode 2.5 and older it points the export at the legacy bundle and, because OpenCode only re-reads that export when its server starts, restarts the background service (`opencode service restart`) once: only within a minute of the service starting, so no session is interrupted, and once per plugin version. Turn the restart off with `"guiAutoRestart": false` (then restart OpenCode yourself once), or the whole switch with `"guiAutoSwitch": false`. A git checkout used as a `file://` plugin switches too.
+
 ## 0.1.9 (2026-12-18)
 
 ### Changed
