@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-19)
 
 ### Added
 - OpenCode Desktop 2.6+ support for the desktop GUI. 2.6 replaced Electron with Rune and no longer loads the `dist/gui-experimental.cjs` bundle (OpenCode logged "legacy Electron .cjs GUI bundle is no longer supported" and the Codex pill and popover were gone). `gui/` is the same pill, popover, dialogs and commands as a Psychoscript plugin (`gui/plugin.toml` + `gui/init.ts`, no build step).
