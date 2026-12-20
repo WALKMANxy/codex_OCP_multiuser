@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- A `subagents` tool, for any model in OpenCode: it lists the subagent sessions the chat started, newest first, with each one's state (running, succeeded, failed, interrupted), agent, description, session ID and when its latest run started and ended (`running_only` to see just the running ones). If another plugin (the Claude or Antigravity one) already registered it, that one is kept.
+
 ### Fixed
 - Messages and background results could be lost when the chat showed a usage limit or another local notice. The next Codex turn now receives the messages it missed, in order. This also works across a restart without repeating accepted messages or answered side questions.
 - Side questions queued just before OpenCode's final-step reminder are now answered.

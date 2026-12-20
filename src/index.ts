@@ -21,6 +21,7 @@ import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 import { isRelayedTool } from "./tool-relay.js"
+import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
 import { UsageTracker } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
 
@@ -243,6 +244,24 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         })
       }
     }))
+    // `subagents`: the chat's subagent sessions and their state, for any model. The Claude and
+    // Antigravity plugins may register the same tool: the first one registered is kept.
+    if (typeof (ctx as any).tool?.transform === "function" && typeof ctx.session?.list === "function") {
+      try {
+        registrations.push(await (ctx as any).tool.transform((editor: any) => {
+          if (editor.get(SUBAGENTS_TOOL_NAME)) return
+          editor.add({
+            name: SUBAGENTS_TOOL_NAME,
+            description: SUBAGENTS_TOOL_DESCRIPTION,
+            input: SUBAGENTS_TOOL_INPUT,
+            execute: async (input: any, context: any) => {
+              const { entries, truncated } = await listSubagents((query) => ctx.session.list(query as any), String(context.sessionID))
+              return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only), truncated) }
+            },
+          })
+        }))
+      } catch {}
+    }
     registrations.push(await ctx.aisdk.hook("sdk", (input) => {
       if (input.package !== PACKAGE_ID && input.model?.package !== PACKAGE_ID) return
       const profile = input.model && available(input.model.providerID)

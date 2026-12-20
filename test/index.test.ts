@@ -20,8 +20,16 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
+    tool: { transform: (fn: any) => register("tool", fn) },
     aisdk: { hook: register },
-    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    session: {
+      hook: register,
+      get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }),
+      list: async (query: any) => ({
+        data: query.parentID === "chat" ? [{ id: "ses_child", title: "Review BMW", agent: "general", time: { created: Date.now() - 5000, busy: Date.now() - 5000 } }] : [],
+        cursor: {},
+      }),
+    },
     rpc: { register: (_: any, methods: any) => register("rpc", methods) },
     event: { async *subscribe() {} },
   }
@@ -38,6 +46,14 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
       update: (_: string, change: (draft: any) => void) => change({ permissions: rules }),
     })
     expect(rules.map((rule) => rule.effect)).toEqual(["allow", "ask", "deny"])
+    // The subagents tool: the calling chat's children; one another plugin registered first is kept.
+    const tools = new Map<string, any>()
+    registrations.get("tool")({ get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) })
+    expect((await tools.get("subagents").execute({}, { sessionID: "chat" })).content).toContain("[running] Review BMW")
+    const theirs = { name: "subagents" }
+    tools.set("subagents", theirs)
+    registrations.get("tool")({ get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) })
+    expect(tools.get("subagents")).toBe(theirs)
 
     const profileId = fixture.profile.id
     const sessionID = "chat"
@@ -94,8 +110,16 @@ test("a finished sign-in never reports over a newer one", async () => {
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
+    tool: { transform: (fn: any) => register("tool", fn) },
     aisdk: { hook: register },
-    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    session: {
+      hook: register,
+      get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }),
+      list: async (query: any) => ({
+        data: query.parentID === "chat" ? [{ id: "ses_child", title: "Review BMW", agent: "general", time: { created: Date.now() - 5000, busy: Date.now() - 5000 } }] : [],
+        cursor: {},
+      }),
+    },
     rpc: {
       register: async (_: any, methods: any) => ({
         ...(await register("rpc", methods)),
@@ -157,8 +181,16 @@ test("signing out drops the account's rate limits and announces the empty snapsh
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
+    tool: { transform: (fn: any) => register("tool", fn) },
     aisdk: { hook: register },
-    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    session: {
+      hook: register,
+      get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }),
+      list: async (query: any) => ({
+        data: query.parentID === "chat" ? [{ id: "ses_child", title: "Review BMW", agent: "general", time: { created: Date.now() - 5000, busy: Date.now() - 5000 } }] : [],
+        cursor: {},
+      }),
+    },
     rpc: {
       register: async (_: any, methods: any) => ({
         ...(await register("rpc", methods)), events: { emit: (name: string, data: unknown) => { events.push({ name, data }) } },
@@ -341,8 +373,16 @@ test("a compaction at a tool step keeps the tool results it summarizes for the w
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
+    tool: { transform: (fn: any) => register("tool", fn) },
     aisdk: { hook: register },
-    session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }) },
+    session: {
+      hook: register,
+      get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }),
+      list: async (query: any) => ({
+        data: query.parentID === "chat" ? [{ id: "ses_child", title: "Review BMW", agent: "general", time: { created: Date.now() - 5000, busy: Date.now() - 5000 } }] : [],
+        cursor: {},
+      }),
+    },
     rpc: { register: (_: any, methods: any) => register("rpc", methods) },
     event: { async *subscribe() {} },
   }
