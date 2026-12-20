@@ -1798,6 +1798,34 @@ describe("side questions (/btw) are answered beside the conversation", () => {
     }
   })
 
+  test("a side question before a trailing max-steps reminder is answered in the continuation", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("before"), { sleep: 500 }, delta("after"), { complete: "completed" }]],
+      handlers: sample("Fine so far."),
+    })
+    const user = (text: string, messageId: string) => ({
+      role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+    })
+    try {
+      const first = drain((await model.doStream(call("start", "u1"))).stream)
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      await first
+      const next = call("/btw all fine?", "inbox-2")
+      next.prompt = [
+        user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "before" }] },
+        user("also this", "inbox-1"), user("/btw all fine?", "inbox-2"),
+        { role: "assistant", content: [{ type: "text", text: "Maximum steps reached. Summarize your work." }] },
+      ]
+      const rest = await drain((await model.doStream(next)).stream)
+      expect(texts(rest)).toContain("/btw all fine?\n\nFine so far.")
+      expect(await methods("thread/sample")).toHaveLength(1)
+      expect(await methods("turn/start")).toHaveLength(1)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("sent with send now during a turn: answered from the live turn in its reply, never steered, never asked twice", async () => {
     const { fixture, bridge, model, methods } = await setup({
       turns: [[delta("working"), { sleep: 400 }, delta(" done"), { complete: "completed" }]],
@@ -2175,6 +2203,70 @@ describe("messages OpenCode delivers together as one new turn", () => {
       expect(stored?.steeredMessageIds).toEqual(["s1", "s2"])
     } finally {
       await restarted.dispose()
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("a clean real reply prunes the stored start and steer IDs from earlier turns", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [
+        [{ sleep: 500 }, { complete: "interrupted" }],
+        [{ complete: "completed" }],
+        [delta("answered"), { complete: "completed" }],
+      ],
+      steers: [[]],
+      handlers: { ...turnsList, "thread/sample": { result: { text: "Side answer" } } },
+    })
+    const store = new ThreadStore({ homeDir: fixture.dir })
+    const starting = Array.from({ length: 70 }, (_, i) => user("input " + i, "u" + i))
+    const steering = [user("steer one", "s1"), user("steer two", "s2")]
+    try {
+      const first = drain((await model.doStream({ ...batch(...starting), prompt: starting })).stream)
+      const second = drain((await model.doStream(batch(...steering))).stream)
+      await Promise.all([first, second])
+      const original = await store.get(fixture.profile.id, "chat")
+      expect(original?.sentMessageIds).toHaveLength(70)
+      expect(original?.steeredMessageIds).toEqual(["s1", "s2"])
+
+      const noReply = user("no reply", "quiet")
+      const side = user("/btw all fine?", "side")
+      const local = await drain((await model.doStream({
+        ...batch(side), prompt: [...starting, ...steering, noReply, side],
+      })).stream)
+      expect(texts(local)).toEqual(["/btw all fine?\n\nSide answer"])
+      const quiet = await store.get(fixture.profile.id, "chat")
+      expect(quiet?.sentMessageIds).toContain("u69")
+      expect(quiet?.steeredMessageIds).toEqual(["s1", "s2"])
+
+      const next = user("go on", "next")
+      const reply = await drain((await model.doStream(batch(next))).stream)
+      expect(texts(reply)).toEqual(["answered"])
+      const stored = await store.get(fixture.profile.id, "chat")
+      expect(stored?.sentMessageIds).toEqual(["next"])
+      expect(stored?.steeredMessageIds).toEqual([])
+      expect(await methods("turn/start")).toHaveLength(3)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("an already delivered steer succeeds without handing over the active reply", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [
+        [{ complete: "interrupted" }],
+        [delta("working"), { sleep: 500 }, delta("finished"), { complete: "completed" }],
+      ],
+    })
+    try {
+      await drain((await model.doStream(batch(user("already received", "u1")))).stream)
+      const reply = drain((await model.doStream(batch(user("work", "u2")))).stream)
+      expect(await bridge.steerSession("chat", "u1", "already received")).toBe(true)
+      expect(texts(await reply)).toEqual(["working", "finished"])
+      expect(await methods("turn/steer")).toHaveLength(0)
+      expect(await methods("turn/start")).toHaveLength(2)
+    } finally {
       await bridge.dispose()
       await fixture.dispose()
     }

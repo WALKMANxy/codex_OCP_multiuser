@@ -352,6 +352,7 @@ interface Run {
   continuationTimer?: ReturnType<typeof setTimeout>
   followUp?: PromptInput
   cleanEnd?: boolean
+  hasRealReply?: boolean
   /**
    * Orders what moves the run between OpenCode requests: a continuation taking over the run (with
    * the input its request delivered) and the turn's end run one at a time, in arrival order.
@@ -544,7 +545,7 @@ const HELD_METHODS = new Set(["turn/started", "turn/completed", "item/started", 
 const MAX_HELD_TEXT = 2_000
 /** Entries kept per chat for each kind of subagent lineage (oldest dropped first). */
 const MAX_LINEAGE = 500
-const RECENT_DELIVERY_IDS = 128
+const RECENT_DELIVERY_IDS = 32
 
 /** A Set that forgets its oldest entries beyond a limit. */
 class BoundedSet<T> extends Set<T> {
@@ -1510,10 +1511,13 @@ export class CodexBridge {
     // replaced it (what is kept after one is newer); otherwise only what follows the model's output.
     const own = run.userMessageId ? users.findLastIndex(({ id }) => id === run.userMessageId) : -1
     const output = own < 0 && users.some(({ summary }) => summary) ? -1
-      : prompt.findLastIndex(isReplyBoundary)
+      : prompt.findLastIndex((message, index) => isReplyBoundary(message) &&
+        (kind === "message" || index < last || message.role === "tool"))
     const steered = this.steeredMessages.get(run.key)
     const sent = this.sentMessages.get(run.key)
-    const lastAssistant = kind === "message" ? -1 : prompt.findLastIndex((message) => message.role === "assistant")
+    // OpenCode's final-step reminder follows the newly delivered user messages.
+    const lastAssistant = kind === "message" ? -1
+      : prompt.findLastIndex((message, index) => index < last && message.role === "assistant")
     return users.flatMap(({ message, index, id, summary }, position) => {
       if (position <= own || summary || !message.content.length) return []
       if ((own < 0 || !id) && index < output) return []
@@ -1564,7 +1568,7 @@ export class CodexBridge {
     if (!sessionId || !ids.length) return
     const cache = kind === "sentMessageIds" ? this.sentMessages : this.steeredMessages
     const previous = run.stored?.[kind]
-    const limit = Math.max(RECENT_DELIVERY_IDS, previous?.length ?? 0, ids.length)
+    const limit = Math.max(RECENT_DELIVERY_IDS, ids.length)
     let accepted = cache.get(run.key)
     if (!accepted) cache.set(run.key, accepted = new BoundedSet<string>(limit))
     accepted.keepAtLeast(limit)
@@ -1576,6 +1580,7 @@ export class CodexBridge {
       newest.delete(id)
       newest.add(id)
     }
+    // Record lastTurnId as soon as turn/start succeeds so our own running turn counts as latest.
     const stored = run.stored = { ...run.stored, lastTurnId: run.turnId, [kind]: [...newest].slice(-limit) }
     // Multiple steers can succeed together. Write their snapshots in order before finalizing.
     const write = () => this.threads.set(run.profile.id, sessionId, stored)
@@ -1933,6 +1938,7 @@ export class CodexBridge {
       // Read the receipts under the session claim so they also cover another process's last turn.
       const pending = this.deliveredBatch(run, options).filter(({ kind }) => kind === "message")
       if (!pending.length) return this.finish(run)
+      // Keep batchStart at the original batch boundary so filtered receipts stay out of handoff history.
       prompt = this.batchPrompt(run, pending)
     } else if (run.userMessageId && run.stored?.lastUserMessageId === run.userMessageId) return this.finish(run)
     const input = [...await this.inputs(run, prompt)]
@@ -2525,6 +2531,8 @@ export class CodexBridge {
     if (!step) return
     try {
       step.controller.enqueue(part)
+      if ((part.type === "tool-call" || ((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta.trim())) &&
+          part.providerMetadata?.[run.profile.id]?.codexLocal !== true) run.hasRealReply = true
     } catch {
       step.cleanupAbort()
       if (run.step === step) run.step = undefined
@@ -2658,6 +2666,10 @@ export class CodexBridge {
         }
         await this.threads.set(run.profile.id, run.sessionId, {
           ...run.stored, lastTurnId,
+          ...(run.cleanEnd && run.hasRealReply ? {
+            sentMessageIds: run.batchIds ?? (run.userMessageId ? [run.userMessageId] : []),
+            steeredMessageIds: [...run.steeredIds],
+          } : {}),
           ...(named ? { named: true } : {}),
           ...(completed ? {
             lastUserMessageId: run.userMessageId,
@@ -2833,9 +2845,13 @@ export class CodexBridge {
     const sent = id ? run.steered.get(id) : undefined
     if (sent) return sent
     const send = async () => {
-      if (!await run.started.promise || run.finishing || run.interrupted || caller?.interrupted || signal?.aborted || !run.handle || !run.turnId) return false
-      if (id && (run.stored?.steeredMessageIds?.includes(id) || run.stored?.sentMessageIds?.includes(id) ||
-          this.steeredMessages.get(run.key)?.has(id) || this.sentMessages.get(run.key)?.has(id))) return false
+      const started = await run.started.promise
+      const delivered = (messageId: string) => run.stored?.steeredMessageIds?.includes(messageId) ||
+        run.stored?.sentMessageIds?.includes(messageId) || this.steeredMessages.get(run.key)?.has(messageId) ||
+        this.sentMessages.get(run.key)?.has(messageId)
+      // A caller with a partly delivered batch must still process its remaining messages.
+      if (id && delivered(id)) return !caller?.batchIds || caller.batchIds.every(delivered)
+      if (!started || run.finishing || run.interrupted || caller?.interrupted || signal?.aborted || !run.handle || !run.turnId) return false
       const { client, threadId } = run.handle
       try {
         await client.request("turn/steer", { threadId, expectedTurnId: run.turnId, input, ...(id ? { clientUserMessageId: id } : {}) })
@@ -2870,7 +2886,7 @@ export class CodexBridge {
     }
     if (!run || run.userMessageId === id || !text.trim()) return Promise.resolve(false)
     return this.steerRun(run, [textInput(text)], id, undefined, signal).then((steered) => {
-      if (steered) this.handOver(run, id)
+      if (steered && run.steeredIds.has(id)) this.handOver(run, id)
       return steered
     })
   }
