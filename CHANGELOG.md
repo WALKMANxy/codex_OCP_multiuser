@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Messages and background results could be lost when the chat showed a usage limit or another local notice. The next Codex turn now receives the messages it missed, in order.
+
 ## 0.2.0 (2026-12-19)
 
 ### Added

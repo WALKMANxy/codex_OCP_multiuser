@@ -10,7 +10,7 @@ import type { UsageSummary } from "./usage.js"
 import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
-  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isWakeText, needsSessionHistory,
+  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
   keptTailFromPrompts, parseSideQuestion, promptHistory, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
@@ -490,6 +490,10 @@ function latestInput(options: LanguageModelV3CallOptions): PromptInput {
   return { messages: user?.content.length ? [user] : [], id: typeof metadataId === "string" ? metadataId : options.headers?.["x-opencode-user-message-id"] }
 }
 
+function isReplyBoundary(message: LanguageModelV3CallOptions["prompt"][number]): boolean {
+  return message.role === "tool" || (message.role === "assistant" && !isLocalAssistant(message))
+}
+
 function steerFallback(error: unknown): boolean {
   if (!(error instanceof AppServerError)) return false
   const detail = typeof error.data === "object" && error.data ? JSON.stringify(error.data) : ""
@@ -647,7 +651,8 @@ export class CodexBridge {
   private readonly continuations = new Map<string, Run>()
   private readonly handles = new Map<string, Handle>()
   private readonly routes = new Map<AppServerClient, Map<string, Run>>()
-  private readonly steeredMessages = new Map<string, Set<string>>()
+  /** IDs accepted by a steer, including after OpenCode delivers the request for them. */
+  private readonly steeredMessages = new Map<string, BoundedSet<string>>()
   /** User messages folded into a checkpoint the plugin made, by chat and summary hash (memory only). */
   private readonly checkpointTails = new Map<string, any[]>()
   /** The thread a checkpoint the plugin made covers, by chat and summary hash (see noteCheckpointCoverage). */
@@ -1174,7 +1179,10 @@ export class CodexBridge {
             if (value.type === "finish") finish = value
             if (value.type === "text-delta" || value.type === "reasoning-delta") {
               const prior = parts.get(value.id)
-              parts.set(value.id, { type: value.type === "text-delta" ? "text" : "reasoning", text: (prior?.text ?? "") + value.delta })
+              parts.set(value.id, {
+                type: value.type === "text-delta" ? "text" : "reasoning",
+                text: (prior?.text ?? "") + value.delta, providerMetadata: value.providerMetadata ?? prior?.providerMetadata,
+              })
             }
           }
         } finally {
@@ -1491,11 +1499,13 @@ export class CodexBridge {
     // replaced it (what is kept after one is newer); otherwise only what follows the model's output.
     const own = run.userMessageId ? users.findLastIndex(({ id }) => id === run.userMessageId) : -1
     const output = own < 0 && users.some(({ summary }) => summary) ? -1
-      : prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+      : prompt.findLastIndex(isReplyBoundary)
     const steered = this.steeredMessages.get(run.key)
+    const sent = this.sentMessages.get(run.key)
     return users.flatMap(({ message, index, id, summary }, position) => {
       if (position <= own || summary || !message.content.length) return []
-      if (id ? run.admitted.has(id) || steered?.has(id) || (own < 0 && index < output) : index < output) return []
+      if ((own < 0 || !id) && index < output) return []
+      if (id && (run.admitted.has(id) || steered?.has(id) || sent?.has(id))) return []
       // Side questions (/btw) never go to Codex as messages: they are answered beside it. Nor does
       // the wake text: it stands for the note about ended commands.
       const text = messageText(message)
@@ -1507,12 +1517,13 @@ export class CodexBridge {
 
   /**
    * The user messages OpenCode delivered for a new turn: those after the model's last output (several
-   * when queued messages are delivered together). An earlier one Codex already got (a steer, a turn
-   * that left no reply) is left out; the latest always counts (a retry of a failed turn).
+   * when queued messages are delivered together). Steered messages stay out, as do earlier messages
+   * from a turn that left no reply. The latest can retry a failed turn.
    */
   private deliveredBatch(run: Run, options: LanguageModelV3CallOptions) {
     const { prompt } = options
-    const output = prompt.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+    const output = prompt.findLastIndex((message) => isReplyBoundary(message) ||
+      (message.role === "user" && !!checkpointSummary(messageText(message))))
     const last = prompt.findLastIndex((message) => message.role === "user")
     const steered = this.steeredMessages.get(run.key)
     const sent = this.sentMessages.get(run.key)
@@ -1520,8 +1531,7 @@ export class CodexBridge {
       if (index <= output || message.role !== "user" || !message.content.length) return []
       const tagged = message.providerOptions?.codexMultiuser?.messageId
       const id = typeof tagged === "string" ? tagged : index === last ? options.headers?.["x-opencode-user-message-id"] : undefined
-      if (checkpointSummary(messageText(message).trim())) return []
-      if (index !== last && id && (steered?.has(id) || sent?.has(id))) return []
+      if (id && (steered?.has(id) || (index !== last && sent?.has(id)))) return []
       return [{ message, id, index }]
     })
   }
@@ -1751,6 +1761,7 @@ export class CodexBridge {
       this.localText(run, stopped)
     }
     const batch = override ? [] : this.deliveredBatch(run, options)
+    if (!override && !batch.length) return this.finish(run)
     // Side questions (/btw): answered beside the conversation, never sent to Codex as messages.
     const asked = batch.filter(({ message }) => parseSideQuestion(messageText(message)) !== null)
     // The wake text isn't the user's either: alone, it starts the turn that carries the note about
@@ -1793,10 +1804,7 @@ export class CodexBridge {
       run.batchStart = { index: batch[0].index, id: batch[0].id }
       run.batchIds = rest.flatMap(({ id: sentId }) => sentId ? [sentId] : [])
     }
-    if (id && this.steeredMessages.get(run.key)?.has(id)) {
-      this.steeredMessages.get(run.key)?.delete(id)
-      return this.finish(run)
-    }
+    if (id && this.steeredMessages.get(run.key)?.has(id)) return this.finish(run)
     while (true) {
       const compaction = this.compacting.get(run.key)
       if (compaction) {
@@ -1814,7 +1822,6 @@ export class CodexBridge {
       }
       if (!active.finishing && await this.steerRun(active, await this.inputs(run, prompt), id, run)) {
         await active.done.promise
-        if (id) this.steeredMessages.get(run.key)?.delete(id)
         return this.finish(run)
       }
       await active.done.promise
@@ -2610,9 +2617,14 @@ export class CodexBridge {
         }
       }
       if (this.active.get(run.key) === run) this.active.delete(run.key)
-      // A note this turn was to carry but never sent goes back; a waiting one wakes the chat now,
-      // unless the turn was stopped (Stop, Reset, deleting the chat): the next turn carries it.
-      if (run.wakeNote && !run.turnId) this.restoreWake(run.wakeNote)
+      // A quota rejection can arrive after turn/start accepted the batch. Keep it pending for retry.
+      if (run.quotaNotice && run.turnId) {
+        const sent = this.sentMessages.get(run.key)
+        for (const id of run.batchIds ?? (run.userMessageId ? [run.userMessageId] : [])) sent?.delete(id)
+      }
+      // A note the turn couldn't carry goes back; a waiting one wakes the chat now, unless the
+      // turn was stopped (Stop, Reset, deleting the chat): the next turn carries it.
+      if (run.wakeNote && (!run.turnId || run.quotaNotice)) this.restoreWake(run.wakeNote)
       if (run.sessionId && !run.interrupted && !run.quotaNotice) this.resumeWake(run.key)
       // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
       // now, then every minute.
@@ -2766,14 +2778,8 @@ export class CodexBridge {
       if (id) {
         run.lastCoveredUserId = id
         let delivered = this.steeredMessages.get(run.key)
-        if (!delivered) this.steeredMessages.set(run.key, delivered = new Set())
-        delivered.add(id)
-        if (delivered.size > 64) delivered.delete(delivered.keys().next().value!)
-        // Codex has it: a later turn's batch never sends it again (the set above is cleared as
-        // OpenCode's request for the message arrives).
-        let sent = this.sentMessages.get(run.key)
-        if (!sent) this.sentMessages.set(run.key, sent = new BoundedSet<string>(64))
-        sent.add(id)
+        if (!delivered) this.steeredMessages.set(run.key, delivered = new BoundedSet<string>(64))
+        for (const sentId of caller?.batchIds ?? [id]) delivered.add(sentId)
       }
       return true
     }

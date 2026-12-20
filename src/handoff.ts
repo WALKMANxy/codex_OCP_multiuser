@@ -25,7 +25,8 @@ function marker(holder: unknown) {
   for (const metadata of [value?.providerOptions, value?.providerMetadata, value?.metadata]) {
     for (const [profileId, attrs] of Object.entries(record(metadata) ?? {})) {
       const meta = record(attrs)
-      if (meta?.codexMultiuser === true) return { profileId, local: meta.codexLocal === true }
+      if (meta?.codexLocal === true) return { profileId, local: true }
+      if (meta?.codexMultiuser === true) return { profileId, local: false }
     }
   }
 }
@@ -34,13 +35,23 @@ function partText(parts: unknown, assistant = false): string {
   if (!Array.isArray(parts)) return ""
   return parts.flatMap((part) => {
     const value = record(part)
-    if (value?.type !== "text" || (assistant && (marker(value)?.local || localStatus(value.text)))) return []
+    if (value?.type !== "text" || (assistant && isLocalPart(value))) return []
     return string(value.text) ?? []
   }).join("\n").trim()
 }
 
-function localStatus(text: unknown) {
-  return text === "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread."
+function isLocalPart(part: unknown) {
+  const meta = marker(part)
+  if (meta) return meta.local
+  // Older thread-lock notices can reach history without provider metadata.
+  return record(part)?.text === "This chat is open in another Codex process. Close it there, or reset the chat to start a new thread."
+}
+
+/** A notice can share a reply with real output, including a tool call. */
+export function isLocalAssistant(message: unknown): boolean {
+  const value = record(message)
+  const parts = value?.content
+  return marker(value)?.local === true || (Array.isArray(parts) && parts.length > 0 && parts.every(isLocalPart))
 }
 
 export function checkpointSummary(text: string): string | undefined {
@@ -69,7 +80,7 @@ export function messageText(message: any): string {
 }
 
 export function checkpointTail(messages: readonly any[]): any[] {
-  const last = messages.findLastIndex((message) => message?.role === "assistant" ||
+  const last = messages.findLastIndex((message) => (message?.role === "assistant" && !isLocalAssistant(message)) || message?.role === "tool" ||
     (message?.role === "user" && !!checkpointSummary(partText(message.content))))
   return messages.slice(last + 1).filter((message) => message?.role === "user")
 }
@@ -83,7 +94,7 @@ export function storedCheckpointTail(stored: readonly unknown[], keepId: string)
   const start = stored.findIndex((entry) => record(entry)?.id === keepId)
   if (start < 0) return []
   const kept = stored.slice(start).map(record).filter((entry) => entry?.type === "user" || entry?.type === "assistant")
-  const last = kept.findLastIndex((entry) => entry?.type === "assistant")
+  const last = kept.findLastIndex((entry) => entry?.type === "assistant" && !isLocalAssistant(entry))
   return kept.slice(last + 1).flatMap((entry) => {
     const id = string(entry?.id)
     const text = string(entry?.text)
@@ -179,6 +190,7 @@ export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
   const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
   return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {
     if (message.role !== "user" && message.role !== "assistant") return []
+    if (message.role === "assistant" && isLocalAssistant(message)) return []
     const text = partText(message.content, message.role === "assistant")
     if (!text) return []
     if (message.role === "user") {
@@ -209,8 +221,9 @@ export function sessionHistory(messages: readonly unknown[], beforeUserId?: stri
       return [{ role: "user", text: userText(text), id }]
     }
     if (message.type === "assistant") {
+      if (isLocalAssistant(message)) return []
       const text = partText(message.content, true)
-      if (!text || marker(message)?.local) return []
+      if (!text) return []
       return [{ role: "assistant", text, id, profileId: string(record(message.model)?.providerID) }]
     }
     if (message.type === "compaction" && message.status === "completed" && typeof message.summary === "string" && message.summary.trim()) {
@@ -316,8 +329,9 @@ export function endsWithOwnToolResults(prompt: LanguageModelV3Prompt, profileId:
     const message = messages[i]
     if (message.role === "tool") continue
     if (message.role !== "assistant") return false
+    if (isLocalAssistant(message)) continue
     const own = marker(message)?.profileId === profileId ||
-      message.content.some((part) => marker(part)?.profileId === profileId)
+      message.content.some((part) => !isLocalPart(part) && marker(part)?.profileId === profileId)
     return own && message.content.some((part) => part.type === "tool-call")
   }
   return false

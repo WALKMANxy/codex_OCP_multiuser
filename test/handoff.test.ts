@@ -237,6 +237,33 @@ test("handoff is bounded plain text; large history keeps the newest exchange and
   expect(sessionHistory([user("different", "Different turn")], "unknown")).toBeUndefined()
 })
 
+test("local notices never cover earlier history or take credit for a mixed reply", () => {
+  const profileId = "codex-default"
+  const local = {
+    type: "text" as const, text: "Quota notice", providerOptions: { [profileId]: { codexLocal: true } },
+  }
+  const other = { type: "text" as const, text: "Foreign reply", providerOptions: { other: { codexMultiuser: true } } }
+  const stored = { threadId: "thread", lastTurnId: "turn", lastUserMessageId: "u1" }
+  const fromPrompt = promptHistory([
+    { role: "user", content: [{ type: "text", text: "Answered" }], providerOptions: { codexMultiuser: { messageId: "u1" } } },
+    { role: "assistant", content: [local, other] },
+    { role: "user", content: [{ type: "text", text: "Waiting" }] },
+    { role: "assistant", content: [local] },
+    { role: "user", content: [{ type: "text", text: "Next" }] },
+  ])
+  const fromSession = sessionHistory([
+    user("u1", "Answered"), { ...assistant("a1", "other", ""), content: [local, other] },
+    user("u2", "Waiting"), { ...assistant("a2", profileId, ""), content: [local] },
+  ])!
+  for (const history of [fromPrompt, fromSession]) {
+    const text = buildHandoff(history, profileId, stored)?.text
+    expect(text).toContain("[Historical assistant]: Foreign reply")
+    expect(text).toContain("[Historical user]: Waiting")
+    expect(text).not.toContain("Quota notice")
+    expect(text).not.toContain("Answered")
+  }
+})
+
 test("side questions (/btw) stay out of a handoff's history, as boundaries only", () => {
   const prompt = call([user("u1", "hello"), user("u2", "/btw are you there?"), assistant("a1", "other", "Yes."), user("u3", "go on")]).prompt
   expect(promptHistory(prompt).filter((entry) => entry.role === "user").map((entry) => entry.text)).toEqual(["hello", ""])

@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { CodexBridge, autoCompactLimit, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
+import { ServerManager } from "../src/server-manager.js"
 import { serverFixture } from "./server-fixture.js"
 
 const notify = (method: string, params: Record<string, unknown> = {}) => ({
@@ -2001,6 +2002,113 @@ describe("messages OpenCode delivers together as one new turn", () => {
   }
   const turnsList = { "thread/turns/list": { result: { data: [{ id: "turn-1", status: "completed", items: [] }], nextCursor: null } } }
 
+  const quotaError = { message: "Quota unavailable", codexErrorInfo: "usageLimitExceeded" }
+  const assistantReply = (parts: LanguageModelV3StreamPart[]) => ({
+    role: "assistant" as const,
+    content: parts.flatMap((part) => part.type === "text-delta"
+      ? [{ type: "text" as const, text: part.delta, providerOptions: part.providerMetadata }] : []),
+  })
+  const inputs = (turns: { params: { input: { text: string }[] } }[]) =>
+    turns.map((message) => message.params.input.map((part) => part.text))
+
+  test("quota notices leave every unanswered message for one turn after recovery", async () => {
+    const { fixture, bridge, model, methods } = await setup({ turns: [
+      [delta("answered"), { complete: "completed" }],
+      [{ complete: "failed", error: quotaError }],
+      [delta("caught up"), { complete: "completed" }],
+    ] })
+    const prompt: LanguageModelV3CallOptions["prompt"] = []
+    const send = async (text: string, id: string) => {
+      prompt.push(user(text, id))
+      const parts = await drain((await model.doStream({ ...batch(user(text, id)), prompt: [...prompt] })).stream)
+      prompt.push(assistantReply(parts))
+      return parts
+    }
+    try {
+      expect(texts(await send("already answered", "u1"))).toEqual(["answered"])
+      for (const [index, text] of ["rejected", "first blocked", "second blocked", "third blocked"].entries()) {
+        expect((await send(text, "quota-" + index)).at(-1)).toMatchObject({ finishReason: { raw: "rate_limited" } })
+      }
+      expect(inputs(await methods("turn/start"))).toEqual([["already answered"], ["rejected"]])
+      bridge.clearQuota(fixture.profile.id)
+      expect(texts(await send("new message", "u2"))).toEqual(["caught up"])
+      expect(inputs(await methods("turn/start"))).toEqual([
+        ["already answered"], ["rejected"], ["rejected", "first blocked", "second blocked", "third blocked", "new message"],
+      ])
+      await send("next", "u3")
+      expect(inputs(await methods("turn/start")).at(-1)).toEqual(["next"])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("background-result messages survive a local notice and a bridge restart", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("answered"), { complete: "completed" }], [{ complete: "failed", error: quotaError }], [{ complete: "completed" }]],
+    })
+    const first = user("already answered", "u1")
+    const waiting = user("still waiting", "u2")
+    const restarted = new CodexBridge(new ServerManager(fixture.serverOptions), {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    try {
+      const answered = assistantReply(await drain((await model.doStream({ ...batch(first), prompt: [first] })).stream))
+      const rejected = assistantReply(await drain((await model.doStream({ ...batch(waiting), prompt: [first, answered, waiting] })).stream))
+      // With the quota guard up, an OpenCode request can contain only a background result as its new input.
+      const background = user('<background-result kind="subagent">First finished</background-result>', "bg1")
+      const blocked = await drain((await model.doStream({ ...batch(background), prompt: [first, answered, waiting, rejected, background] })).stream)
+      expect(blocked.at(-1)).toMatchObject({ finishReason: { raw: "rate_limited" } })
+      await bridge.dispose()
+      const next = [
+        user('<background-result kind="subagent">Second finished</background-result>', "bg2"),
+        user('<background-result kind="subagent">Third finished</background-result>', "bg3"),
+      ]
+      const options = batch(...next)
+      options.prompt = [first, answered, waiting, rejected, background, assistantReply(blocked), ...next]
+      await drain((await restarted.model(fixture.profile, "gpt-test").doStream(options)).stream)
+      expect(inputs(await methods("turn/start"))).toEqual([
+        ["already answered"], ["still waiting"], ["still waiting", background.content[0].text, ...next.map((message) => message.content[0].text)],
+      ])
+    } finally {
+      await restarted.dispose()
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("a local notice leaves unseen messages pending without re-sending a start or a steer", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("partial"), { sleep: 1000 }, { complete: "interrupted" }], [{ complete: "completed" }]],
+      steers: [[]],
+    })
+    const started = user("already started", "u1")
+    const steered = user("already steered", "u2")
+    const unseen = user("unseen", "u3")
+    const next = user("next", "u4")
+    try {
+      const reader = (await model.doStream({ ...batch(started), prompt: [started] })).stream.getReader()
+      let chunk = await reader.read()
+      while (!chunk.done && chunk.value.type !== "text-delta") chunk = await reader.read()
+      expect(chunk.value?.type).toBe("text-delta")
+      const during = drain((await model.doStream({ ...batch(steered), prompt: [started, steered] })).stream)
+      while (!(await reader.read()).done) {}
+      await during
+      const local = {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "A local notice", providerOptions: { [fixture.profile.id]: { codexLocal: true } } }],
+      }
+      const after = await drain((await model.doStream({ ...batch(next), prompt: [started, steered, unseen, local, next] })).stream)
+      expect(after.filter((part) => part.type === "error")).toEqual([])
+      await drain((await model.doStream({ ...batch(steered), prompt: [started, steered, local] })).stream)
+      expect((await methods("turn/steer")).map((message) => message.params.clientUserMessageId)).toEqual(["u2"])
+      expect(inputs(await methods("turn/start"))).toEqual([["already started"], ["unseen", "next"]])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
   test("a /btw after a message: the message goes to Codex, the /btw is answered beside it", async () => {
     const { fixture, bridge, model, methods } = await setup({
       turns: [[{ complete: "completed" }], [delta("working on it"), { sleep: 300 }, { complete: "completed" }]],
@@ -2131,6 +2239,39 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
       await fixture.dispose()
     }
   })
+
+  test("a wake that only gets a quota notice carries its note after recovery", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [{ complete: "failed", error: { message: "Quota unavailable", codexErrorInfo: "usageLimitExceeded" } }],
+      [{ complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      expect(wakes).toHaveLength(1)
+      const wake = user(wakes[0], "w1")
+      const blocked = await drain((await model.doStream(wakeCall(wake))).stream)
+      expect(blocked.at(-1)).toMatchObject({ finishReason: { raw: "rate_limited" } })
+      bridge.clearQuota(fixture.profile.id)
+      const next = wakeCall(wake, user("what happened?", "u2"))
+      next.prompt.splice(-1, 0, {
+        role: "assistant",
+        content: blocked.flatMap((part) => part.type === "text-delta"
+          ? [{ type: "text", text: part.delta, providerOptions: part.providerMetadata }] : []),
+      })
+      await drain((await model.doStream(next)).stream)
+      const turns = await methods("turn/start")
+      expect(turns).toHaveLength(3)
+      expect(turns[2].params.input.map((part: { text: string }) => part.text)).toEqual([
+        turns[1].params.input[0].text, "what happened?",
+      ])
+      expect(turns[1].params.input[0].text).toContain("npm test")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
 
   test("the user's own message first: its turn carries the note, and the late wake ends without a model call", async () => {
     const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
