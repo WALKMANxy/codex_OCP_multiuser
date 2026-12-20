@@ -10,6 +10,9 @@ export interface StoredThread {
   named?: boolean
   lastUserMessageId?: string
   lastCoveredUserMessageId?: string
+  /** Recently accepted input IDs, retained if the chat has no real reply to use as a boundary. */
+  sentMessageIds?: string[]
+  steeredMessageIds?: string[]
   handoffCheckpoint?: string
   /** The OpenCode checkpoint (its compaction message ID) Codex was last asked to compact this thread for. */
   compactionAttemptedFor?: string

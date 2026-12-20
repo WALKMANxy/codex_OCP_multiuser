@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { CodexBridge, autoCompactLimit, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
 import { ServerManager } from "../src/server-manager.js"
+import { ThreadStore } from "../src/thread-store.js"
 import { serverFixture } from "./server-fixture.js"
 
 const notify = (method: string, params: Record<string, unknown> = {}) => ({
@@ -2103,6 +2104,104 @@ describe("messages OpenCode delivers together as one new turn", () => {
       await drain((await model.doStream({ ...batch(steered), prompt: [started, steered, local] })).stream)
       expect((await methods("turn/steer")).map((message) => message.params.clientUserMessageId)).toEqual(["u2"])
       expect(inputs(await methods("turn/start"))).toEqual([["already started"], ["unseen", "next"]])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("a bridge restart does not ask an answered side question again", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[delta("hello"), { complete: "completed" }]],
+      handlers: {
+        ...turnsList,
+        "thread/sample": { result: { text: "Side answer" } },
+        "thread/resume": { result: { thread: { id: "thread-1" }, initialTurnsPage: { data: [{ id: "turn-1", status: "completed" }] } } },
+      },
+    })
+    const restarted = new CodexBridge(new ServerManager(fixture.serverOptions), {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    try {
+      const first = user("start", "u1")
+      const reply = assistantReply(await drain((await model.doStream({ ...batch(first), prompt: [first] })).stream))
+      const side = user("/btw one?", "u2")
+      const sideResult = await drain((await model.doStream({ ...batch(side), prompt: [first, reply, side] })).stream)
+      expect(texts(sideResult)).toEqual(["Side answer"])
+      await bridge.dispose()
+
+      const next = user("go on", "u3")
+      const after = await drain((await restarted.model(fixture.profile, "gpt-test").doStream({
+        ...batch(next), prompt: [first, reply, side, assistantReply(sideResult), next],
+      })).stream)
+      expect(texts(after)).toEqual(["hello"])
+      expect(await methods("thread/sample")).toHaveLength(1)
+      expect(inputs(await methods("turn/start"))).toEqual([["start"], ["go on"]])
+    } finally {
+      await restarted.dispose()
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("a bridge restart skips a large accepted batch and its steered messages", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ sleep: 500 }, { complete: "interrupted" }]],
+      steers: [[]],
+    })
+    const restarted = new CodexBridge(new ServerManager(fixture.serverOptions), {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+    })
+    const starting = Array.from({ length: 145 }, (_, i) => user("input " + i, "u" + i))
+    const steering = [user("steer one", "s1"), user("steer two", "s2")]
+    const notice = {
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "A local notice", providerOptions: { [fixture.profile.id]: { codexLocal: true } } }],
+    }
+    try {
+      const first = drain((await model.doStream({ ...batch(...starting), prompt: starting })).stream)
+      const second = drain((await model.doStream(batch(...steering))).stream)
+      await Promise.all([first, second])
+      expect(inputs(await methods("turn/steer"))).toEqual([["steer one", "steer two"]])
+      const stored = await new ThreadStore({ homeDir: fixture.dir }).get(fixture.profile.id, "chat")
+      await bridge.dispose()
+
+      const next = user("go on", "next")
+      const resumed = restarted.model(fixture.profile, "gpt-test")
+      await drain((await resumed.doStream({ ...batch(next), prompt: [...starting, ...steering, notice, next] })).stream)
+      await drain((await resumed.doStream({ ...batch(steering[1]), prompt: [...steering, notice] })).stream)
+      expect(inputs(await methods("turn/start"))).toEqual([starting.map((message) => message.content[0].text), ["go on"]])
+      expect(stored?.sentMessageIds).toEqual(starting.map((message) => message.providerOptions.codexMultiuser.messageId))
+      expect(stored?.steeredMessageIds).toEqual(["s1", "s2"])
+    } finally {
+      await restarted.dispose()
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }, 20_000)
+
+  test("a quota-rejected turn retries the messages it accepted by steer", async () => {
+    const { fixture, bridge, model, methods } = await setup({
+      turns: [[{ waitInterrupt: true }], [{ complete: "completed" }]],
+      steers: [[{ complete: "failed", error: quotaError }]],
+    })
+    const started = user("started", "u1")
+    const steering = [user("steer one", "s1"), user("steer two", "s2")]
+    try {
+      const first = drain((await model.doStream({ ...batch(started), prompt: [started] })).stream)
+      const second = drain((await model.doStream(batch(...steering))).stream)
+      const [rejected] = await Promise.all([first, second])
+      expect(rejected.at(-1)).toMatchObject({ finishReason: { raw: "rate_limited" } })
+      expect(inputs(await methods("turn/steer"))).toEqual([["steer one", "steer two"]])
+
+      bridge.clearQuota(fixture.profile.id)
+      const next = user("go on", "next")
+      await drain((await model.doStream({
+        ...batch(next), prompt: [started, ...steering, assistantReply(rejected), next],
+      })).stream)
+      expect(inputs(await methods("turn/start"))).toEqual([["started"], ["started", "steer one", "steer two", "go on"]])
+      const stored = await new ThreadStore({ homeDir: fixture.dir }).get(fixture.profile.id, "chat")
+      expect(stored?.steeredMessageIds).toEqual([])
     } finally {
       await bridge.dispose()
       await fixture.dispose()
