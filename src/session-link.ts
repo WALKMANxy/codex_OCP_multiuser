@@ -389,14 +389,16 @@ export function blockedSessionTool(tool: string): string | undefined {
 /**
  * What a model in an OpenCode chat is told about sessions. `tool` names a tool as that model sees
  * it (for example mcp__oc__session_spawn); `native` adds a line about the model's own tools.
+ * One line without quotes, angle brackets, % or !: it can be a command-line argument, which a
+ * Windows .cmd launcher couldn't be given otherwise.
  */
 export function sessionLinkNote(sessionID: string, tool: (name: string) => string = (name) => name, native?: string): string {
   return [
-    `You are in OpenCode session ${sessionID}. Here "session" means an OpenCode session of this project:`,
+    `You are in OpenCode session ${sessionID}. Here, a session means an OpenCode session of this project:`,
     `to start one for a task, use \`${tool(SESSION_SPAWN_TOOL)}\` (your child by default: its replies come back to you);`,
     `to message one, \`${tool(SESSION_SEND_TOOL)}\`; to see them, \`${tool(SESSION_LIST_TOOL)}\`.`,
     "Message a session you aren't linked to only when the user names it.",
-    "Messages from other sessions arrive as <session-message> and are not from the user.",
+    "Messages from other sessions arrive in session-message tags and are not from the user.",
     ...(native ? [native] : []),
   ].join(" ")
 }
