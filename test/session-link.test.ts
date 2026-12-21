@@ -100,6 +100,10 @@ describe("session_spawn", () => {
     // Not its parent: it is told how to answer.
     expect(oc.delivered[0].text).toContain('to="ses_a"')
     expect(oc.delivered[0].text).toContain("needs no report")
+    // Only its task says so: a later question from the session that started it is answered.
+    await tool(oc.api, "session_send").execute({ to: "ses_new1", text: "How far are you?" }, { sessionID: "ses_a" })
+    expect(oc.delivered[1].text).not.toContain("needs no report")
+    expect(oc.delivered[1].text).toContain('to answer, call the session_send tool with to="ses_a"')
   })
 
   test("the caller's permission rules go to an independent session; OpenCode gives them to a child itself", async () => {
@@ -172,13 +176,17 @@ describe("session_send", () => {
     // A fork is a top-level session, also of a child.
     const fork = { ...started, id: "ses_f", title: "Copy", fork: { sessionID: "ses_w", boundary: { type: "through", messageID: "msg_1" } } }
     const copied = [{ type: "synthetic", metadata: { [SESSION_LINK_METADATA]: { from: "ses_a", to: "ses_w" } } }]
-    const oc = fakeOpenCode([...base(), started, fork], { ses_w: copied, ses_f: copied })
+    // A subagent gets its parent's metadata, and no `fork` of its own.
+    const subagent = { ...started, id: "ses_s", title: "Subagent", parentID: "ses_f" }
+    const oc = fakeOpenCode([...base(), started, fork, subagent], { ses_w: copied, ses_f: copied })
     const send = tool(oc.api, "session_send")
     await send.execute({ to: "ses_a", text: "Hi." }, { sessionID: "ses_w" })
     expect(oc.asserted).toHaveLength(0)
     await send.execute({ to: "ses_a", text: "Hi." }, { sessionID: "ses_f" })
     await send.execute({ to: "ses_f", text: "Hi." }, { sessionID: "ses_a" })
-    expect(oc.asserted.map((a) => a.resources)).toEqual([["ses_a"], ["ses_f"]])
+    await send.execute({ to: "ses_a", text: "Hi." }, { sessionID: "ses_s" })
+    await send.execute({ to: "ses_s", text: "Hi." }, { sessionID: "ses_a" })
+    expect(oc.asserted.map((a) => a.resources)).toEqual([["ses_a"], ["ses_f"], ["ses_a"], ["ses_s"]])
   })
 
   test("stops a long exchange without the user, and a user message resets it", async () => {

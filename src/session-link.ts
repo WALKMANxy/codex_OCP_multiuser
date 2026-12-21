@@ -89,9 +89,12 @@ export function sessionState(info: any): string {
   return typeof info?.outcome === "string" ? info.outcome : "idle"
 }
 
-/** The session that started this one with session_spawn. Not for a fork: OpenCode copies the metadata into it. */
+/**
+ * The session that started this top-level one with session_spawn. OpenCode copies metadata into a
+ * fork and into child sessions (subagents): there it says nothing, and a child has its parentID.
+ */
 function spawnedBy(info: any): string | undefined {
-  const id = info?.fork ? undefined : info?.metadata?.[SESSION_LINK_METADATA]?.spawnedBy
+  const id = info?.fork || info?.parentID ? undefined : info?.metadata?.[SESSION_LINK_METADATA]?.spawnedBy
   return typeof id === "string" && id ? id : undefined
 }
 
@@ -135,12 +138,12 @@ const attr = (text: string) => text.replace(/[\r\n]+/g, " ").replace(/"/g, "'").
 /** The body can't close the tag early. */
 const body = (text: string) => text.replace(/<\/session-message\s*>/gi, "</session-message (quoted)>")
 
-/** The message the receiving session's model sees. */
-export function sessionMessageText(from: any, to: any, text: string): string {
+/** The message the receiving session's model sees; `task` for the one that starts a new session. */
+export function sessionMessageText(from: any, to: any, text: string, task = false): string {
   const relation = sessionRelation(to, from)
   const replyHint = to.parentID === from.id
     ? "This session is your parent: your replies reach it on their own. Just answer here; there's no need to call a tool to reply."
-    : relation === "starter"
+    : task
     ? `This session started you as a session of the user's own: answer here, where the user reads it. It needs no report; if you have a question for it, call the ${SESSION_SEND_TOOL} tool with to="${from.id}".`
     : `Your replies don't reach this session on their own: to answer, call the ${SESSION_SEND_TOOL} tool with to="${from.id}". Don't send a message only to acknowledge.`
   return [
@@ -261,10 +264,10 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
     return items(history)
   }
 
-  const deliver = async (from: any, to: any, text: string) => {
+  const deliver = async (from: any, to: any, text: string, task = false) => {
     await api.synthetic({
       sessionID: to.id,
-      text: sessionMessageText(from, to, text),
+      text: sessionMessageText(from, to, text, task),
       description: `Message from ${from.title || from.id}`,
       metadata: { source: "session-link", [SESSION_LINK_METADATA]: { from: from.id, to: to.id } },
     })
@@ -303,7 +306,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
           metadata: { ...(independent ? {} : from.metadata ?? {}), [SESSION_LINK_METADATA]: { spawnedBy: from.id } },
         }))
         if (!created?.id) throw new Error("OpenCode didn't return the new session.")
-        await deliver(from, created, prompt)
+        await deliver(from, created, prompt, true)
         return {
           content: independent
             ? `Started the top-level session "${created.title ?? title}" (${created.id}). It doesn't report back on its own; message it with ${SESSION_SEND_TOOL}.`
