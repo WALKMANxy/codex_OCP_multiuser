@@ -2088,6 +2088,22 @@ export class CodexBridge {
     run.silenceTimer.unref?.()
   }
 
+  /**
+   * The session note after the developer instructions the user configured in Codex, which the
+   * note would otherwise replace. When they can't be read, no note: theirs stay in effect.
+   */
+  private async withConfiguredInstructions(client: AppServerClient, cwd: string, note: string | undefined): Promise<string | undefined> {
+    if (!note) return undefined
+    try {
+      const result = await client.request<{ config?: { developer_instructions?: string | null } }>("config/read", { includeLayers: false, cwd }, { timeoutMs: 5_000 })
+      if (!result?.config) return undefined
+      const configured = result.config.developer_instructions
+      return typeof configured === "string" && configured.trim() ? `${configured}\n\n${note}` : note
+    } catch {
+      return undefined
+    }
+  }
+
   private async resolveThread(run: Run, client: AppServerClient, desired: TurnSettings, codeMode: boolean, options: LanguageModelV3CallOptions): Promise<Handle> {
     const existing = this.handles.get(run.key)
     run.toolNames = run.stored?.toolNames
@@ -2104,7 +2120,7 @@ export class CodexBridge {
     }
     let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }
     if (run.stored) {
-      const note = sessionNote(run.sessionId, run.stored.toolNames)
+      const note = await this.withConfiguredInstructions(client, desired.cwd, sessionNote(run.sessionId, run.stored.toolNames))
       response = await client.request("thread/resume", {
         ...settings, threadId: run.stored.threadId, excludeTurns: true, ...(note ? { developerInstructions: note } : {}),
         initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
@@ -2116,7 +2132,7 @@ export class CodexBridge {
       }
     } else {
       const tools = run.sessionId && codeMode ? snapshotTools(options.tools) : undefined
-      const note = sessionNote(run.sessionId, tools?.names)
+      const note = await this.withConfiguredInstructions(client, desired.cwd, sessionNote(run.sessionId, tools?.names))
       response = await client.request("thread/start", {
         ...settings, ephemeral: !run.sessionId, ...(tools?.spec ? { dynamicTools: [tools.spec] } : {}),
         ...(note ? { developerInstructions: note } : {}),

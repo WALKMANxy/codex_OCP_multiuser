@@ -6,6 +6,7 @@ import {
   blockedSessionTool,
   insertSessionLinkAsk,
   resolveSession,
+  sameProject,
   sessionLinkNote,
   sessionLinkTools,
   sessionMessageText,
@@ -165,6 +166,20 @@ describe("session_send", () => {
     expect(reset.delivered).toHaveLength(1)
   })
 
+  test("another project's session can't be messaged, even by ID", async () => {
+    const oc = fakeOpenCode(base())
+    await expect(tool(oc.api, "session_send").execute({ to: "ses_other", text: "Hi." }, { sessionID: "ses_a" })).rejects.toThrow("another project")
+    expect(oc.asserted).toHaveLength(0)
+    expect(oc.delivered).toHaveLength(0)
+  })
+
+  test("nothing is sent when the caller's history can't be read (the loop guard can't count)", async () => {
+    const oc = fakeOpenCode(base())
+    const failing: SessionLinkApi = { ...oc.api, context: async () => { throw new Error("store down") } }
+    await expect(tool(failing, "session_send").execute({ to: "ses_b", text: "Hi." }, { sessionID: "ses_a" })).rejects.toThrow("couldn't be read")
+    expect(oc.delivered).toHaveLength(0)
+  })
+
   test("ambiguous, unknown and own titles are refused", async () => {
     const oc = fakeOpenCode(base())
     const send = tool(oc.api, "session_send")
@@ -220,10 +235,28 @@ describe("helpers", () => {
     expect(text).toContain("injected")
   })
 
-  test("resolves an ID directly", async () => {
+  test("resolves an ID in the project, and refuses another project's session", async () => {
     const oc = fakeOpenCode(base())
-    expect((await resolveSession(oc.api, "ses_other", { location: { directory: DIR } })).title).toBe("Elsewhere")
+    expect((await resolveSession(oc.api, "ses_x", { location: { directory: DIR } })).title).toBe("Unrelated review")
+    await expect(resolveSession(oc.api, "ses_other", { location: { directory: DIR } })).rejects.toThrow("another project")
     await expect(resolveSession(oc.api, "ses_missing", {})).rejects.toThrow("No session has the ID")
+  })
+
+  test("the project is its ID when both sessions have one", () => {
+    expect(sameProject({ projectID: "p1", location: { directory: "a" } }, { projectID: "p1", location: { directory: "b" } })).toBe(true)
+    expect(sameProject({ projectID: "p1", location: { directory: "a" } }, { projectID: "p2", location: { directory: "a" } })).toBe(false)
+    expect(sameProject({ location: { directory: "a" } }, { location: { directory: "a" } })).toBe(true)
+    expect(sameProject({}, {})).toBe(false)
+  })
+
+  test("by title, a project with more sessions than are read needs the ID", async () => {
+    const sessions = base()
+    const oc = fakeOpenCode(sessions)
+    const paged: SessionLinkApi = { ...oc.api, list: async (query) => ({ ...(await oc.api.list(query)), cursor: { next: "more" } }) }
+    await expect(resolveSession(paged, "Worker C", sessions[0])).rejects.toThrow("Use its ID")
+    expect((await resolveSession(paged, "ses_c", sessions[0])).title).toBe("Worker C")
+    const { content } = await tool(paged, "session_list").execute({}, { sessionID: "ses_a" })
+    expect(content).toContain("there are more")
   })
 
   test("the ask rule goes right after the catch-all allow, once", () => {
@@ -231,6 +264,16 @@ describe("helpers", () => {
     insertSessionLinkAsk(rules)
     insertSessionLinkAsk(rules)
     expect(rules.map((r) => r.action)).toEqual(["*", SESSION_LINK_ACTION, "bash"])
+  })
+
+  test("a rule for one session doesn't stop the ask for the others", () => {
+    const rules: any[] = [{ action: "*", resource: "*", effect: "allow" }, { action: SESSION_LINK_ACTION, resource: "ses_x", effect: "allow" }]
+    insertSessionLinkAsk(rules)
+    expect(rules).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: SESSION_LINK_ACTION, resource: "*", effect: "ask" },
+      { action: SESSION_LINK_ACTION, resource: "ses_x", effect: "allow" },
+    ])
   })
 
   test("OpenCode's own session create and move are refused, other tools run", () => {

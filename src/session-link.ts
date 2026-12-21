@@ -30,7 +30,8 @@ export const SESSION_LINK_METADATA = "sessionLink"
 export const MAX_SESSION_MESSAGES = 20
 
 const LIST_PAGE = 100
-const LIST_PAGES = 5
+/** Title lookups read at most this many pages; beyond that the session must be named by ID. */
+const LIST_PAGES = 20
 
 export type SessionRelation = "parent" | "child" | "sibling" | "started" | "starter" | "wrote-to-you"
 
@@ -147,18 +148,30 @@ function modelRef(value: unknown, fallback: any): any {
   return fallback && typeof fallback === "object" ? fallback : undefined
 }
 
-/** The project's sessions (a few pages at most), newest first. */
-async function projectSessions(api: SessionLinkApi, directory: string | undefined): Promise<any[]> {
+/** True when both sessions belong to the same project (its ID, or else its directory). */
+export function sameProject(a: any, b: any): boolean {
+  if (typeof a?.projectID === "string" && typeof b?.projectID === "string") return a.projectID === b.projectID
+  const da = a?.location?.directory
+  const db = b?.location?.directory
+  return typeof da === "string" && typeof db === "string" && da === db
+}
+
+/** The project's sessions, newest first, up to `pages` pages; `complete` when none were left out. */
+async function projectSessions(api: SessionLinkApi, from: any, pages = LIST_PAGES): Promise<{ sessions: any[]; complete: boolean }> {
+  const directory = from.location?.directory
   const all: any[] = []
   let cursor: unknown
-  for (let page = 0; page < LIST_PAGES; page++) {
+  for (let page = 0; page < pages; page++) {
     const result = await api.list({ ...(directory ? { directory } : {}), limit: LIST_PAGE, order: "desc", ...(cursor ? { cursor } : {}) })
     const rows = items(result)
     all.push(...rows)
     cursor = Array.isArray(result) ? undefined : (result as any)?.cursor?.next
-    if (!cursor || rows.length === 0) break
+    if (!cursor || rows.length === 0) {
+      cursor = undefined
+      break
+    }
   }
-  return all
+  return { sessions: all.filter((s) => s?.id && sameProject(from, s)), complete: !cursor }
 }
 
 /** A session by ID, or by title among the project's sessions (exact, then a unique partial match). */
@@ -168,13 +181,16 @@ export async function resolveSession(api: SessionLinkApi, target: string, from: 
   if (/^ses_[A-Za-z0-9]+$/.test(wanted)) {
     const found = data(await api.get(wanted).catch(() => undefined))
     if (!found?.id) throw new Error(`No session has the ID ${wanted}.`)
+    if (!sameProject(from, found)) throw new Error(`Session ${wanted} belongs to another project: only this project's sessions can be reached.`)
     return found
   }
-  const sessions = await projectSessions(api, from.location?.directory)
+  const { sessions, complete } = await projectSessions(api, from)
   const lower = wanted.toLowerCase()
   const exact = sessions.filter((s) => (s.title ?? "").trim().toLowerCase() === lower)
   if (exact.length === 1) return exact[0]
   const partial = exact.length ? exact : sessions.filter((s) => (s.title ?? "").toLowerCase().includes(lower))
+  // Sessions beyond the pages read might match too: only an ID is certain then.
+  if (!complete) throw new Error(`This project has too many sessions to find "${wanted}" by title. Use its ID (${SESSION_LIST_TOOL} shows the newest).`)
   if (partial.length === 1) return partial[0]
   if (partial.length > 1) {
     throw new Error(`More than one session matches "${wanted}": ${partial.slice(0, 8).map((s) => `"${s.title}" (${s.id})`).join(", ")}. Use the session ID.`)
@@ -208,6 +224,12 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
     return info
   }
   const contextOf = async (sessionID: string) => items(await api.context(sessionID).catch(() => []))
+  /** For sending: the loop guard can't count without the history, so a failed read stops the send. */
+  const strictContextOf = async (sessionID: string) => {
+    const history = await api.context(sessionID).catch(() => undefined)
+    if (history === undefined || history === null) throw new Error("This session's history couldn't be read, so the message wasn't sent. Try again.")
+    return items(history)
+  }
 
   const deliver = async (from: any, to: any, text: string) => {
     await api.synthetic({
@@ -277,7 +299,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
         const from = await self(context.sessionID)
         const to = await resolveSession(api, String(input?.to ?? ""), from)
         if (to.id === from.id) throw new Error("That is this session.")
-        const history = await contextOf(from.id)
+        const history = await strictContextOf(from.id)
         const received = sessionMessagesSinceUser(history)
         if (received >= MAX_SESSION_MESSAGES) {
           return {
@@ -307,13 +329,16 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
       input: { type: "object", properties: {}, additionalProperties: false },
       execute: async (_input, context) => {
         const from = await self(context.sessionID)
-        const [sessions, history] = await Promise.all([projectSessions(api, from.location?.directory), contextOf(from.id)])
+        const [{ sessions, complete }, history] = await Promise.all([projectSessions(api, from, 1), contextOf(from.id)])
         if (sessions.length === 0) return { content: "This project has no sessions." }
         const rows = sessions.map((s) => {
           const relation = s.id === from.id ? "you" : sessionRelation(from, s) ?? (wroteToSession(history, s.id) ? "wrote-to-you" : undefined)
           return `- ${s.title || "(untitled)"} | ${s.id} | ${sessionState(s)}${relation ? ` | ${relation}` : ""}`
         })
-        return { content: [`${sessions.length} session${sessions.length === 1 ? "" : "s"} in this project:`, ...rows].join("\n") }
+        const heading = complete
+          ? `${sessions.length} session${sessions.length === 1 ? "" : "s"} in this project:`
+          : `The newest ${sessions.length} sessions of this project (there are more):`
+        return { content: [heading, ...rows].join("\n") }
       },
     },
   ]
@@ -321,7 +346,8 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
 
 /** Adds `session_link.message -> ask` right after a catch-all allow (the user's own rules still win). */
 export function insertSessionLinkAsk(rules: any[]): void {
-  if (!Array.isArray(rules) || rules.some((rule) => rule?.action === SESSION_LINK_ACTION)) return
+  // A rule for one session (an "always" answer) doesn't cover the others: only a catch-all does.
+  if (!Array.isArray(rules) || rules.some((rule) => rule?.action === SESSION_LINK_ACTION && rule?.resource === "*")) return
   const fallback = rules.findIndex((rule) => rule?.action === "*" && rule?.resource === "*" && rule?.effect === "allow")
   if (fallback >= 0) rules.splice(fallback + 1, 0, { action: SESSION_LINK_ACTION, resource: "*", effect: "ask" })
 }
