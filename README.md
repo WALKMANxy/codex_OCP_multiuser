@@ -111,6 +111,19 @@ When enabled (the default), Codex also gets OpenCode's own tools as Codex dynami
 
 The tool set is fixed per Codex thread at thread start to keep the prompt cache stable. Toggling the switch mid-chat applies after Reset, and the popover says so. In Ask and Plan, relayed tools that can change things ask first under `codex.tool`. Turn it off for a chat, or for new chats in Settings, to send Codex only its own tools.
 
+## Other Sessions of the Project
+
+Every model in OpenCode gets these session tools (shared by the Claude, Codex and Antigravity plugins and registered once). They are regular tools, so they work with OpenCode tools off too:
+
+- `session_spawn` starts a session in the same project. By default it is a child of the chat that started it: it shows under that chat, and its reply comes back to it. Ask for a separate session to get a top-level one in your session list instead; it answers you, not the chat that started it.
+- `session_send` sends a message to another session, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
+- `session_list` lists the project's sessions.
+- `subagents` lists the subagent sessions the chat started, with each one's state.
+
+Only sessions of the same project can be reached (outside git, only those of the same folder), and a fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
+
+In Codex chats, Codex is told its OpenCode session and that its own `spawn_agent` and `send_input` are Codex subagents, not OpenCode sessions (as developer instructions that follow the ones configured in Codex).
+
 ## Fast and reasoning effort
 
 The Fast switch in the popover (off by default) uses Codex's priority tier: about twice as fast, while using your limits faster.
