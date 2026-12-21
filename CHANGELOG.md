@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-21)
 
 ### Added
 - Chats can start and message other OpenCode sessions of the same project, on any model (three tools shared with the Claude and Antigravity plugins, registered once). `session_spawn` starts a session, by default a child of the chat, so it shows under that chat and its reply comes back; asked for a separate session, it starts a top-level one in your session list, which answers you. `session_send` messages another session by ID or title, naming the sender: the chat's parent, children, siblings, the sessions it started and those that wrote to it need no approval, any other session asks you first. `session_list` lists the project's sessions. Only sessions of the same project can be reached (outside git, of the same folder), a fork gets none of the original's links, and a chat that takes in 20 messages from other sessions without you stops sending until you write. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
