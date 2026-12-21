@@ -23,6 +23,7 @@ import {
   availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, storedToolResults, TOOL_NAMESPACE, TOOL_RESULT_LOST, TOOL_TIMEOUT_MS,
   TOOL_UNAVAILABLE, toolFailure, toolResponse, transcriptToolResults,
 } from "./tool-relay.js"
+import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
 import { formatDuration, TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
@@ -114,6 +115,19 @@ function tail(text: string, limit = MAX_WAKE_OUTPUT): string {
 }
 
 /** What Codex is told about commands that ended after their turn: one short note. */
+/**
+ * The chat's OpenCode session and what "session" means there, for a thread that has the session
+ * tools (Codex's own subagent tools are something else).
+ */
+export function sessionNote(sessionID: string | undefined, toolNames: Readonly<Record<string, string>> | undefined): string | undefined {
+  if (!sessionID || !toolNames || !Object.values(toolNames).includes(SESSION_SPAWN_TOOL)) return undefined
+  return sessionLinkNote(sessionID, (name) => `${TOOL_NAMESPACE}.${name}`, CODEX_SESSION_LINK_NOTE)
+}
+
+/** What Codex's own multi-agent tools are, next to OpenCode sessions. */
+export const CODEX_SESSION_LINK_NOTE =
+  "Codex's own spawn_agent, send_input and wait_agent run Codex subagents inside this chat; they don't start or reach OpenCode sessions."
+
 export function wakeNote(finished: readonly FinishedCommand[], more = 0): string {
   const count = finished.length + more
   const lines = finished.map((command) => {
@@ -2090,8 +2104,9 @@ export class CodexBridge {
     }
     let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }
     if (run.stored) {
+      const note = sessionNote(run.sessionId, run.stored.toolNames)
       response = await client.request("thread/resume", {
-        ...settings, threadId: run.stored.threadId, excludeTurns: true,
+        ...settings, threadId: run.stored.threadId, excludeTurns: true, ...(note ? { developerInstructions: note } : {}),
         initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
       })
       if (response.thread?.id !== run.stored.threadId) throw new Error("Codex resumed a different thread ID")
@@ -2101,8 +2116,10 @@ export class CodexBridge {
       }
     } else {
       const tools = run.sessionId && codeMode ? snapshotTools(options.tools) : undefined
+      const note = sessionNote(run.sessionId, tools?.names)
       response = await client.request("thread/start", {
         ...settings, ephemeral: !run.sessionId, ...(tools?.spec ? { dynamicTools: [tools.spec] } : {}),
+        ...(note ? { developerInstructions: note } : {}),
       })
       if (!response.thread?.id) throw new Error("Codex did not return a thread ID")
       if (run.sessionId) {

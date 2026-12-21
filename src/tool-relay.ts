@@ -10,7 +10,7 @@ const NATIVE_TOOLS = new Set([
 ])
 
 /** Relayed tools that only read or ask: they never need a codex.tool grant. */
-const READ_ONLY_RELAYED = new Set(["question", "skill"])
+const READ_ONLY_RELAYED = new Set(["question", "skill", "session_list", "subagents"])
 
 /** In Ask and Plan, relayed tools that can change state or run things need a codex.tool grant. */
 export function relayNeedsGrant(mode: string | undefined, tool: string) {

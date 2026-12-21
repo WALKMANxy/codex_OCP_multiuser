@@ -22,6 +22,7 @@ import { WindowsSandbox } from "./sandbox.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 import { isRelayedTool } from "./tool-relay.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
+import { blockedSessionTool, insertSessionLinkAsk, sessionLinkTools } from "./session-link.js"
 import { UsageTracker } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
 
@@ -242,6 +243,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
           const fallback = rules.findIndex((rule) => rule.action === "*" && rule.resource === "*" && rule.effect === "allow")
           if (fallback >= 0) rules.splice(fallback + 1, 0, { action: "codex.*", resource: "*", effect: "ask" })
         })
+        // Messaging a session the chat isn't linked to asks first (session_send).
+        editor.update(agent.id, (draft) => insertSessionLinkAsk(draft.permissions as any))
       }
     }))
     // `subagents`: the chat's subagent sessions and their state, for any model. The Claude and
@@ -259,6 +262,42 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
               return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only), truncated) }
             },
           })
+        }))
+      } catch {}
+    }
+    // Session linking (session_spawn, session_send, session_list): for any model. The Claude and
+    // Antigravity plugins register the same tools: the first one registered is kept.
+    if (typeof (ctx as any).tool?.transform === "function" && typeof ctx.session?.create === "function" && typeof ctx.session?.synthetic === "function") {
+      try {
+        const linkTools = sessionLinkTools({
+          get: (sessionID) => ctx.session.get({ sessionID } as any),
+          list: (query) => ctx.session.list(query as any),
+          create: (input) => ctx.session.create(input as any),
+          synthetic: (input) => ctx.session.synthetic(input as any),
+          context: (sessionID) => ctx.session.context({ sessionID } as any),
+          assert: (input) => (ctx as any).permission.assert(input),
+        })
+        registrations.push(await (ctx as any).tool.transform((editor: any) => {
+          for (const tool of linkTools) {
+            if (editor.get(tool.name)) continue
+            editor.add({
+              name: tool.name,
+              description: tool.description,
+              input: tool.input,
+              options: tool.options,
+              execute: (input: any, context: any) => tool.execute(input, context),
+            })
+          }
+        }))
+      } catch {}
+    }
+    // OpenCode's own session create and move, refused when called (also from Code Mode): a new
+    // session goes through session_spawn, which links it to the chat.
+    if (typeof (ctx as any).tool?.hook === "function") {
+      try {
+        registrations.push(await (ctx as any).tool.hook("execute.before", (event: any) => {
+          const reason = blockedSessionTool(String(event?.tool ?? ""))
+          if (reason) throw new Error(reason)
         }))
       } catch {}
     }

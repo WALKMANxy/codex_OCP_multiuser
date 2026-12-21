@@ -45,7 +45,9 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
       list: () => [{ id: "build" }],
       update: (_: string, change: (draft: any) => void) => change({ permissions: rules }),
     })
-    expect(rules.map((rule) => rule.effect)).toEqual(["allow", "ask", "deny"])
+    expect(rules.map((rule) => rule.effect)).toEqual(["allow", "ask", "ask", "deny"])
+    // Messaging an unlinked session asks too (session_send).
+    expect(rules.map((rule) => rule.action)).toEqual(["*", "session_link.message", "codex.*", "codex.edit"])
     // The subagents tool: the calling chat's children; one another plugin registered first is kept.
     const tools = new Map<string, any>()
     registrations.get("tool")({ get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) })
