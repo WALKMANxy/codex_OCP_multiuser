@@ -31,7 +31,7 @@ function fakeOpenCode(sessions: any[], contexts: Record<string, any[]> = {}) {
       return { data: found }
     },
     list: async (query) => ({
-      data: sessions.filter((s) => (query.parentID ? s.parentID === query.parentID : s.location?.directory === query.directory)),
+      data: sessions.filter((s) => (query.project ? s.projectID === query.project : s.location?.directory === query.directory)),
     }),
     create: async (input) => {
       const parent = input.parentID ? sessions.find((s) => s.id === input.parentID) : undefined
@@ -193,6 +193,21 @@ describe("session_send", () => {
 })
 
 describe("session_list", () => {
+  test("a cursor with nothing after it isn't more sessions; beyond 100 there are", async () => {
+    const oc = fakeOpenCode(base())
+    const list = (rest: any[]): SessionLinkApi => ({
+      ...oc.api,
+      list: async (query) => query.cursor === "end" ? { data: [], cursor: {} } : query.cursor
+        ? { data: rest, cursor: { next: "end" } }
+        : { ...(await oc.api.list(query)), cursor: { next: "2" } },
+    })
+    const heading = async (api: SessionLinkApi) => (await tool(api, "session_list").execute({}, { sessionID: "ses_a" })).content.split("\n")
+    expect((await heading(list([])))[0]).toBe("5 sessions in this project:")
+    const many = await heading(list(Array.from({ length: 100 }, (_, i) => ({ id: `ses_m${i}`, title: "M", location: { directory: DIR } }))))
+    expect(many[0]).toBe("The newest 100 sessions of this project (there are more):")
+    expect(many).toHaveLength(101)
+  })
+
   test("the project's sessions with their relation to the caller", async () => {
     const oc = fakeOpenCode(base())
     const { content } = await tool(oc.api, "session_list").execute({}, { sessionID: "ses_b" })
@@ -247,12 +262,38 @@ describe("helpers", () => {
     expect(sameProject({ projectID: "p1", location: { directory: "a" } }, { projectID: "p2", location: { directory: "a" } })).toBe(false)
     expect(sameProject({ location: { directory: "a" } }, { location: { directory: "a" } })).toBe(true)
     expect(sameProject({}, {})).toBe(false)
+    expect(sameProject({ projectID: "p1", location: { directory: "a" } }, { location: { directory: "a" } })).toBe(false)
+    expect(sameProject({ location: { directory: "D:\\Work\\App\\" } }, { location: { directory: "d:/work/app" } })).toBe(true)
+    expect(sameProject({ location: { directory: "/work/App" } }, { location: { directory: "/work/app" } })).toBe(false)
+  })
+
+  test("folders outside git share OpenCode's global project: only the same folder counts", async () => {
+    const at = (id: string, directory: string) => ({ id, title: id, projectID: "global", location: { directory } })
+    const oc = fakeOpenCode([at("ses_g1", "/one"), at("ses_g2", "/one"), at("ses_g3", "/two")])
+    const send = tool(oc.api, "session_send")
+    await expect(send.execute({ to: "ses_g3", text: "Hi." }, { sessionID: "ses_g1" })).rejects.toThrow("another project")
+    await send.execute({ to: "ses_g2", text: "Hi." }, { sessionID: "ses_g1" })
+    expect(oc.delivered.map((d) => d.sessionID)).toEqual(["ses_g2"])
+    expect((await tool(oc.api, "session_list").execute({}, { sessionID: "ses_g1" })).content).not.toContain("ses_g3")
+  })
+
+  test("a title finds the project's sessions in its other directories too, as an ID does", async () => {
+    const at = (id: string, directory: string) => ({ id, title: `Title ${id}`, projectID: "p1", location: { directory } })
+    const oc = fakeOpenCode([at("ses_p1", "/repo"), at("ses_p2", "/repo/packages/app")])
+    expect((await resolveSession(oc.api, "Title ses_p2", at("ses_p1", "/repo"))).id).toBe("ses_p2")
   })
 
   test("by title, a project with more sessions than are read needs the ID", async () => {
     const sessions = base()
     const oc = fakeOpenCode(sessions)
-    const paged: SessionLinkApi = { ...oc.api, list: async (query) => ({ ...(await oc.api.list(query)), cursor: { next: "more" } }) }
+    // Later pages hold other sessions, and there are always more.
+    let page = 0
+    const paged: SessionLinkApi = {
+      ...oc.api,
+      list: async (query) => query.cursor
+        ? { data: [{ id: `ses_page${++page}`, title: `Filler ${page}`, location: { directory: DIR } }], cursor: { next: "more" } }
+        : { ...(await oc.api.list(query)), cursor: { next: "more" } },
+    }
     await expect(resolveSession(paged, "Worker C", sessions[0])).rejects.toThrow("Use its ID")
     expect((await resolveSession(paged, "ses_c", sessions[0])).title).toBe("Worker C")
     const { content } = await tool(paged, "session_list").execute({}, { sessionID: "ses_a" })

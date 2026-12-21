@@ -38,7 +38,7 @@ export type SessionRelation = "parent" | "child" | "sibling" | "started" | "star
 /** What the tools need from OpenCode (each plugin adapts its own context to this). */
 export interface SessionLinkApi {
   get(sessionID: string): Promise<any>
-  list(query: { directory?: string; parentID?: string; limit?: number; order?: "asc" | "desc"; cursor?: unknown }): Promise<any>
+  list(query: { project?: string; directory?: string; parentID?: string; limit?: number; order?: "asc" | "desc"; cursor?: unknown }): Promise<any>
   create(input: Record<string, unknown>): Promise<any>
   synthetic(input: Record<string, unknown>): Promise<any>
   /** The session's stored messages (OpenCode's `session.context`). */
@@ -148,21 +148,40 @@ function modelRef(value: unknown, fallback: any): any {
   return fallback && typeof fallback === "object" ? fallback : undefined
 }
 
-/** True when both sessions belong to the same project (its ID, or else its directory). */
+/** The session's project ID; none for OpenCode's "global" one, which every folder outside git shares. */
+function projectOf(info: any): string | undefined {
+  const id = info?.projectID
+  return typeof id === "string" && id && id !== "global" ? id : undefined
+}
+
+/** A directory for comparing: Windows paths ignore case and slash direction. */
+function directoryKey(info: any): string | undefined {
+  const directory = info?.location?.directory
+  if (typeof directory !== "string" || !directory) return undefined
+  const windows = /^[a-z]:[\\/]/i.test(directory) || directory.startsWith("\\\\")
+  const path = windows ? directory.replace(/\\/g, "/").toLowerCase() : directory
+  return path.replace(/\/+$/, "") || "/"
+}
+
+/** True when both sessions belong to the same project (its ID, or else the same directory). */
 export function sameProject(a: any, b: any): boolean {
-  if (typeof a?.projectID === "string" && typeof b?.projectID === "string") return a.projectID === b.projectID
-  const da = a?.location?.directory
-  const db = b?.location?.directory
-  return typeof da === "string" && typeof db === "string" && da === db
+  const pa = projectOf(a)
+  const pb = projectOf(b)
+  if (pa || pb) return pa === pb
+  const da = directoryKey(a)
+  return da !== undefined && da === directoryKey(b)
 }
 
 /** The project's sessions, newest first, up to `pages` pages; `complete` when none were left out. */
 async function projectSessions(api: SessionLinkApi, from: any, pages = LIST_PAGES): Promise<{ sessions: any[]; complete: boolean }> {
+  const project = projectOf(from)
   const directory = from.location?.directory
+  const scope = project ? { project } : directory ? { directory } : undefined
+  if (!scope) throw new Error("This session's project couldn't be determined.")
   const all: any[] = []
   let cursor: unknown
   for (let page = 0; page < pages; page++) {
-    const result = await api.list({ ...(directory ? { directory } : {}), limit: LIST_PAGE, order: "desc", ...(cursor ? { cursor } : {}) })
+    const result = await api.list({ ...scope, limit: LIST_PAGE, order: "desc", ...(cursor ? { cursor } : {}) })
     const rows = items(result)
     all.push(...rows)
     cursor = Array.isArray(result) ? undefined : (result as any)?.cursor?.next
@@ -187,9 +206,8 @@ export async function resolveSession(api: SessionLinkApi, target: string, from: 
   const { sessions, complete } = await projectSessions(api, from)
   const lower = wanted.toLowerCase()
   const exact = sessions.filter((s) => (s.title ?? "").trim().toLowerCase() === lower)
-  if (exact.length === 1) return exact[0]
   const partial = exact.length ? exact : sessions.filter((s) => (s.title ?? "").toLowerCase().includes(lower))
-  // Sessions beyond the pages read might match too: only an ID is certain then.
+  // Sessions beyond the pages read might have the same title: only an ID is certain then.
   if (!complete) throw new Error(`This project has too many sessions to find "${wanted}" by title. Use its ID (${SESSION_LIST_TOOL} shows the newest).`)
   if (partial.length === 1) return partial[0]
   if (partial.length > 1) {
@@ -329,7 +347,10 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
       input: { type: "object", properties: {}, additionalProperties: false },
       execute: async (_input, context) => {
         const from = await self(context.sessionID)
-        const [{ sessions, complete }, history] = await Promise.all([projectSessions(api, from, 1), contextOf(from.id)])
+        // OpenCode gives a cursor even when nothing follows: the second page tells whether there is more.
+        const [found, history] = await Promise.all([projectSessions(api, from, 2), contextOf(from.id)])
+        const sessions = found.sessions.slice(0, LIST_PAGE)
+        const complete = found.complete && found.sessions.length <= LIST_PAGE
         if (sessions.length === 0) return { content: "This project has no sessions." }
         const rows = sessions.map((s) => {
           const relation = s.id === from.id ? "you" : sessionRelation(from, s) ?? (wroteToSession(history, s.id) ? "wrote-to-you" : undefined)
