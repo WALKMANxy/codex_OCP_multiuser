@@ -83,7 +83,7 @@ describe("session_spawn", () => {
     expect(oc.delivered[0].text).toContain('from="ses_a"')
     // The child's replies reach its parent on their own: it isn't told to call a tool.
     expect(oc.delivered[0].text).toContain("your parent")
-    expect(oc.delivered[0].metadata[SESSION_LINK_METADATA]).toEqual({ from: "ses_a" })
+    expect(oc.delivered[0].metadata[SESSION_LINK_METADATA]).toEqual({ from: "ses_a", to: "ses_new1" })
     expect(result.content).toContain("as your child")
   })
 
@@ -96,8 +96,20 @@ describe("session_spawn", () => {
     expect(oc.created[0].parentID).toBeUndefined()
     expect(oc.created[0].location).toEqual({ directory: DIR })
     expect(oc.created[0].model).toEqual({ providerID: "codex-default", id: "gpt-6.2-sol" })
+    expect(oc.created[0]).not.toHaveProperty("permissions")
     // Not its parent: it is told how to answer.
     expect(oc.delivered[0].text).toContain('to="ses_a"')
+    expect(oc.delivered[0].text).toContain("needs no report")
+  })
+
+  test("the caller's permission rules go to an independent session; OpenCode gives them to a child itself", async () => {
+    const permissions = [{ action: "bash", resource: "*", effect: "deny" }]
+    const oc = fakeOpenCode([{ ...base()[0], permissions }])
+    const spawn = tool(oc.api, "session_spawn")
+    await spawn.execute({ title: "One", prompt: "P", independent: true }, { sessionID: "ses_a" })
+    await spawn.execute({ title: "Two", prompt: "P" }, { sessionID: "ses_a" })
+    expect(oc.created[0].permissions).toEqual(permissions)
+    expect(oc.created[1]).not.toHaveProperty("permissions")
   })
 
   test("refuses a model that isn't provider/model, and a missing prompt", async () => {
@@ -149,10 +161,24 @@ describe("session_send", () => {
 
   test("a session that wrote to the caller can be answered without asking", async () => {
     const oc = fakeOpenCode(base(), {
-      ses_y: [{ type: "synthetic", metadata: { source: "session-link", [SESSION_LINK_METADATA]: { from: "ses_x" } } }],
+      ses_y: [{ type: "synthetic", metadata: { source: "session-link", [SESSION_LINK_METADATA]: { from: "ses_x", to: "ses_y" } } }],
     })
     await tool(oc.api, "session_send").execute({ to: "ses_x", text: "Answer." }, { sessionID: "ses_y" })
     expect(oc.asserted).toHaveLength(0)
+  })
+
+  test("a fork has none of the original's links: neither the copied metadata nor the copied messages count", async () => {
+    const started = { id: "ses_w", title: "Started", location: { directory: DIR }, metadata: { [SESSION_LINK_METADATA]: { spawnedBy: "ses_a" } } }
+    // A fork is a top-level session, also of a child.
+    const fork = { ...started, id: "ses_f", title: "Copy", fork: { sessionID: "ses_w", boundary: { type: "through", messageID: "msg_1" } } }
+    const copied = [{ type: "synthetic", metadata: { [SESSION_LINK_METADATA]: { from: "ses_a", to: "ses_w" } } }]
+    const oc = fakeOpenCode([...base(), started, fork], { ses_w: copied, ses_f: copied })
+    const send = tool(oc.api, "session_send")
+    await send.execute({ to: "ses_a", text: "Hi." }, { sessionID: "ses_w" })
+    expect(oc.asserted).toHaveLength(0)
+    await send.execute({ to: "ses_a", text: "Hi." }, { sessionID: "ses_f" })
+    await send.execute({ to: "ses_f", text: "Hi." }, { sessionID: "ses_a" })
+    expect(oc.asserted.map((a) => a.resources)).toEqual([["ses_a"], ["ses_f"]])
   })
 
   test("stops a long exchange without the user, and a user message resets it", async () => {

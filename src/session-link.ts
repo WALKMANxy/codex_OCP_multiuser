@@ -3,7 +3,8 @@
 // identical copy); the tools are registered once, by whichever plugin loads first.
 //
 // - session_spawn: a new session in the project, by default a child of the caller (OpenCode sends
-//   each of the child's replies back to it). `independent` makes a top-level session instead.
+//   each of the child's replies back to it). The app's session list leaves child sessions out.
+//   `independent` makes a top-level session instead, which it shows.
 // - session_send: a message into another session of the project, as a synthetic message that
 //   names the sender. Parent, children, siblings, sessions the caller started and sessions that
 //   wrote to the caller need no approval; any other session asks the user first (OpenCode's
@@ -88,14 +89,20 @@ export function sessionState(info: any): string {
   return typeof info?.outcome === "string" ? info.outcome : "idle"
 }
 
+/** The session that started this one with session_spawn. Not for a fork: OpenCode copies the metadata into it. */
+function spawnedBy(info: any): string | undefined {
+  const id = info?.fork ? undefined : info?.metadata?.[SESSION_LINK_METADATA]?.spawnedBy
+  return typeof id === "string" && id ? id : undefined
+}
+
 /** How `to` relates to `from`, when they are linked (without looking at messages). */
 export function sessionRelation(from: any, to: any): SessionRelation | undefined {
   if (!from || !to || from.id === to.id) return undefined
   if (from.parentID && to.id === from.parentID) return "parent"
   if (to.parentID === from.id) return "child"
   if (from.parentID && to.parentID === from.parentID) return "sibling"
-  if (to.metadata?.[SESSION_LINK_METADATA]?.spawnedBy === from.id) return "started"
-  if (from.metadata?.[SESSION_LINK_METADATA]?.spawnedBy === to.id) return "starter"
+  if (spawnedBy(to) === from.id) return "started"
+  if (spawnedBy(from) === to.id) return "starter"
   return undefined
 }
 
@@ -116,9 +123,12 @@ export function sessionMessagesSinceUser(context: readonly any[]): number {
   return count
 }
 
-/** True when `senderID` has sent a session message into this context. */
-export function wroteToSession(context: readonly any[], senderID: string): boolean {
-  return context.some((item) => item?.type === "synthetic" && item.metadata?.[SESSION_LINK_METADATA]?.from === senderID)
+/** True when `senderID` sent `sessionID` a session message (one a fork copied was sent to the original). */
+export function wroteToSession(context: readonly any[], senderID: string, sessionID: string): boolean {
+  return context.some((item) => {
+    const link = item?.type === "synthetic" ? item.metadata?.[SESSION_LINK_METADATA] : undefined
+    return link?.from === senderID && link?.to === sessionID
+  })
 }
 
 const attr = (text: string) => text.replace(/[\r\n]+/g, " ").replace(/"/g, "'").replace(/[<>]/g, "").slice(0, 200)
@@ -130,6 +140,8 @@ export function sessionMessageText(from: any, to: any, text: string): string {
   const relation = sessionRelation(to, from)
   const replyHint = to.parentID === from.id
     ? "This session is your parent: your replies reach it on their own. Just answer here; there's no need to call a tool to reply."
+    : relation === "starter"
+    ? `This session started you as a session of the user's own: answer here, where the user reads it. It needs no report; if you have a question for it, call the ${SESSION_SEND_TOOL} tool with to="${from.id}".`
     : `Your replies don't reach this session on their own: to answer, call the ${SESSION_SEND_TOOL} tool with to="${from.id}". Don't send a message only to acknowledge.`
   return [
     `<session-message from="${from.id}" title="${attr(from.title ?? "")}"${relation ? ` relation="${relation}"` : ""}>`,
@@ -217,10 +229,10 @@ export async function resolveSession(api: SessionLinkApi, target: string, from: 
 }
 
 export const SESSION_SPAWN_DESCRIPTION = [
-  "Start a new OpenCode session in this project to work on a task. The user sees it in the project's session list and can open it and talk to it.",
+  "Start a new OpenCode session in this project to work on a task.",
   "Use this whenever the user asks for a new session (\"create a session for this\", \"start a session that handles X\"); it is not the same as a subagent.",
-  "By default it is your child: each of its replies comes back to you, and you can message it with session_send.",
-  "With independent=true it is a top-level session instead: it doesn't report back, and you can still message it with session_send.",
+  "By default it is your child: each of its replies comes back to you and starts a new turn here, so end your turn instead of waiting or checking on it. You can message it with session_send. The app's session list doesn't show child sessions.",
+  "With independent=true it is a top-level session instead, which the list shows: it doesn't report back, and you can still message it with session_send. Only for a user who asks to see the session in the list, to talk to it there, or for one that is independent of this one. \"Create a new session for this\" alone means a child: leave independent out.",
   "It starts working on `prompt` at once. Returns its ID and title.",
 ].join(" ")
 
@@ -254,7 +266,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
       sessionID: to.id,
       text: sessionMessageText(from, to, text),
       description: `Message from ${from.title || from.id}`,
-      metadata: { source: "session-link", [SESSION_LINK_METADATA]: { from: from.id } },
+      metadata: { source: "session-link", [SESSION_LINK_METADATA]: { from: from.id, to: to.id } },
     })
   }
 
@@ -266,11 +278,11 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
       input: {
         type: "object",
         properties: {
-          title: { type: "string", description: "Short title shown in the session list." },
+          title: { type: "string", description: "Short title for the session." },
           prompt: { type: "string", description: "The task: what the new session should do. It starts on it at once." },
           model: { type: "string", description: "Optional model as provider/model (for example codex-default/gpt-6.2-sol). Default: your own model." },
           agent: { type: "string", description: "Optional OpenCode agent (for example build or plan). Default: OpenCode's default agent." },
-          independent: { type: "boolean", description: "A top-level session instead of your child. Default false." },
+          independent: { type: "boolean", description: "Leave out unless the user asked for a session shown in the session list or independent of this one: then true, and its replies don't come back to you." },
         },
         required: ["title", "prompt"],
         additionalProperties: false,
@@ -283,7 +295,8 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
         const model = modelRef(input?.model, from.model)
         const independent = input?.independent === true
         const created = data(await api.create({
-          ...(independent ? { location: from.location } : { parentID: from.id }),
+          // A child inherits the caller's permission rules; a top-level session has to be given them.
+          ...(independent ? { location: from.location, ...(from.permissions ? { permissions: from.permissions } : {}) } : { parentID: from.id }),
           title,
           ...(model ? { model } : {}),
           ...(typeof input?.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
@@ -294,7 +307,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
         return {
           content: independent
             ? `Started the top-level session "${created.title ?? title}" (${created.id}). It doesn't report back on its own; message it with ${SESSION_SEND_TOOL}.`
-            : `Started "${created.title ?? title}" (${created.id}) as your child: each of its replies comes back to you as a result.`,
+            : `Started "${created.title ?? title}" (${created.id}) as your child: its reply comes back to you on its own and starts a new turn here. Don't wait for it or check on it.`,
         }
       },
     },
@@ -324,7 +337,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
             content: `Not sent: this session has taken in ${received} messages from other sessions since the user last wrote. Ask the user before continuing the exchange.`,
           }
         }
-        const linked = sessionRelation(from, to) ?? (wroteToSession(history, to.id) ? "wrote-to-you" : undefined)
+        const linked = sessionRelation(from, to) ?? (wroteToSession(history, to.id, from.id) ? "wrote-to-you" : undefined)
         if (!linked) {
           await api.assert({
             sessionID: from.id,
@@ -353,7 +366,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
         const complete = found.complete && found.sessions.length <= LIST_PAGE
         if (sessions.length === 0) return { content: "This project has no sessions." }
         const rows = sessions.map((s) => {
-          const relation = s.id === from.id ? "you" : sessionRelation(from, s) ?? (wroteToSession(history, s.id) ? "wrote-to-you" : undefined)
+          const relation = s.id === from.id ? "you" : sessionRelation(from, s) ?? (wroteToSession(history, s.id, from.id) ? "wrote-to-you" : undefined)
           return `- ${s.title || "(untitled)"} | ${s.id} | ${sessionState(s)}${relation ? ` | ${relation}` : ""}`
         })
         const heading = complete
