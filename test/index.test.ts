@@ -64,6 +64,7 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     await rpc.setFast({ profileId, sessionID, fast: true })
     expect(await rpc.chatState({ profileId, sessionID })).toEqual({ fast: true, mode: "auto", codeMode: true })
     await expect(rpc.logout({ profileId })).rejects.toThrow("Confirm")
+    expect(await rpc.refreshModels({})).toEqual({ profiles: [{ profileId, name: expect.any(String), updated: true, modelCount: 1 }] })
     const messages = [{ role: "user", id: "message", content: [{ type: "text", text: "Write a short title" }] }]
     const title = { model: { providerID: profileId }, messages }
     registrations.get("title")(title)

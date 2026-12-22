@@ -51,6 +51,7 @@ interface Client {
   compactSession: Call<Session, { ok: boolean }>
   sandboxReadiness: Call<{ profileId: string }, { status: Sandbox }>
   setupSandbox: Call<{ profileId: string; mode: "elevated" | "unelevated" }, { ok: boolean }>
+  refreshModels: Call<Record<string, never>, { readonly profiles: readonly RefreshedModels[] }>
   getUsage: Call<{ profileId: string; force?: boolean }, Usage>
   getActivity: Call<{ profileId: string; sessionID: string }, { readonly items: readonly Activity[] }>
   stopCommand: Call<Session & { id: string }, { ok: boolean }>
@@ -105,6 +106,19 @@ const MODES: ReadonlyArray<{ readonly id: Mode; readonly label: string; readonly
 ]
 const MODE_LABEL = Object.fromEntries(MODES.map((m) => [m.id, m.label])) as Record<Mode, string>
 const LOGIN_ACTIVE: ReadonlySet<LoginPhase> = new Set(["starting", "awaiting_browser", "verifying"])
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when there was no model list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** One line per profile: its model count, or that it gave no list (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Codex profiles configured."
+}
 
 function fmtErr(e: unknown): string {
   if (e instanceof Error) return e.message
@@ -1144,6 +1158,28 @@ export default Plugin.define({
           variant: u.error ? "error" : "default",
           duration: 10_000,
         })
+      },
+    }))
+    ctx.add(Command, (): Command => ({
+      id: "refresh-models",
+      title: "Codex Multiuser: Refresh Models",
+      section: "model",
+      slash: { name: "codex-refresh-models" },
+      run: async () => {
+        const toast = ctx.toast.show({ title: "Refreshing Codex models...", variant: "loading", persistent: true })
+        try {
+          const { profiles: done } = await rpc().refreshModels({}, opts(currentTarget()?.directory))
+          ctx.toast.show({
+            title: done.some((p) => !p.updated) ? "Some Codex models weren't refreshed" : "Codex models refreshed",
+            description: fmtModelsToastBody(done),
+            variant: "default",
+            duration: 10_000,
+          })
+        } catch (err) {
+          toastError("Couldn't refresh the models", err)
+        } finally {
+          toast.dismiss()
+        }
       },
     }))
     ctx.add(Command, (): Command => ({

@@ -2,6 +2,33 @@ import { expect, test } from "bun:test"
 import { ModelCatalog } from "../src/models.js"
 import { serverFixture } from "./server-fixture.js"
 
+test("a forced refresh asks again whatever the list's age; an empty answer keeps the list", async () => {
+  const model = (id: string) => ({ id, model: id, displayName: id, isDefault: false, hidden: false, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] })
+  const fixture = await serverFixture({ models: [] })
+  let answer = [model("gpt-a")]
+  let asked = 0
+  let changes = 0
+  const servers = { acquire: async () => ({ client: { request: async () => (asked++, { data: answer, nextCursor: null }) }, release: () => {} }) }
+  const catalog = new ModelCatalog({ homeDir: fixture.dir }, servers as any, () => { changes++ })
+  const ids = () => catalog.entries(fixture.profile, "g").map((entry) => String(entry.id))
+  try {
+    expect(await catalog.refresh(fixture.profile)).toBe(true)
+    expect(await catalog.refresh(fixture.profile)).toBe(true)
+    expect(asked).toBe(1)
+    expect(await catalog.refresh(fixture.profile, true)).toBe(true)
+    expect([asked, changes]).toEqual([2, 1])
+    answer = [model("gpt-b"), model("gpt-a")]
+    expect(await catalog.refresh(fixture.profile, true)).toBe(true)
+    expect(ids()).toEqual(["gpt-b", "gpt-a"])
+    expect([changes, catalog.count(fixture.profile)]).toEqual([2, 2])
+    answer = []
+    expect(await catalog.refresh(fixture.profile, true)).toBe(false)
+    expect(ids()).toEqual(["gpt-b", "gpt-a"])
+  } finally {
+    await fixture.dispose()
+  }
+})
+
 test("the model catalog exposes supported efforts and Fast, and caches learned limits by profile", async () => {
   const model = {
     id: "sol", model: "gpt-test", displayName: "Sol", isDefault: true, hidden: false,

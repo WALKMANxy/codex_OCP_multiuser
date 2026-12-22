@@ -20,7 +20,18 @@ export function resetText(resetsAt: number | null, now = Date.now()): string {
   if (minutes < 60) return `resets in ${minutes} min`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `resets in ${hours} h ${minutes % 60} min`
-  return `resets ${new Date(resetsAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
+  return `resets ${weekdayClock(new Date(resetsAt * 1000))}`
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+/**
+ * "Sun 01:56" in local time. Built by hand: OpenCode's GUI sandbox answers `toLocaleString`
+ * with an ISO string, so the locale methods can't be used there.
+ */
+export function weekdayClock(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${WEEKDAYS[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 export function usageLines(u: Usage, now = Date.now()): string[] {

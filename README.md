@@ -175,6 +175,7 @@ Deleting an OpenCode chat forgets its thread mapping while leaving the Codex thr
 | `/codex-profiles` | Manage Codex Profiles: use, sign in/out, reveal folder, remove, and Settings (defaults for new chats). |
 | `/codex-reset` | Start a new Codex thread for this chat (applies an OpenCode tools change). |
 | `/codex-usage` | Show the current rate limits. |
+| `/codex-refresh-models` | Ask Codex for every profile's model list now (also Refresh models in Manage). Otherwise it is asked again after 6 hours. |
 | `/codex-compact` | Ask Codex to compact this chat's thread. |
 
 Settings (in Manage) configures defaults for new chats: OpenCode tools (on), mode (Auto), Fast (off), and "Remember my last choice" (off), which makes your latest pick in a chat the default for the next one. Existing chats keep the settings they started with.

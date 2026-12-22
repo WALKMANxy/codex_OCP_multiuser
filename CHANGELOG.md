@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `/codex-refresh-models`, and Refresh models in Manage: asks for every profile's model list now instead of after up to 6 hours. A profile that gives no answer keeps its list.
+
+### Fixed
+- On OpenCode 2.6+, the quota message stayed on screen until dismissed; it now closes after 10 seconds.
+- A profile that isn't signed in says so where its rate limits would be, instead of showing no data without a reason; one signed in with an API key says that rate limits are only for ChatGPT sign-ins.
+- Rate-limit reset times more than a day away could show as an ISO timestamp in UTC.
+
 ## 0.2.2 (2026-12-21)
 
 ### Added

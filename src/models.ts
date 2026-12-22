@@ -25,7 +25,7 @@ interface ModelCache {
 
 interface Entry {
   cache: ModelCache
-  pending?: Promise<void>
+  pending?: Promise<boolean>
   epoch: number
 }
 
@@ -90,22 +90,33 @@ export class ModelCatalog {
     this.changed(profile.id)
   }
 
-  refresh(profile: ProfileInfo): Promise<void> {
+  /** How many models the profile offers now. */
+  count(profile: ProfileInfo): number {
+    return this.models(profile).length
+  }
+
+  /**
+   * Asks Codex for the profile's models when the kept list is older than the cache time, or always
+   * with `force`. False when Codex listed none, or the profile changed meanwhile: the kept list stays.
+   */
+  refresh(profile: ProfileInfo, force = false): Promise<boolean> {
     const entry = this.entry(profile)
     if (entry.pending) return entry.pending
-    if (Date.now() - entry.cache.fetchedAt < CACHE_MS) return Promise.resolve()
+    if (!force && Date.now() - entry.cache.fetchedAt < CACHE_MS) return Promise.resolve(true)
     const epoch = entry.epoch
     const pending = this.fetch(profile).then(async (models) => {
-      if (this.profiles.get(profile.id) !== entry || epoch !== entry.epoch) return
+      if (!models.length || this.profiles.get(profile.id) !== entry || epoch !== entry.epoch) return false
+      const same = JSON.stringify(entry.cache.models) === JSON.stringify(models)
       entry.cache = { ...entry.cache, fetchedAt: Date.now(), models }
-      this.changed(profile.id)
-      const path = await this.cachePath(profile)
-      await withFileLock(path, async () => {
+      if (!same) this.changed(profile.id)
+      // The new list is in use already: failing to keep it on disk only means asking again next start.
+      await this.cachePath(profile).then((path) => withFileLock(path, async () => {
         if (this.profiles.get(profile.id) !== entry || epoch !== entry.epoch) return
         const old = await this.read(path, profile)
         const contexts = { ...old?.contexts, ...entry.cache.contexts }
         await writePrivateJson(path, { ...entry.cache, contexts })
-      })
+      })).catch(() => {})
+      return true
     }).finally(() => {
       if (entry.pending === pending) entry.pending = undefined
     })

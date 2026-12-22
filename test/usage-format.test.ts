@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { resetText, usageLines, windowLabel } from "../src/usage-format.js"
+import { resetText, usageLines, weekdayClock, windowLabel } from "../src/usage-format.js"
 
 const now = Date.UTC(2026, 0, 1, 12, 0, 0)
 const sec = (ms: number) => Math.floor((now + ms) / 1000)
@@ -15,6 +15,18 @@ test("reset text is relative for the next day", () => {
   expect(resetText(sec(-1000), now)).toBe("resets now")
   expect(resetText(sec(25 * 60_000), now)).toBe("resets in 25 min")
   expect(resetText(sec(150 * 60_000), now)).toBe("resets in 2 h 30 min")
+})
+
+test("a reset days away shows the weekday and local time, without the locale methods", () => {
+  const at = new Date(2026, 11, 27, 1, 56, 1)
+  expect(weekdayClock(at)).toBe("Sun 01:56")
+  const original = Date.prototype.toLocaleString
+  Date.prototype.toLocaleString = Date.prototype.toISOString
+  try {
+    expect(resetText(Math.floor(at.getTime() / 1000), at.getTime() - 3 * 86_400_000)).toBe("resets Sun 01:56")
+  } finally {
+    Date.prototype.toLocaleString = original
+  }
 })
 
 test("usage lines list both windows, credits and free resets (shown, never used)", () => {

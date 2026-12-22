@@ -158,6 +158,31 @@ export const CodexMultiuserRpc = Rpc.define({
     },
     resetSession: { input: sessionInput, output: ok },
     compactSession: { input: sessionInput, output: ok },
+    /** Asks every profile's Codex for its models now; `updated` is false when it gave no list. */
+    refreshModels: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          profiles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                profileId: { type: "string" },
+                name: { type: "string" },
+                updated: { type: "boolean" },
+                modelCount: { type: "number" },
+              },
+              required: ["profileId", "name", "updated", "modelCount"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["profiles"],
+        additionalProperties: false,
+      },
+    },
     getUsage: {
       input: { ...profileInput, properties: { ...profileInput.properties, force: bool } },
       output: usage,

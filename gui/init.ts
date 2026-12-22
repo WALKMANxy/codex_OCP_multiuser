@@ -141,9 +141,23 @@ function resetText(resetsAt: number | null, now: number): string {
   if (minutes < 60) return `resets in ${minutes} min`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `resets in ${hours} h ${minutes % 60} min`
-  // A trailing timezone in parentheses, as some locales add, is dropped.
-  const when = new Date(resetsAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })
-  return `resets ${when.replace(/\s*\([^()]*\)\s*$/, "").trim()}`
+  // Built by hand ("Sun 01:56"): OpenCode's GUI sandbox can answer toLocaleString with an ISO string.
+  const when = new Date(resetsAt * 1000)
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `resets ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][when.getDay()]} ${pad(when.getHours())}:${pad(when.getMinutes())}`
+}
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when there was no model list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** One line per profile: its model count, or that it gave no list (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Codex profiles configured."
 }
 
 function usageLines(u: Usage, now: number): string[] {
@@ -1071,6 +1085,26 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  let refreshingModels = false
+  /** Asks every profile for its models now, whatever the age of the kept lists. */
+  async function refreshModels() {
+    if (refreshingModels) return
+    refreshingModels = true
+    bump()
+    const loading = Toast.Show({ title: "Refreshing Codex models...", variant: "loading", persistent: true })
+    try {
+      const { profiles: done } = await rpc<{ profiles: RefreshedModels[] }>("refreshModels", {}, currentDirectory())
+      const failed = done.some((p) => !p.updated)
+      Toast.Show({ title: failed ? "Some Codex models weren't refreshed" : "Codex models refreshed", description: fmtModelsToastBody(done), variant: "default", duration: 10 })
+    } catch (err) {
+      Toast.Show({ title: "Couldn't refresh the models", description: fmtErr(err), variant: "error" })
+    } finally {
+      loading.Dismiss()
+      refreshingModels = false
+      bump()
+    }
+  }
+
   function openManage() {
     manage.directory = currentDirectory()
     manage.signInOpen.clear()
@@ -1225,6 +1259,7 @@ export default plugin.defineWindow((ctx) => {
         ]),
         ui.row({ gap: 8, align: "center", justify: "end" }, [
           ui.button({ text: "Refresh", icon: "refresh", variant: "neutral", loading: manage.refreshing, onPress: () => void refreshManage() }),
+          ui.button({ text: "Refresh models", icon: "refresh", variant: "neutral", loading: refreshingModels, onPress: () => void refreshModels() }),
           ui.button({ text: "Add profile", icon: "plus", variant: "neutral", onPress: () => openAddProfile() }),
           ui.button({ key: "manage-done", text: "Done", variant: "contrast", onPress: () => Dialog.Close() }),
         ]),
@@ -1528,9 +1563,19 @@ export default plugin.defineWindow((ctx) => {
         title: `${profileName(pid)}: rate limits`,
         description: u.error ?? (lines.length ? lines.join("\n") : "No rate-limit data from Codex yet."),
         variant: u.error ? "error" : "default",
-        duration: 10_000,
+        duration: 10,
       })
     },
+  })
+
+  ctx.AddCommand({
+    id: "refresh-models",
+    title: "Codex Multiuser: Refresh Models",
+    description: "Ask Codex for every profile's model list now",
+    keywords: "codex models refresh reload list update new",
+    section: "model",
+    slash: { name: "codex-refresh-models" },
+    run: () => refreshModels(),
   })
 
   ctx.AddCommand({

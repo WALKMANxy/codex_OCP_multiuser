@@ -86,6 +86,17 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     if (!profile || stopping) throw new Error(`Unknown Codex profile: ${id}`)
     return profile
   }
+  /** Why a profile has no rate limits to show, when Codex gave none and no error. */
+  const usageGap = async (profile: ProfileInfo): Promise<string | null> => {
+    const signIn = "Not signed in. Sign in to see the rate limits."
+    // A profile whose Codex folder doesn't exist yet has never signed in; reading its account
+    // would start Codex and create the folder.
+    if (!(await stat(profile.codexHome).then((s) => s.isDirectory(), () => false))) return signIn
+    const status = await auth.status(profile).catch(() => undefined)
+    if (!status) return null
+    if (!status.account) return status.requiresOpenaiAuth ? signIn : null
+    return status.account.type === "apiKey" ? "Rate limits are shown only for ChatGPT sign-ins, not API keys." : null
+  }
   // Rate limits belong to the signed-in account: drop them when it signs out or changes.
   const resetUsage = (profile: ProfileInfo) => {
     if (available(profile.id)?.codexHome !== profile.codexHome || stopping) return
@@ -524,9 +535,20 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         await bridge.compact(profile, sessionID)
         return { ok: true }
       },
+      refreshModels: async () => ({
+        profiles: await Promise.all([...profiles.values()].filter((profile) => available(profile.id)).map(async (profile) => {
+          // A profile whose Codex folder doesn't exist yet has never signed in: asking would create it.
+          const exists = await stat(profile.codexHome).then((s) => s.isDirectory(), () => false)
+          const updated = exists && await catalog.refresh(profile, true).catch(() => false)
+          return { profileId: profile.id, name: profile.name, updated, modelCount: catalog.count(profile) }
+        })),
+      }),
       getUsage: async (input) => {
         const { profileId, force } = input as ProfileInput & { force?: boolean }
-        return usage.get(profileFor(profileId), force === true)
+        const profile = profileFor(profileId)
+        const summary = await usage.get(profile, force === true)
+        if (summary.fetchedAt || summary.error) return summary
+        return { ...summary, error: await usageGap(profile) }
       },
       getActivity: async (input) => {
         const { profileId, sessionID } = input as ProfileInput & { sessionID: string }
