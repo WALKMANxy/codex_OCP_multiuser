@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 (2026-12-22)
 
 ### Added
 - `/codex-refresh-models`, and Refresh models in Manage: asks for every profile's model list now instead of after up to 6 hours. A profile that gives no answer keeps its list.
