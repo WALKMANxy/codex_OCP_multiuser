@@ -33,7 +33,7 @@
   "scripts": {
     "build": "vite build && npm run build:cli",
     "build:cli": "vite build --config vite.cli.config.ts",
-    "prepublishOnly": "npm run typecheck && npm run build",
+    "prepublishOnly": "npm run typecheck && bun test test/gui-manifest.test.ts && npm run build",
     "test": "bun test",
     "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json"
   },

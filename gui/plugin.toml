@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin-psychoscript/gui-experimental/plugin.schema.json
 id = "codex-multiuser"
 name = "Codex Multiuser"
-version = "0.1.9"
+version = "0.2.3"
 contract = "1.22"
 description = "Codex (ChatGPT) profiles in OpenCode: composer pill, Codex controls popover, profile manager and rate limits."
 entry = "init.ts"
