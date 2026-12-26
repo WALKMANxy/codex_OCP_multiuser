@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The popover's Quota & resets card could go blank, or show older figures than the pill, when a refresh failed or answers arrived out of order.
+- OpenCode's plugin consent dialog showed an old version number for the plugin.
+
 ## 0.2.3 (2026-12-22)
 
 ### Added
