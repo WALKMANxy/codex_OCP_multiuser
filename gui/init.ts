@@ -307,13 +307,21 @@ export default plugin.defineWindow((ctx) => {
       () => {},
     )
 
+  // Answers and pushes can arrive out of order: an older snapshot never replaces a newer one.
+  // (An answer without a snapshot, such as an error, always shows.)
+  const setUsage = (pid: string, u: Usage) => {
+    const prev = usages.get(pid)
+    if (prev && u.fetchedAt > 0 && u.fetchedAt < prev.fetchedAt) return
+    usages.set(pid, u)
+  }
+
   const loadUsage = async (pid: string, directory?: string, force = false): Promise<Usage | undefined> => {
     usageLoading.add(pid)
     bump()
     try {
       const u = await rpc<Usage>("getUsage", { profileId: pid, force }, directory)
-      usages.set(pid, u)
-      return u
+      setUsage(pid, u)
+      return usages.get(pid)
     } catch (err) {
       if (force) toastError("Couldn't read the rate limits", err)
       return undefined
@@ -405,7 +413,7 @@ export default plugin.defineWindow((ctx) => {
     switch (name) {
       case "usageChanged": {
         if (data.profileId) {
-          usages.set(data.profileId, data as Usage)
+          setUsage(data.profileId, data as Usage)
           bump()
         }
         break
@@ -471,7 +479,7 @@ export default plugin.defineWindow((ctx) => {
   const card = (children: (UiNode | null)[]) =>
     ui.col({ gap: 8, px: 9, py: 8, radius: 7, fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, children)
   const chip = (text: string, mono = false) =>
-    ui.box({ px: 6, radius: 9, fill: "surface-2", shrink: true }, [ui.text(text, { size: 11, lineHeight: 18, color: "text-weak", mono, noWrap: true, truncate: true })])
+    ui.box({ px: 6, radius: 9, fill: "surface-2" }, [ui.text(text, { size: 11, lineHeight: 18, color: "text-weak", mono, noWrap: true })])
   /** The legacy `.cxm-alert`: a tinted box with text in the tone's color (column form for the sandbox box). */
   const alertBox = (tone: "danger" | "warning", children: (UiNode | null)[]) =>
     ui.col(
