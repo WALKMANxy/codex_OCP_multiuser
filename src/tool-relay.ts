@@ -25,9 +25,9 @@ function description(name: string, value?: string): string {
   const base = value?.trim() || `OpenCode tool: ${name}`
   if (name === "subagent" || name === "task") {
     return `${base}\n\nRuns a real OpenCode subagent (it shows in OpenCode's agent list). Optional model: "<provider>/<modelID>".` +
-      "\n\nIt returns at once and the subagent works in the background. Its result reaches you as a new message, which " +
-      "OpenCode delivers only after your turn has ended: to wait for it, end your turn. Don't wait with sleep or wait_agent " +
-      "(wait_agent doesn't see OpenCode subagents, and waiting in the turn only delays the result)." +
+      "\n\nIt returns at once and the subagent works in the background. Its result reaches you as a new message: in this " +
+      "turn if you are still working, otherwise in a new turn. Carry on with other work or end your turn; don't wait with " +
+      "sleep or wait_agent (wait_agent doesn't see OpenCode subagents)." +
       "\n\nAssistants and accounts the user names (a Claude, Codex or Antigravity profile such as \"claude1\" or \"work\", " +
       "Gemini, Antigravity, ...) are OpenCode providers: delegate work to them only through this tool, with the exact model " +
       "reference. Unless the user gave one, look it up first: in Code Mode, search({ query: \"model search\" }) finds " +

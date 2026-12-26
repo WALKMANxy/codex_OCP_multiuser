@@ -614,12 +614,15 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
             }
           } else if (event.type === "session.inbox.enqueued") {
             const { item } = event.data
-            if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
-                !item.payload.skills?.length && !item.payload.agents?.length) {
+            const payload = item.payload as { text?: unknown; files?: unknown[]; skills?: unknown[]; agents?: unknown[] }
+            // A subagent's result or another session's message (synthetic) too: Codex gets it
+            // mid-turn, as the user's own messages, not only once its whole turn ends.
+            if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" &&
+                !payload.files?.length && !payload.skills?.length && !payload.agents?.length) {
               const { inboxID } = event.data
               const pending = new AbortController()
               steering.set(inboxID, pending)
-              background(bridge.steerSession(sessionID, inboxID, item.payload.text, pending.signal).finally(() => {
+              background(bridge.steerSession(sessionID, inboxID, payload.text, pending.signal).finally(() => {
                 if (steering.get(inboxID) === pending) steering.delete(inboxID)
               }))
             }

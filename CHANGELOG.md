@@ -7,6 +7,7 @@
 - OpenCode's plugin consent dialog showed an old version number for the plugin.
 - On OpenCode 2.6+, Codex could answer twice: a step the plugin ends itself without showing anything (a message sent with Send now, one Codex already had, a side question already answered, Codex finishing just after Send now) made OpenCode ask Codex again for a "visible response". Such a step now ends the turn quietly.
 - On OpenCode 2.6+, the plugin couldn't tell which of a chat's messages Codex already had: OpenCode 2.6 no longer passes a message's details on to the model. A message could be given to Codex again, or left out. Each message's ID now travels in a hidden marker the plugin removes before Codex sees the prompt.
+- On OpenCode 2.6+, a subagent's result, or a message from another session, reached Codex only once its whole turn had ended. It now arrives mid-turn, like a message sent with Send now, and the subagent tool no longer tells Codex to end its turn to get the result.
 
 ## 0.2.3 (2026-12-22)
 

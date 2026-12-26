@@ -570,3 +570,46 @@ describe("a compaction that kept a stretch of recent messages (keepID before the
     expect(messages.map((message: any) => message.id)).toEqual(["c1"])
   })
 })
+
+test("a subagent's result (synthetic) steers into Codex's turn like the user's own messages", async () => {
+  const fixture = await serverFixture({})
+  const register = () => Promise.resolve({ dispose: async () => {} })
+  const event = (id: string, type: string, payload: any) => ({
+    type: "session.inbox.enqueued", location: { directory: fixture.dir },
+    data: { sessionID: "chat", inboxID: id, item: { type, delivery: "steer", payload } },
+  })
+  const context = {
+    location: { directory: fixture.dir },
+    options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+    provider: { transform: register, reload: async () => {} },
+    agent: { transform: register },
+    tool: { transform: register },
+    aisdk: { hook: register },
+    session: { hook: register },
+    rpc: { register },
+    event: {
+      async *subscribe() {
+        yield event("result", "synthetic", { text: "<background-result>RESULT-ALPHA</background-result>" })
+        yield event("typed", "user", { text: "send now" })
+        yield event("attached", "user", { text: "with a file", files: [{}] })
+      },
+    },
+  }
+  const steered: [string, string][] = []
+  const steer = spyOn(CodexBridge.prototype, "steerSession").mockImplementation(async (_sessionID: string, id: string, text: string) => {
+    steered.push([id, text])
+    return true
+  })
+  await mkdir(fixture.profile.codexHome)
+  let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+  try {
+    dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+    const start = Date.now()
+    while (steered.length < 2 && Date.now() - start < 2_000) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(steered).toEqual([["result", "<background-result>RESULT-ALPHA</background-result>"], ["typed", "send now"]])
+  } finally {
+    steer.mockRestore()
+    await dispose?.()
+    await fixture.dispose()
+  }
+})
