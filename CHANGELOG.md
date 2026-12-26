@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 (2026-12-26)
 
 ### Fixed
 - The popover's Quota & resets card could go blank, or show older figures than the pill, when a refresh failed or answers arrived out of order.
