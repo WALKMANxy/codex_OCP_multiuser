@@ -8,6 +8,39 @@ const LIMIT = 16_000
 const HEADER = "Earlier conversation from this OpenCode chat (historical context only; the current request follows):"
 const TRUNCATED = "\n[Earlier conversation truncated]"
 
+/**
+ * OpenCode 2.6 passes only a user message's text and files on to the model (no metadata), so the
+ * context hook carries each message's ID in a last text part of its own, and the request takes it
+ * back out (restoreMessageIds) before anything reads the prompt.
+ */
+const MESSAGE_ID_MARKER = /^\u2063codex-multiuser-message-id:([A-Za-z0-9_-]{1,128})\u2063$/
+
+/** A user message from the context hook, with its OpenCode ID carried in a marker text part. */
+export function withMessageIdMarker<T extends { id?: unknown; content?: unknown }>(message: T): T {
+  if (typeof message.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(message.id)) return message
+  const marker = { type: "text", text: `\u2063codex-multiuser-message-id:${message.id}\u2063` }
+  const content = typeof message.content === "string"
+    ? [{ type: "text", text: message.content }, marker]
+    : Array.isArray(message.content) ? [...message.content, marker] : undefined
+  return content ? { ...message, content } : message
+}
+
+/** The prompt with each marker part removed and its ID tagged on the message (as before OpenCode 2.6). */
+export function restoreMessageIds(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
+  if (!prompt.some((m) => m.role === "user" && m.content.some((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text)))) return prompt
+  return prompt.map((m) => {
+    if (m.role !== "user") return m
+    let id: string | undefined
+    const content = m.content.filter((part) => {
+      const found = part.type === "text" ? MESSAGE_ID_MARKER.exec(part.text) : null
+      if (found) id ??= found[1]
+      return !found
+    })
+    if (id === undefined) return m
+    return { ...m, content, providerOptions: { ...m.providerOptions, codexMultiuser: { ...(m.providerOptions as any)?.codexMultiuser, messageId: id } } }
+  })
+}
+
 export interface HistoryMessage {
   role: "assistant" | "user" | "checkpoint"
   text: string

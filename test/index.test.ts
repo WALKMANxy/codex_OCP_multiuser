@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import { CodexBridge } from "../src/codex-bridge.js"
+import { restoreMessageIds } from "../src/handoff.js"
 import { setupCodex } from "../src/index.js"
 import { serverFixture } from "./server-fixture.js"
 
@@ -79,7 +80,7 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     }
     registrations.get("context")(contextInput)
     // Every user message carries its ID, not just the latest.
-    expect(contextInput.messages.map((message: any) => message.providerMetadata?.codexMultiuser?.messageId)).toEqual(["earlier", undefined, "message"])
+    expect(restoreMessageIds(contextInput.messages).map((message: any) => message.providerOptions?.codexMultiuser?.messageId)).toEqual(["earlier", undefined, "message"])
     const headers = {}
     registrations.get("model.request")({ model: { providerID: profileId, variant: "ultra" }, sessionID, agent: "build", kind: "primary", headers })
     const binding = { model: { package: provid[0].info.package, providerID: profileId, modelID: "gpt-test" } }

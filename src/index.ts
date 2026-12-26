@@ -9,7 +9,7 @@ import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
 import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
 import { redactSecrets } from "./debug-stream.js"
-import { COMPACTION_MARKER, checkpointRecent, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail } from "./handoff.js"
+import { COMPACTION_MARKER, checkpointRecent, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail, withMessageIdMarker } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
@@ -367,10 +367,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       if (user?.id) latestUser.set(input.sessionID, user.id)
       else latestUser.delete(input.sessionID)
       // Every user message carries its ID, so a request's newly delivered messages can be told
-      // apart from ones Codex already has.
-      input.messages = input.messages.map((message) => message.role === "user" && message.id ? {
-        ...message, providerMetadata: { ...message.providerMetadata, codexMultiuser: { messageId: message.id } },
-      } : message)
+      // apart from ones Codex already has. In a marker text part: OpenCode 2.6 passes only a
+      // message's text and files on to the model.
+      input.messages = input.messages.map((message) => message.role === "user" ? withMessageIdMarker(message) : message)
       input.system = []
       input.tools = Object.fromEntries(Object.entries(input.tools ?? {}).filter(([name]) => isRelayedTool(name)))
     }))

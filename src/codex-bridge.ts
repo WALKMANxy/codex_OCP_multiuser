@@ -11,7 +11,7 @@ import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
-  keptTailFromPrompts, parseSideQuestion, promptHistory, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
+  keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -1238,6 +1238,9 @@ export class CodexBridge {
   }
 
   private stream(profile: ProfileInfo, modelId: string, options: LanguageModelV3CallOptions, generate = false) {
+    // The context hook's ID markers, back as tags on their messages before anything reads the prompt.
+    const prompt = restoreMessageIds(options.prompt)
+    if (prompt !== options.prompt) options = { ...options, prompt }
     const kind = options.headers?.["x-opencode-request-kind"]
     const sessionId = !generate && kind !== "generate" ? options.headers?.["x-opencode-session-id"] : undefined
     const key = this.key(profile.id, sessionId || randomUUID())
