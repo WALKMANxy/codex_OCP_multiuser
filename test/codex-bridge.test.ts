@@ -1132,7 +1132,8 @@ describe("a message steered into a running turn is shown in place, and its reque
       expect(await bridge.steerSession("chat", "inbox-2", "second")).toBe(true)
       const middle = await drain((await model.doStream(delivered("inbox-1", "first"))).stream)
       expect(texts(middle)).toEqual([])
-      expect(middle.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
+      // Nothing shown: "tool-calls" without calls, or OpenCode 2.6 would ask Codex again.
+      expect(middle.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "steer" } })
       const rest = await drain((await model.doStream(delivered("inbox-2", "first", "second"))).stream)
       expect(texts(rest)).toEqual(["after"])
       expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
@@ -1157,6 +1158,28 @@ describe("a message steered into a running turn is shown in place, and its reque
       const rest = await drain((await model.doStream(delivered("inbox-1", "also this"))).stream)
       expect(texts(rest)).toEqual(["after"])
       expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a turn that ends during the hand-over with nothing more to say finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 100 }, { complete: "completed" }]] })
+    const ended = Promise.withResolvers<void>()
+    fixture.manager.subscribe({ notification: (_, __, method) => { if (method === "turn/completed") ended.resolve() } })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      await readUntil(reader, (part) => part.type === "text-delta")
+      expect(await bridge.steerSession("chat", "inbox-1", "also this")).toBe(true)
+      const first = await readUntil(reader, () => false)
+      // The step showed text: a normal "stop" (its footer shows).
+      expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
+      await ended.promise
+      await sleep(50)
+      const rest = await drain((await model.doStream(delivered("inbox-1", "also this"))).stream)
+      expect(texts(rest)).toEqual([])
+      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "completed" } })
     } finally {
       await bridge.dispose()
       await fixture.dispose()
@@ -1848,6 +1871,8 @@ describe("side questions (/btw) are answered beside the conversation", () => {
       // OpenCode delivers the message after the turn: shown already, so nothing more.
       const later = await drain((await model.doStream(call("/btw how is it going?", "inbox-btw"))).stream)
       expect(texts(later)).toEqual([])
+      // An empty step: "tool-calls" without calls, or OpenCode 2.6 would ask Codex again.
+      expect(later.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
       expect(await methods("thread/sample")).toHaveLength(1)
       expect(await methods("turn/start")).toHaveLength(1)
     } finally {

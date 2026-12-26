@@ -276,6 +276,12 @@ function commandLabel(command: unknown): string {
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
+
+/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+export function isVisiblePart(part: Part): boolean {
+  return (part.type === "text-delta" && part.delta.trim().length > 0) ||
+    part.type === "tool-input-start" || part.type === "tool-call"
+}
 type Controller = ReadableStreamDefaultController<Part>
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean; contextWindow?: number }
 /** `subagent`: OpenCode gave the chat a parent session (see holdForCommands). */
@@ -378,6 +384,10 @@ interface Run {
   finalized?: boolean
   /** The step ended for a steered message: output waits for OpenCode's next request (see handOver). */
   detached?: boolean
+  /** The next step OpenCode attaches follows a hand-over (see Step.afterSteer). */
+  handedOver?: boolean
+  /** The turn ended without Codex running one (it already had the message, a title, a side answer). */
+  quietFinish?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
   handOverDue?: boolean
   /** The step showed OpenCode tool calls: it ends once its native tools settle (see endToolStep). */
@@ -468,6 +478,10 @@ interface Step {
   options: LanguageModelV3CallOptions
   tools: Set<string>
   cleanupAbort: () => void
+  /** Whether this step showed anything yet: OpenCode 2.6 nudges an empty "stop" step (see quietStop). */
+  shown?: boolean
+  /** The step OpenCode attached after a hand-over (Send now). */
+  afterSteer?: boolean
 }
 
 interface PendingTool {
@@ -1268,7 +1282,8 @@ export class CodexBridge {
   private attach(run: Run, controller: Controller, options: LanguageModelV3CallOptions): Step {
     const tools = availableTools(options)
     const stop = () => this.interrupt(step.owner)
-    const step: Step = { owner: run, controller, options, tools, cleanupAbort: () => options.abortSignal?.removeEventListener("abort", stop) }
+    const step: Step = { owner: run, controller, options, tools, cleanupAbort: () => options.abortSignal?.removeEventListener("abort", stop), afterSteer: run.handedOver }
+    run.handedOver = false
     options.abortSignal?.addEventListener("abort", stop, { once: true })
     run.step = step
     run.tools = tools
@@ -1493,6 +1508,7 @@ export class CodexBridge {
     run.reasoningTokens = undefined
     run.usageFresh = false
     run.detached = true
+    run.handedOver = true
     this.continuations.set(run.key, run)
     // OpenCode ends its run after a step without tool calls unless it has a message to deliver:
     // a turn no request comes back for is stopped (OpenCode's own end of the run stops it sooner).
@@ -2563,13 +2579,27 @@ export class CodexBridge {
     const step = run.step
     if (!step) return
     try {
-      step.controller.enqueue(part)
+      step.controller.enqueue(this.quietStop(run, step, part))
+      if (isVisiblePart(part)) step.shown = true
       if ((part.type === "tool-call" || ((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta.trim())) &&
           part.providerMetadata?.[run.profile.id]?.codexLocal !== true) run.hasRealReply = true
     } catch {
       step.cleanupAbort()
       if (run.step === step) run.step = undefined
     }
+  }
+
+  /**
+   * OpenCode 2.6 answers a "stop" step that showed nothing with "Your previous response had no
+   * visible output" and asks the model again (a duplicate reply). Such a step the plugin ends itself
+   * (a hand-over, a turn Codex didn't run, the turn's end alone in the step after a hand-over) ends
+   * as "tool-calls" instead: without calls, that just ends OpenCode's turn. A Codex answer that is
+   * empty on its own keeps "stop" (and OpenCode's nudge).
+   */
+  private quietStop(run: Run, step: Step, part: Part): Part {
+    if (part.type !== "finish" || part.finishReason.unified !== "stop" || step.shown) return part
+    if (!step.afterSteer && !run.quietFinish && part.finishReason.raw !== "steer") return part
+    return { ...part, finishReason: { ...part.finishReason, unified: "tool-calls" } }
   }
 
   private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
@@ -2676,6 +2706,7 @@ export class CodexBridge {
           const message = turn?.error?.message ?? (error instanceof Error ? error.message : "Codex turn failed")
           this.emit(run, { type: "error", error: new Error(redactSecrets(message)) })
         }
+        run.quietFinish = !turn && !error && !run.quotaNotice
         if (!next && !hold) this.emit(run, {
           type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
           finishReason: run.quotaNotice
