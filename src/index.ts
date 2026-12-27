@@ -19,6 +19,7 @@ import {
 } from "./registry.js"
 import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
+import { SandboxUsersSync } from "./sandbox-sync.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
 import { isRelayedTool } from "./tool-relay.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
@@ -67,6 +68,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
   const withdrawnApprovals = new Set<string>()
   const settings = new ChatSettings(paths)
   const sandbox = new WindowsSandbox(servers)
+  // Every profile's copy of the Windows sandbox accounts' passwords kept the same, so one
+  // profile's sandbox setup no longer makes the others ask for it again (see sandbox-sync.ts).
+  const sandboxUsers = new SandboxUsersSync()
+  sandboxUsers.setHomes(effective.profiles.map((profile) => profile.codexHome))
   let rpcEvents: { emit?: (name: string, data: unknown) => unknown } | undefined
   const emit = (name: "usageChanged" | "profilesChanged" | "loginChanged" | "activityChanged", data: unknown) => {
     if (stopping || typeof rpcEvents?.emit !== "function") return
@@ -207,6 +212,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         for (const { id } of replaced) replacing.delete(id)
       }
       defaults = resolveChatDefaults(next.registry)
+      sandboxUsers.setHomes(next.profiles.map((profile) => profile.codexHome))
       await Promise.all(next.profiles.map(async (profile) => {
         if (!generation.has(profile.id)) {
           generation.set(profile.id, randomUUID())
@@ -227,6 +233,7 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     unwatchFile(registryPath, onRegistryChange)
     controller.abort()
     usage.dispose()
+    sandboxUsers.dispose()
     for (const pending of steering.values()) pending.abort()
     steering.clear()
     await Promise.allSettled([auth.dispose(), bridge.dispose(), reconcile, ...registrations.map((reg) => reg.dispose())])
@@ -510,7 +517,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       },
       setupSandbox: async (input) => {
         const { profileId, mode } = input as ProfileInput & { mode: "elevated" | "unelevated" }
-        return { ok: await sandbox.setup(profileFor(profileId), mode, cwd) }
+        const ok = await sandbox.setup(profileFor(profileId), mode, cwd)
+        // The other profiles get the new passwords now, not at the next change the watcher sees.
+        await sandboxUsers.sync()
+        return { ok }
       },
       setFast: async (input) => {
         const { profileId, sessionID, fast } = input as SessionInput & { fast: boolean }
