@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 (2026-12-27)
 
 ### Fixed
 - On Windows with Codex's elevated sandbox, two profiles kept asking for the sandbox setup (an administrator prompt) over and over. The sandbox's Windows accounts exist once per machine, but each Codex home keeps its own copy of their passwords, and every setup changes them: one profile's setup made the other's copy stale, so its next command asked for setup again, which did the same to the first. The plugin now keeps that copy the same in every profile home, so one setup does for all of them.
