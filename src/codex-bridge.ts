@@ -10,7 +10,7 @@ import type { UsageSummary } from "./usage.js"
 import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
-  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
+  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, compactionDigest, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
   keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
@@ -21,10 +21,10 @@ import type { ServerLease, ServerManager } from "./server-manager.js"
 import { ThreadStore, threadNamed, type StoredThread } from "./thread-store.js"
 import {
   availableTools, relayNeedsGrant, resultFromPrompt, snapshotTools, storedToolResults, TOOL_NAMESPACE, TOOL_RESULT_LOST, TOOL_TIMEOUT_MS,
-  TOOL_UNAVAILABLE, toolFailure, toolResponse, transcriptToolResults,
+  TOOL_NEEDS_TURN, TOOL_UNAVAILABLE, toolFailure, toolResponse, transcriptToolResults,
 } from "./tool-relay.js"
 import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
-import { formatDuration, TurnTranslator, type SubagentActivity } from "./turn-translator.js"
+import { agentName, childAction, clean, formatDuration, MAX_ACTIVITY_ACTION, TurnTranslator, type SubagentActivity } from "./turn-translator.js"
 
 const THREAD_IDLE_MS = 30 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
@@ -76,7 +76,41 @@ interface WatchedCommand {
   outlived?: boolean
   /** The user stopped it (Running now's Stop): its end needs no note. */
   stopping?: boolean
+  /** Not a command: the watched thread's own subagent, still at work after the turn that started it. */
+  subagent?: WatchedAgent
 }
+
+interface WatchedAgent {
+  /** The child turn doing the task, once known. */
+  turnId?: string
+  /** The turn that turn belongs to, as Codex says. */
+  rootTurnId?: string
+  description?: string
+  tools: number
+  lastAction?: string
+  /** Its approval requests waiting for the user: OpenCode asks for them without a turn too. */
+  readonly approvals: Map<RequestId, PendingApproval>
+  /** Its commands and file changes under way, which an approval request refers to. */
+  readonly approvalItems: Map<string, ThreadItem>
+  /** The OpenCode agent of the turn that started it: its permission rules apply. */
+  readonly permissionsOf?: string
+}
+
+interface PendingApproval {
+  readonly approvalId: string
+  readonly threadId: string
+  readonly method: ApprovalMethod
+  readonly params: Record<string, unknown>
+  /** Where it is kept: its turn's, or its subagent's once the subagent outlives the turn. */
+  owner: Map<RequestId, PendingApproval>
+}
+
+/** The item a watch keeps its thread's subagent under (never a Codex item ID). */
+const AGENT_ITEM = "\0agent"
+
+/** Codex answered with an error, other than being too busy to answer now. */
+const refused = (error: unknown) => error instanceof AppServerError && error.code !== undefined && error.code !== SERVER_OVERLOADED
+const SERVER_OVERLOADED = -32001
 
 /** How long more command ends are awaited before the chat is woken, so one wake covers them. */
 const WAKE_DELAY_MS = 3_000
@@ -88,13 +122,16 @@ const MAX_WAKE_REQUESTS = 2
 const MAX_WAKE_OUTPUT = 2_000
 const MAX_WAKE_COMMANDS = 10
 
-/** A command that ended after its turn, as its note tells Codex. */
+/** A command or subagent that ended after its turn, as its note tells Codex. */
 export interface FinishedCommand {
   readonly label: string
   /** The subagent that ran it. */
   readonly agent?: string
   readonly exitCode?: number | null
+  /** A command's last output, or a subagent's final message. */
   readonly output: string
+  /** A subagent's end instead of a command's. */
+  readonly subagent?: "completed" | "failed"
 }
 
 /** A chat's note about commands that ended, waiting for a turn to carry it (see queueWake). */
@@ -114,7 +151,6 @@ function tail(text: string, limit = MAX_WAKE_OUTPUT): string {
   return text.length > limit ? `…${text.slice(-(limit - 1))}` : text
 }
 
-/** What Codex is told about commands that ended after their turn: one short note. */
 /**
  * The chat's OpenCode session and what "session" means there, for a thread that has the session
  * tools (Codex's own subagent tools are something else).
@@ -124,26 +160,53 @@ export function sessionNote(sessionID: string | undefined, toolNames: Readonly<R
   return sessionLinkNote(sessionID, (name) => `${TOOL_NAMESPACE}.${name}`, CODEX_SESSION_LINK_NOTE)
 }
 
+/**
+ * Timers belong to OpenCode: Codex's own are its `automations` app, whose cloud runs can't reach the
+ * chat or local files, and a sleep that keeps its turn open. Told to a thread that has OpenCode's
+ * `execute` tool.
+ */
+export function timerNote(sessionID: string | undefined, toolNames: Readonly<Record<string, string>> | undefined): string | undefined {
+  if (!sessionID || !toolNames || !Object.values(toolNames).includes("execute")) return undefined
+  return "To do something later or on a schedule (a reminder, a wake-up to check on work, a recurring job), use OpenCode's automation tools, " +
+    "not the `automations` tools of Codex's own apps (`codex_apps`, `automations_create`): those run in the cloud and can't reach this chat or local files. " +
+    `Call the \`${TOOL_NAMESPACE}.execute\` tool with search({ query: "automation" }) to find OpenCode's. OpenCode runs them and wakes this chat even when Codex isn't running. ` +
+    "Use Codex's cloud automations only when the user asks for a cloud schedule. " +
+    "A command or subagent you leave running wakes this chat when it ends, so it needs no timer: end your turn instead of sleeping until then."
+}
+
+/** What this plugin adds to a thread's developer instructions, if anything. */
+function threadNote(sessionID: string | undefined, toolNames: Readonly<Record<string, string>> | undefined): string | undefined {
+  return [sessionNote(sessionID, toolNames), timerNote(sessionID, toolNames)].filter(Boolean).join("\n\n") || undefined
+}
+
 /** What Codex's own multi-agent tools are, next to OpenCode sessions. */
 export const CODEX_SESSION_LINK_NOTE =
   "Codex's own spawn_agent, send_input and wait_agent run Codex subagents inside this chat; they don't start or reach OpenCode sessions."
 
+/** What Codex is told about commands and subagents that ended after their turn: one short note. */
 export function wakeNote(finished: readonly FinishedCommand[], more = 0): string {
   const count = finished.length + more
+  const agents = finished.filter((item) => item.subagent).length
+  const [one, many] = !agents ? ["a background command", "background commands"]
+    : agents === finished.length ? ["a subagent", "subagents"] : ["", "background commands and subagents"]
   const lines = finished.map((command) => {
     const who = command.agent ? ` (run by subagent ${command.agent})` : ""
     const end = typeof command.exitCode === "number" ? `exited with code ${command.exitCode}` : "ended"
     const output = command.output.trim()
     const fence = "`".repeat(Math.max(3, ...[...output.matchAll(/`+/g)].map((match) => match[0].length + 1)))
+    if (command.subagent) {
+      return `- Subagent ${command.label} ${command.subagent === "failed" ? "failed" : "finished"}.${output ? `\nIts last message:\n${fence}\n${output}\n${fence}` : " It left no message."}`
+    }
     return `- \`${command.label}\`${who} ${end}.${output ? `\nLast output:\n${fence}\n${output}\n${fence}` : " No output."}`
   })
-  return `[OpenCode: ${count === 1 ? "a background command you started has" : `${count} background commands you started have`} finished.]\n\n` +
+  return `[OpenCode: ${count === 1 ? `${one} you started has` : `${count} ${many} you started have`} finished.]\n\n` +
     `${lines.join("\n\n")}${more ? `\n\n(${more} more not listed.)` : ""}\n\nReport the result to the user, or continue the task if it needs more work.`
 }
 
 /**
- * The commands running in one Codex thread of a chat. While any runs, the watch holds a lease on
- * the app-server: its idle stop would kill them (an app-server's exit ends its processes).
+ * The commands running in one Codex thread of a chat, and the thread's subagent itself once it
+ * outlives the turn that started it. While any runs, the watch holds a lease on the app-server: its
+ * idle stop would kill them (an app-server's exit ends its processes).
  */
 interface CommandWatch {
   readonly key: string
@@ -195,6 +258,8 @@ export interface SideCommand {
   readonly startedAt: number
   readonly lastOutputAt: number
   readonly output: string
+  /** A subagent at work, not a command. */
+  readonly subagent?: boolean
 }
 
 const SIDE_OUTPUT_CHARS = 600
@@ -212,11 +277,13 @@ function sideCommands(commands: readonly SideCommand[], now: number): string {
   if (!commands.length) return "\n\nNo command you started is running now."
   const lines = commands.slice(0, 10).map((command) => {
     const output = command.output.trim().slice(-SIDE_OUTPUT_CHARS)
+    if (command.subagent) return `- Subagent ${command.label}: working for ${ago(now - command.startedAt)}${output ? `. Its latest message:\n${output}` : ""}`
     return `- \`${command.label}\`${command.agent ? ` (subagent ${command.agent})` : ""}: running for ${ago(now - command.startedAt)}, ` +
       `last output ${ago(now - command.lastOutputAt)} ago${output ? `. Its output ends with:\n${output}` : ""}`
   })
   const more = commands.length > 10 ? `\n- and ${commands.length - 10} more` : ""
-  return `\n\nCommands you started that are still running now (they have not finished):\n${lines.join("\n")}${more}`
+  const what = commands.some((command) => command.subagent) ? "Commands and subagents" : "Commands"
+  return `\n\n${what} you started that are still running now (they have not finished):\n${lines.join("\n")}${more}`
 }
 
 /** A side answer shown inside a reply, with its question (it isn't right below the question there). */
@@ -261,11 +328,20 @@ const STOP_CAUSES: Record<StopCause, string> = {
   exited: "Codex stopped unexpectedly",
 }
 
+/** A command (its line) or a subagent Codex was running when it was stopped. */
+export type StoppedWork = string | { readonly subagent: string }
+
+function stoppedLabel(work: StoppedWork): string {
+  return typeof work === "string" ? work : `subagent ${work.subagent}`
+}
+
 /** The notice a chat's next reply opens with when its running commands were stopped. Never sent to Codex. */
-export function stoppedCommandsNotice(commands: readonly string[], cause: StopCause): string {
-  const listed = commands.slice(0, 5).map((command) => `\`${command}\``).join(", ")
+export function stoppedCommandsNotice(commands: readonly StoppedWork[], cause: StopCause): string {
+  const listed = commands.slice(0, 5).map((command) => typeof command === "string" ? `\`${command}\`` : stoppedLabel(command)).join(", ")
   const more = commands.length > 5 ? ` and ${commands.length - 5} more` : ""
-  return `Stopped ${commands.length === 1 ? "a command" : `${commands.length} commands`} Codex was running, because ${STOP_CAUSES[cause]}: ` +
+  const agents = commands.filter((command) => typeof command !== "string").length
+  const [one, many] = !agents ? ["a command", "commands"] : agents === commands.length ? ["a subagent", "subagents"] : ["", "commands and subagents"]
+  return `Stopped ${commands.length === 1 ? one : `${commands.length} ${many}`} Codex was running, because ${STOP_CAUSES[cause]}: ` +
     `${listed}${more}. Ask Codex to start ${commands.length === 1 ? "it" : "them"} again if needed.`
 }
 
@@ -283,6 +359,8 @@ export function isVisiblePart(part: Part): boolean {
     part.type === "tool-input-start" || part.type === "tool-call"
 }
 type Controller = ReadableStreamDefaultController<Part>
+/** A chat's subagents, kept across its turns (see lineageOf). */
+type Lineage = Pick<Run, "spawnedChildren" | "childParents" | "chatRoots" | "ownedChildTurns" | "foreignChildTurns" | "endedChildren">
 type TurnSettings = { model: string; effort?: string; cwd: string; fast: boolean; mode: ApprovalMode; sandboxReady: boolean; contextWindow?: number }
 /** `subagent`: OpenCode gave the chat a parent session (see holdForCommands). */
 type SessionDetails = { title?: string; cwd?: string; subagent?: boolean }
@@ -406,8 +484,10 @@ interface Run {
   readonly steered: Map<string, Promise<boolean>>
   readonly early: { method: string; params: any; id?: RequestId }[]
   readonly approvalItems: Map<string, ThreadItem>
-  readonly approvals: Map<RequestId, { approvalId: string; threadId: string; method: ApprovalMethod; params: Record<string, unknown> }>
+  readonly approvals: Map<RequestId, PendingApproval>
   readonly children: Map<string, string | undefined>
+  /** Subagent threads made during this turn. */
+  readonly newChildren: Set<string>
   /** This turn's claim on its chat's live subagent status (a newer turn takes it over). */
   activityOwner?: object
   /** When this run began: held child events older than that belong to an earlier turn. */
@@ -419,11 +499,17 @@ interface Run {
    * turn's root), while they run. Only their approval and tool requests are this chat's to answer.
    */
   readonly ownedChildTurns: Set<string>
+  /** Turns of its subagents' threads that Codex ties to another chat's turn. */
+  readonly foreignChildTurns: Set<string>
+  /** Its subagents whose task ended at least once. */
+  readonly endedChildren: Set<string>
   /**
    * Threads this chat's own threads spawned, as Codex reports it (a spawn's new thread id, or a
    * subAgentActivity "started"); threads only named by wait, send input and the like are not.
    */
   readonly spawnedChildren: Set<string>
+  /** Which thread spawned each of them (a subagent's own subagent reports to it, not to the chat). */
+  readonly childParents: Map<string, string>
   /** This chat's root turn ids (each turn is its own root): a subagent turn with one is the chat's. */
   readonly chatRoots: Set<string>
   agent?: string
@@ -460,6 +546,8 @@ interface Run {
   errorReported?: boolean
   quotaNotice?: string
   interrupted?: boolean
+  /** Stop came while the turn was already ending. */
+  stoppedLate?: boolean
   interruptTimer?: ReturnType<typeof setTimeout>
   /** Side questions (/btw) delivered into this turn: its end shows their answers if not shown yet. */
   sides?: SideAnswer[]
@@ -604,6 +692,14 @@ function slimThread(thread: any) {
   return { id: thread.id, parentThreadId: thread.parentThreadId, agentNickname: pick(thread.agentNickname), agentRole: pick(thread.agentRole), name: pick(thread.name) }
 }
 
+/** The threads an item reports its thread spawned as subagents (Codex's own spawn reports only). */
+function spawnedThreads(method: string, item: any): string[] | undefined {
+  const ids = item?.type === "subAgentActivity" && item.kind === "started" ? [item.agentThreadId]
+    : item?.type === "collabAgentToolCall" && item.tool === "spawnAgent" && method === "item/completed" && item.status === "completed" ? item.receiverThreadIds
+    : undefined
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && id.length > 0) : undefined
+}
+
 /** What the live status needs from a held child event (no diffs, outputs or tool arguments). */
 function slimEvent(params: any) {
   const text = (value: unknown) => (typeof value === "string" ? value.slice(0, MAX_HELD_TEXT) : undefined)
@@ -712,7 +808,7 @@ export class CodexBridge {
    */
   private readonly held = new Map<AppServerClient, { threadId: string; method: string; params: any; at: number }[]>()
   private heldSweep?: ReturnType<typeof setTimeout>
-  private readonly chatLineage = new Map<string, Pick<Run, "spawnedChildren" | "chatRoots" | "ownedChildTurns">>()
+  private readonly chatLineage = new Map<string, Lineage>()
   /**
    * Approval and tool requests from a thread not (yet) known to be a turn's subagent: they wait a
    * little for the turn to adopt it (then take the normal checks), and are declined if it doesn't.
@@ -745,18 +841,25 @@ export class CodexBridge {
           return
         }
         const run = routes?.get(params?.threadId)
+        if (method === "serverRequest/resolved") {
+          // Also while a turn follows the subagent again: what it asked before stays with its watch.
+          const watch = this.commands.get(`${profile.id}\0${params?.threadId}`)
+          if (watch?.client === client) this.withdrawAgentApprovals(watch, false, params?.requestId)
+        }
         if (!run && method === "serverRequest/resolved") {
           this.dropRequests(client, (r) => r.threadId === params?.threadId && r.id === params?.requestId, false)
         } else if (!run) this.hold(client, method, params)
         else if (!run.finishing) this.dispatch(run, method, params)
       },
-      request: (_, client, id, method, params) => {
+      request: (profile, client, id, method, params) => {
         if (method === "applyPatchApproval" || method === "execCommandApproval") {
           client.respond(id, { decision: { denied: { rejection: "Use a Codex v2 thread for OpenCode approvals." } } })
           return true
         }
         if (!isApproval(method) && method !== "item/tool/call") return false
         const run = this.routes.get(client)?.get(params?.threadId)
+        // A subagent an earlier turn left working asks by itself, also while a later turn runs.
+        if ((!run || run.finishing || isApproval(method)) && this.lateRequest(profile.id, client, id, method, params)) return true
         if (!run) this.holdRequest(client, id, method, params)
         else this.routeRequest(run, client, id, method, params)
         return true
@@ -798,7 +901,9 @@ export class CodexBridge {
       watch = undefined
     }
     if (method === "turn/started" || method === "turn/completed") {
-      if (watch) this.threadTurn(watch, method === "turn/started")
+      if (!watch) return
+      this.threadTurn(watch, method === "turn/started")
+      this.agentTurn(watch, method === "turn/started", params.turn)
       return
     }
     if (method === "item/commandExecution/outputDelta") {
@@ -812,6 +917,7 @@ export class CodexBridge {
       return
     }
     const item = params.item
+    if (watch?.items.has(AGENT_ITEM)) this.agentItem(watch, method, item, params.turnId)
     if (item?.type !== "commandExecution" || typeof item.id !== "string" || !item.id) return
     if (method === "item/completed") {
       if (watch) this.commandEnded(watch, item.id, item)
@@ -819,6 +925,8 @@ export class CodexBridge {
     }
     const run = this.routes.get(client)?.get(threadId)
     if (run) this.trackCommand(run, threadId, item)
+    // A subagent that outlived its turn: no turn follows its thread any more.
+    else if (watch?.items.has(AGENT_ITEM)) this.addCommand(watch, item)
   }
 
   /**
@@ -830,29 +938,230 @@ export class CodexBridge {
     if (!run.sessionId || !client || typeof item?.id !== "string" || !item.id) return
     const main = run.handle!.threadId === threadId
     if (!main && !run.spawnedChildren.has(threadId)) return
-    const profileId = run.profile.id
+    this.addCommand(this.watchThread(run.profile.id, run.sessionId, client, threadId, main ? undefined : run.translator?.agentLabel(threadId) ?? "subagent"), item)
+  }
+
+  /** The watch of one of a chat's threads (made if there is none). */
+  private watchThread(profileId: string, sessionId: string, client: AppServerClient, threadId: string, agent?: string): CommandWatch {
     const key = `${profileId}\0${threadId}`
-    let watch = this.commands.get(key)
-    if (watch && watch.client !== client) {
-      this.dropWatch(watch)
-      watch = undefined
+    const known = this.commands.get(key)
+    if (known?.client === client) return known
+    if (known) this.dropWatch(known)
+    const watch: CommandWatch = {
+      key, chatKey: `${profileId}|${sessionId}`, profileId, sessionId, client, threadId, items: new Map(),
+      // Work starts in a turn of its thread.
+      turnRunning: true, wake: true, ...(agent ? { agent } : {}),
     }
-    if (watch?.items.has(item.id)) return
-    if (!watch) {
-      watch = {
-        key, chatKey: `${profileId}|${run.sessionId}`, profileId, sessionId: run.sessionId, client, threadId, items: new Map(),
-        // A command starts in a turn of its thread.
-        turnRunning: true, wake: true,
-        ...(main ? {} : { agent: run.translator?.agentLabel(threadId) ?? "subagent" }),
-      }
-      this.commands.set(key, watch)
-    }
+    this.commands.set(key, watch)
+    return watch
+  }
+
+  private addCommand(watch: CommandWatch, item: any): void {
+    if (watch.items.has(item.id)) return
     const now = Date.now()
     watch.items.set(item.id, {
       itemId: item.id, label: commandLabel(item.command), startedAt: now, lastOutputAt: now, output: "",
       ...(typeof item.processId === "string" && item.processId ? { processId: item.processId } : {}),
     })
     this.commandsChanged(watch)
+  }
+
+  /**
+   * A turn ended while subagents it started still work (Codex lets them go on): each is followed as
+   * the chat's commands are, so it stays in the live status, keeps its app-server, and gets a note
+   * when it ends. Synchronous with the turn's end: their next events may be right behind it.
+   */
+  private followAgents(run: Run): void {
+    const client = run.handle?.client
+    if (!run.sessionId || !client || client.closed || this.disposed) return
+    for (const agent of run.translator?.unfinishedAgents() ?? []) {
+      // Another chat's turn may use the thread by now: its result isn't this chat's.
+      if (!run.spawnedChildren.has(agent.id) || (agent.turnId && run.foreignChildTurns.has(`${agent.id}\0${agent.turnId}`))) continue
+      const watch = this.watchThread(run.profile.id, run.sessionId, client, agent.id, agent.label)
+      this.followAgent(watch, agent, run.agent)
+      const followed = watch.items.get(AGENT_ITEM)?.subagent
+      if (followed && !run.interrupted) {
+        // What it asked the user stays asked, and can still be answered.
+        for (const [id, pending] of run.approvals) {
+          if (pending.threadId !== agent.id) continue
+          run.approvals.delete(id)
+          pending.owner = followed.approvals
+          followed.approvals.set(id, pending)
+        }
+        for (const [key, item] of run.approvalItems) if (key.startsWith(`${agent.id}\0`)) followed.approvalItems.set(key, item)
+      }
+      // A stopped OpenCode subagent is stopped with what it started (see interrupt).
+      if (run.interrupted && run.subagent) void this.stopAgent(watch)
+    }
+    // Started, but not at work yet: the turn's end came between the two.
+    for (const id of run.newChildren) {
+      if (run.children.get(id) || !run.spawnedChildren.has(id) || run.endedChildren.has(id) || run.translator?.agentFinished(id)) continue
+      const label = run.translator?.agentLabel(id) ?? "subagent"
+      const watch = this.watchThread(run.profile.id, run.sessionId, client, id, label)
+      this.followAgent(watch, { label, startedAt: Date.now(), tools: 0 }, run.agent)
+      if (run.interrupted && run.subagent) void this.stopAgent(watch)
+    }
+  }
+
+  private followAgent(
+    watch: CommandWatch, agent: Pick<SubagentActivity, "label" | "startedAt" | "tools"> & Partial<SubagentActivity> & { turnId?: string; result?: string },
+    permissionsOf: string | undefined,
+  ): void {
+    if (watch.items.has(AGENT_ITEM)) return
+    watch.items.set(AGENT_ITEM, {
+      itemId: AGENT_ITEM, label: agent.label, startedAt: agent.startedAt, lastOutputAt: Date.now(), output: tail(agent.result ?? ""), outlived: true,
+      subagent: {
+        approvals: new Map(), approvalItems: new Map(), ...(permissionsOf ? { permissionsOf } : {}), tools: agent.tools, ...(agent.turnId ? { turnId: agent.turnId } : {}), ...(agent.description ? { description: agent.description } : {}),
+        ...(agent.lastAction ? { lastAction: agent.lastAction } : {}),
+      },
+    })
+    this.commandsChanged(watch)
+  }
+
+  /** A followed subagent's own turn started, or ended (and the subagent's task with it). */
+  private agentTurn(watch: CommandWatch, started: boolean, turn: any, settled = false): void {
+    const item = watch.items.get(AGENT_ITEM)
+    if (!item?.subagent) return
+    const turnId = typeof turn?.id === "string" ? turn.id : undefined
+    const lineage = this.chatLineage.get(this.key(watch.profileId, watch.sessionId))
+    const active = this.active.get(this.key(watch.profileId, watch.sessionId))
+    if (started) {
+      const root = typeof turn?.rootTurnId === "string" && turn.rootTurnId ? turn.rootTurnId : undefined
+      // Another chat's turn uses the thread: the task followed here is over, and that one isn't the chat's.
+      // (While a turn of the chat's own is starting, its ID isn't known yet: decided at the end.)
+      const known = root !== undefined && lineage?.chatRoots.has(root)
+      if (lineage && root && !known && !(active && !active.turnId)) return this.agentEnded(watch, "interrupted")
+      if (turnId) {
+        item.subagent.turnId = turnId
+        item.subagent.rootTurnId = root
+        if (known) lineage?.ownedChildTurns.add(`${watch.threadId}\0${turnId}`)
+      }
+      if (item.stopping) void this.stopAgent(watch)
+      return
+    }
+    if (item.subagent.turnId && turnId && item.subagent.turnId !== turnId) return
+    const root = item.subagent.rootTurnId
+    if (lineage && root && !lineage.chatRoots.has(root)) {
+      if (!active || active.turnId || settled) return this.agentEnded(watch, "interrupted")
+      return void active.started.promise.then(() => this.agentTurn(watch, false, turn, true))
+    }
+    if (turnId) lineage?.ownedChildTurns.delete(`${watch.threadId}\0${turnId}`)
+    const final = (Array.isArray(turn?.items) ? turn.items : [])
+      .filter((entry: any) => entry?.type === "agentMessage" && typeof entry.text === "string" && entry.text.trim()).at(-1)
+    if (final) item.output = tail(final.text)
+    this.agentEnded(watch, typeof turn?.status === "string" ? turn.status : "completed", typeof turn?.error?.message === "string" ? turn.error.message : undefined)
+  }
+
+  /** What a followed subagent does, for the live status; its latest message is its result. */
+  private agentItem(watch: CommandWatch, method: string, item: any, turnId: unknown): void {
+    const known = watch.items.get(AGENT_ITEM)
+    if (!known?.subagent || !item || typeof item !== "object") return
+    known.lastOutputAt = Date.now()
+    // Its own subagents are the chat's too.
+    const spawned = spawnedThreads(method, item)
+    if (spawned) {
+      const label = agentName(typeof item.agentPath === "string" ? item.agentPath : undefined)
+      for (const threadId of spawned) this.followSpawned(watch, threadId, label)
+      return
+    }
+    const key = `${watch.threadId}\0${turnId}\0${item.id}`
+    if (method === "item/completed") {
+      known.subagent.approvalItems.delete(key)
+      if (item.type === "agentMessage" && typeof item.text === "string" && item.text.trim()) known.output = tail(item.text)
+      return
+    }
+    if (item.type === "commandExecution" || item.type === "fileChange") known.subagent.approvalItems.set(key, item)
+    const action = childAction(item)
+    if (!action) return
+    known.subagent.tools += 1
+    known.subagent.lastAction = clean(action, MAX_ACTIVITY_ACTION)
+    this.pushActivity(watch.chatKey)
+  }
+
+  /**
+   * A followed subagent started one of its own: followed the same way. Codex names it twice, by its
+   * thread's start (before its first turn) and by the item that started it, in either order.
+   */
+  private followSpawned(parent: CommandWatch, threadId: string, name: string | undefined): void {
+    const permissionsOf = parent.items.get(AGENT_ITEM)?.subagent?.permissionsOf
+    const label = name && clean(name, 80)
+    const known = this.commands.get(`${parent.profileId}\0${threadId}`)
+    const item = known?.client === parent.client ? known.items.get(AGENT_ITEM) : undefined
+    if (known && item) {
+      if (label && item.label === "subagent") item.label = known.agent = label
+      return this.pushActivity(parent.chatKey)
+    }
+    const lineage = this.chatLineage.get(this.key(parent.profileId, parent.sessionId))
+    // Followed before, and ended since: this is only the later of its two reports.
+    if (lineage?.endedChildren.has(threadId)) return
+    // Not after Reset: the chat has another thread by then.
+    if (lineage && parent.wake) this.addChild(lineage, threadId, parent.threadId)
+    const child = this.watchThread(parent.profileId, parent.sessionId, parent.client, threadId, label || "subagent")
+    child.wake = parent.wake
+    this.followAgent(child, { label: label || "subagent", startedAt: Date.now(), tools: 0 }, permissionsOf)
+  }
+
+  /**
+   * A followed subagent ended. Codex passes its result on only to a turn running at that moment (or
+   * to the subagent that started it, while that one works); otherwise nobody would ever tell the
+   * chat, so it gets a note.
+   */
+  private agentEnded(watch: CommandWatch, status: string, error?: string): void {
+    const item = watch.items.get(AGENT_ITEM)
+    if (!item) return
+    this.withdrawAgentApprovals(watch, true)
+    watch.items.delete(AGENT_ITEM)
+    const key = this.key(watch.profileId, watch.sessionId)
+    this.chatLineage.get(key)?.endedChildren.add(watch.threadId)
+    const run = this.active.get(key)
+    const parent = this.chatLineage.get(key)?.childParents.get(watch.threadId)
+    const told = (run?.turnId && !run.finishing && !run.interrupted) ||
+      (parent && this.commands.get(`${watch.profileId}\0${parent}`)?.items.has(AGENT_ITEM))
+    if (!told && !item.stopping && status !== "interrupted") {
+      const failed = status === "failed"
+      this.queueWake(watch, { label: item.label, output: (failed && error ? redactSecrets(error) : "") || item.output, subagent: failed ? "failed" : "completed" })
+    }
+    this.commandsChanged(watch)
+  }
+
+  /**
+   * A request from a subagent no turn follows any more. Its approvals are asked as in a turn; an
+   * OpenCode tool can't run without one. False when the thread isn't such a subagent.
+   */
+  private lateRequest(profileId: string, client: AppServerClient, id: RequestId, method: string, raw: unknown): boolean {
+    const params = record(raw) ?? {}
+    const watch = this.commands.get(`${profileId}\0${params.threadId}`)
+    const agent = watch?.items.get(AGENT_ITEM)?.subagent
+    if (!watch || !agent || watch.client !== client) return false
+    // Not after Reset, nor for a turn Codex doesn't tie to one of this chat's turns (as in handleRequest).
+    const lineage = this.chatLineage.get(this.key(watch.profileId, watch.sessionId))
+    if (!watch.wake || !agent.turnId || !lineage) return false
+    if (!lineage.ownedChildTurns.has(`${watch.threadId}\0${agent.turnId}`) && !(agent.rootTurnId && lineage.chatRoots.has(agent.rootTurnId))) return false
+    if (!isApproval(method)) {
+      client.respond(id, toolFailure(TOOL_NEEDS_TURN))
+      return true
+    }
+    const own = params.turnId === agent.turnId || (method === "mcpServer/elicitation/request" && params.turnId == null)
+    const item = typeof params.itemId === "string" ? agent.approvalItems.get(`${watch.threadId}\0${params.turnId}\0${params.itemId}`) : undefined
+    this.ask({
+      client, sessionId: watch.sessionId, agent: agent.permissionsOf, approvals: agent.approvals, id, method, params, threadId: watch.threadId, turnId: agent.turnId,
+      approval: own ? approvalFor(method, params, item) : undefined,
+      // A question needs a turn to show it in: the subagent goes on without an answer.
+      form: () => undefined,
+      reject: () => void this.stopAgent(watch),
+    })
+    return true
+  }
+
+  /** Takes back a followed subagent's open approval prompts (one, or all). */
+  private withdrawAgentApprovals(watch: CommandWatch, respond: boolean, only?: RequestId): void {
+    const approvals = watch.items.get(AGENT_ITEM)?.subagent?.approvals
+    for (const [id, pending] of approvals ?? []) {
+      if (only !== undefined && id !== only) continue
+      approvals!.delete(id)
+      if (respond && !watch.client.closed) watch.client.respond(id, approvalReply(pending.method, pending.params, "cancel"))
+      void this.options.cancelPermission?.(watch.sessionId, pending.approvalId).catch(() => {})
+    }
   }
 
   /** A watched thread's turn started or ended: commands still running at its end outlived it. */
@@ -993,6 +1302,7 @@ export class CodexBridge {
     if (this.commands.get(watch.key) === watch) this.commands.delete(watch.key)
     clearTimeout(watch.timer)
     watch.timer = undefined
+    this.withdrawAgentApprovals(watch, true)
     watch.items.clear()
     watch.lease?.release()
     watch.lease = undefined
@@ -1017,9 +1327,18 @@ export class CodexBridge {
   private async checkCommands(watch: CommandWatch): Promise<void> {
     if (this.commands.get(watch.key) !== watch) return
     try {
+      if (watch.items.has(AGENT_ITEM)) {
+        await this.checkAgent(watch).catch((error: unknown) => {
+          if (watch.client.closed || !refused(error)) return
+          const item = watch.items.get(AGENT_ITEM)
+          if (item) item.output ||= "Codex no longer knows this subagent, so how it ended isn't known."
+          this.agentEnded(watch, "failed")
+        })
+      }
+      if (this.commands.get(watch.key) !== watch) return
       const live = new Map<string, { processId?: string; command?: string }>()
       let cursor: string | undefined
-      for (let page = 0; page < 20; page++) {
+      for (let page = 0; page < 20 && [...watch.items.values()].some((item) => !item.subagent); page++) {
         const result = await watch.client.request<{ data?: any[]; nextCursor?: string | null }>(
           "thread/backgroundTerminals/list", { threadId: watch.threadId, ...(cursor ? { cursor } : {}) }, { timeoutMs: 5_000 },
         )
@@ -1032,6 +1351,7 @@ export class CodexBridge {
       if (this.commands.get(watch.key) !== watch) return
       const now = Date.now()
       for (const [id, item] of watch.items) {
+        if (item.subagent) continue
         const terminal = live.get(id)
         if (terminal) {
           if (!item.processId && typeof terminal.processId === "string") item.processId = terminal.processId
@@ -1039,17 +1359,29 @@ export class CodexBridge {
         } else if (now - item.startedAt >= (this.options.commandGraceMs ?? COMMAND_GRACE_MS)) this.commandEnded(watch, id)
       }
     } catch (error) {
-      // Codex refused (the thread isn't loaded, an older Codex): nothing it runs can be followed.
-      if (watch.client.closed || (error instanceof AppServerError && error.code !== undefined)) watch.items.clear()
+      if (watch.client.closed) return this.dropWatch(watch)
+      // Codex refused (the thread isn't loaded, an older Codex): its commands can't be followed.
+      if (refused(error)) for (const [id, item] of watch.items) if (!item.subagent) watch.items.delete(id)
     }
     this.commandsChanged(watch)
+  }
+
+  /** A followed subagent whose end was never reported (its thread is idle, or gone) is let go. */
+  private async checkAgent(watch: CommandWatch): Promise<void> {
+    const item = watch.items.get(AGENT_ITEM)
+    if (!item || Date.now() - item.lastOutputAt < (this.options.commandGraceMs ?? COMMAND_GRACE_MS)) return
+    const turnId = item.subagent?.turnId
+    const result = await watch.client.request<{ thread?: { status?: { type?: string } } }>("thread/read", { threadId: watch.threadId }, { timeoutMs: 5_000 })
+    const status = result?.thread?.status?.type
+    if (this.commands.get(watch.key) !== watch || watch.items.get(AGENT_ITEM) !== item || item.subagent?.turnId !== turnId) return
+    if (status === "idle" || status === "notLoaded" || status === "systemError") this.agentEnded(watch, status === "systemError" ? "failed" : "completed")
   }
 
   /**
    * An app-server that didn't stop a turn in time and doesn't answer either is stopped when nobody
    * else uses it: its commands' watches let go of it then (they'd keep a hung server forever).
    */
-  private async releaseIfHung(client: AppServerClient): Promise<Map<string, string[]>> {
+  private async releaseIfHung(client: AppServerClient): Promise<Map<string, StoppedWork[]>> {
     const watches = [...this.commands.values()].filter((watch) => watch.client === client)
     if (!watches.length || client.closed) return new Map()
     const alive = await client.request("thread/backgroundTerminals/list", { threadId: watches[0].threadId }, { timeoutMs: 5_000 })
@@ -1061,19 +1393,19 @@ export class CodexBridge {
   }
 
   /** The commands of some watches, by chat (run key), as the notice names them. */
-  private runningByChat(watches: readonly CommandWatch[]): Map<string, string[]> {
-    const running = new Map<string, string[]>()
+  private runningByChat(watches: readonly CommandWatch[]): Map<string, StoppedWork[]> {
+    const running = new Map<string, StoppedWork[]>()
     for (const watch of watches) {
       if (!watch.items.size) continue
       const key = this.key(watch.profileId, watch.sessionId)
-      const labels = [...watch.items.values()].map((item) => watch.agent ? `${item.label} (subagent ${watch.agent})` : item.label)
+      const labels = [...watch.items.values()].map((item): StoppedWork => item.subagent ? { subagent: item.label } : watch.agent ? `${item.label} (subagent ${watch.agent})` : item.label)
       running.set(key, [...running.get(key) ?? [], ...labels])
     }
     return running
   }
 
   /** The chats' next replies say their commands were stopped, and why. */
-  private noteStopped(running: Map<string, string[]>, cause: StopCause): void {
+  private noteStopped(running: Map<string, StoppedWork[]>, cause: StopCause): void {
     for (const [key, labels] of running) {
       const notice = stoppedCommandsNotice(labels, cause)
       const earlier = this.stoppedNotices.get(key)
@@ -1083,7 +1415,7 @@ export class CodexBridge {
 
   /** Commands running in a profile's chats (all of them end when its app-server stops). */
   runningCommands(profileId: string): string[] {
-    return [...this.runningByChat([...this.commands.values()].filter((watch) => watch.profileId === profileId)).values()].flat()
+    return [...this.runningByChat([...this.commands.values()].filter((watch) => watch.profileId === profileId)).values()].flat().map(stoppedLabel)
   }
 
   /**
@@ -1096,8 +1428,10 @@ export class CodexBridge {
     const running = this.runningByChat(watches)
     // A removed profile's chats get no reply on it any more: the caller's toast names them instead.
     if (cause !== "removed") this.noteStopped(running, cause)
+    // Nor is a chat woken for one: it has no model to answer with.
+    if (cause === "removed") for (const [key, wake] of [...this.wakes]) if (wake.profileId === profileId) this.takeWake(key)
     for (const watch of watches) this.dropWatch(watch)
-    return [...running.values()].flat()
+    return [...running.values()].flat().map(stoppedLabel)
   }
 
   /** Commands running in a chat (run key), as an idle side question lists them. */
@@ -1105,15 +1439,19 @@ export class CodexBridge {
     return [...this.commands.values()].filter((watch) => this.key(watch.profileId, watch.sessionId) === key).flatMap((watch) =>
       [...watch.items.values()].filter((item) => !item.stopping).map((item) => ({
         label: item.label, startedAt: item.startedAt, lastOutputAt: item.lastOutputAt, output: item.output,
-        ...(watch.agent ? { agent: watch.agent } : {}),
+        ...(item.subagent ? { subagent: true } : watch.agent ? { agent: watch.agent } : {}),
       })))
   }
 
-  /** Commands running in a chat (live status). */
-  private commandActivity(chatKey: string): CommandActivity[] {
+  /** Commands running in a chat, and subagents that outlived their turn (live status). */
+  private commandActivity(chatKey: string): Activity[] {
     const now = Date.now()
     return [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) =>
-      [...watch.items.values()].map((item) => ({
+      [...watch.items.values()].map((item): Activity => item.subagent ? {
+        id: watch.threadId, kind: "subagent", label: item.label, startedAt: item.startedAt, tools: item.subagent.tools,
+        ...(item.subagent.description ? { description: item.subagent.description } : {}),
+        ...(item.subagent.lastAction ? { lastAction: item.subagent.lastAction } : {}),
+      } : ({
         id: `${watch.threadId}:${item.itemId}`, kind: "command" as const, label: item.label, startedAt: item.startedAt, tools: 0,
         ...(watch.agent ? { agent: watch.agent } : {}),
         ...(now - item.lastOutputAt > 60_000 ? { quietSince: item.lastOutputAt } : {}),
@@ -1147,7 +1485,7 @@ export class CodexBridge {
     return `${profileId}:${sessionId}`
   }
 
-  /** Commands a chat's turns left running, in its own thread or its subagents' threads. */
+  /** Commands and subagents a chat's turns left running, in its own thread or its subagents' threads. */
   private chatCommandsRunning(profileId: string, sessionId: string): boolean {
     const chatKey = `${profileId}|${sessionId}`
     return [...this.commands.values()].some((watch) => watch.chatKey === chatKey && watch.items.size > 0)
@@ -1176,8 +1514,22 @@ export class CodexBridge {
   private settleHeld(profileId: string, sessionId: string): void {
     const key = this.key(profileId, sessionId)
     const run = this.heldSteps.get(key)
-    if (!run || this.wakes.has(key) || this.chatCommandsRunning(profileId, sessionId)) return
+    if (!run || this.chatCommandsRunning(profileId, sessionId)) return
+    // A note that came due while something still ran waits for this moment.
+    const wake = this.wakes.get(key)
+    if (wake) return this.armWake(wake)
     this.endHeld(run, "completed")
+  }
+
+  /** Interrupts a followed subagent's turn (its end is the stop's doing: Codex isn't told about it). */
+  private async stopAgent(watch: CommandWatch): Promise<void> {
+    const item = watch.items.get(AGENT_ITEM)
+    if (!item?.subagent) return
+    item.stopping = true
+    // Not started yet: interrupted as it starts (see agentTurn).
+    if (!item.subagent.turnId) return
+    await watch.client.request("turn/interrupt", { threadId: watch.threadId, turnId: item.subagent.turnId }, { timeoutMs: 5_000 })
+      .catch(this.options.onBackgroundError ?? (() => {}))
   }
 
   /** Stopping a subagent stops what it left running too: its parent cancelled it. */
@@ -1185,7 +1537,8 @@ export class CodexBridge {
     const chatKey = `${profileId}|${sessionId}`
     for (const watch of [...this.commands.values()]) {
       if (watch.chatKey !== chatKey) continue
-      if ([...watch.items.values()].some((item) => !item.processId)) await this.checkCommands(watch)
+      await this.stopAgent(watch)
+      if ([...watch.items.values()].some((item) => !item.processId && !item.subagent)) await this.checkCommands(watch)
       await Promise.all([...watch.items.values()].map(async (item) => {
         if (!item.processId) return
         // Its end is the stop's doing: Codex isn't told about it.
@@ -1276,7 +1629,7 @@ export class CodexBridge {
   private newRun(key: string, profile: ProfileInfo, modelId: string, sessionId: string | undefined, options: LanguageModelV3CallOptions): Run {
     return {
       key, profile, modelId, sessionId, createdAt: Date.now(), started: deferred<boolean>(), done: deferred<void>(),
-      early: [], steered: new Map(), steeredIds: new Set(), approvalItems: new Map(), approvals: new Map(), children: new Map(), ...this.lineageOf(key, sessionId),
+      early: [], steered: new Map(), steeredIds: new Set(), approvalItems: new Map(), approvals: new Map(), children: new Map(), newChildren: new Set(), ...this.lineageOf(key, sessionId),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(), queue: Promise.resolve(), stopped: new AbortController(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
     }
@@ -1835,7 +2188,7 @@ export class CodexBridge {
       const text = "messages" in prompt
         ? prompt.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : [])).join("\n")
         : prompt.input.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
-      this.localText(run, kind === "title" ? chatTitle(text) : compactionDigest([text]))
+      this.localText(run, kind === "title" ? chatTitle(text) : compactionDigest(options.prompt, { dropLastUser: true }))
       return this.finish(run)
     }
     if (run.interrupted || !("messages" in prompt ? prompt.messages.length : prompt.input.length)) return this.finish(run)
@@ -1986,7 +2339,11 @@ export class CodexBridge {
       const prior = this.withCoverage(run.sessionId, promptHistory(run.batchStart ? options.prompt.slice(0, run.batchStart.index + 1) : options.prompt))
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
-      const history = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
+      const stored = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
+      // The recent messages OpenCode kept beside a checkpoint's summary are in the prompt's text of it.
+      const applied = prior.findLast((message) => message.role === "checkpoint" && message.recent)
+      const history = applied ? stored?.map((message) =>
+        message.role === "checkpoint" && !message.recent && message.text.trim() === applied.text.trim() ? { ...message, recent: applied.recent } : message) : stored
       const handoff = buildHandoff(history ?? prior, run.profile.id, run.stored)
       if (handoff) {
         input.unshift(textInput(handoff.text))
@@ -2099,7 +2456,7 @@ export class CodexBridge {
         run.silenceNoticed = true
         for (const part of run.translator?.finish() ?? []) this.emit(run, part)
         const chatKey = `${run.profile.id}|${run.sessionId}`
-        const running = [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) => [...watch.items.values()])
+        const running = [...this.commands.values()].filter((watch) => watch.chatKey === chatKey).flatMap((watch) => [...watch.items.values()].filter((item) => !item.subagent))
         this.localText(run, silenceNotice(quiet, running))
       }
       this.watchSilence(run)
@@ -2139,7 +2496,7 @@ export class CodexBridge {
     }
     let response: ThreadStartResponse & { initialTurnsPage?: { data: TurnInfo[] } | null; collaborationMode?: { mode: string } }
     if (run.stored) {
-      const note = await this.withConfiguredInstructions(client, desired.cwd, sessionNote(run.sessionId, run.stored.toolNames))
+      const note = await this.withConfiguredInstructions(client, desired.cwd, threadNote(run.sessionId, run.stored.toolNames))
       response = await client.request("thread/resume", {
         ...settings, threadId: run.stored.threadId, excludeTurns: true, ...(note ? { developerInstructions: note } : {}),
         initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
@@ -2151,7 +2508,7 @@ export class CodexBridge {
       }
     } else {
       const tools = run.sessionId && codeMode ? snapshotTools(options.tools) : undefined
-      const note = await this.withConfiguredInstructions(client, desired.cwd, sessionNote(run.sessionId, tools?.names))
+      const note = await this.withConfiguredInstructions(client, desired.cwd, threadNote(run.sessionId, tools?.names))
       response = await client.request("thread/start", {
         ...settings, ephemeral: !run.sessionId, ...(tools?.spec ? { dynamicTools: [tools.spec] } : {}),
         ...(note ? { developerInstructions: note } : {}),
@@ -2176,14 +2533,22 @@ export class CodexBridge {
    * turns those roots own while they run. In memory only, bounded, dropped on reset and delete; a
    * chat without a session gets its own throwaway sets.
    */
-  private lineageOf(key: string, sessionId: string | undefined): Pick<Run, "spawnedChildren" | "chatRoots" | "ownedChildTurns"> {
-    const fresh = () => ({ spawnedChildren: new BoundedSet<string>(MAX_LINEAGE), chatRoots: new BoundedSet<string>(MAX_LINEAGE), ownedChildTurns: new BoundedSet<string>(MAX_LINEAGE) })
+  private lineageOf(key: string, sessionId: string | undefined): Lineage {
+    const fresh = () => ({ childParents: new Map<string, string>(), spawnedChildren: new BoundedSet<string>(MAX_LINEAGE), chatRoots: new BoundedSet<string>(MAX_LINEAGE), ownedChildTurns: new BoundedSet<string>(MAX_LINEAGE),
+      foreignChildTurns: new BoundedSet<string>(MAX_LINEAGE), endedChildren: new BoundedSet<string>(MAX_LINEAGE) })
     if (!sessionId) return fresh()
     const known = this.chatLineage.get(key)
     if (known) return known
     const created = fresh()
     this.chatLineage.set(key, created)
     return created
+  }
+
+  private addChild(lineage: Lineage, threadId: string, parentId: string): void {
+    lineage.spawnedChildren.add(threadId)
+    if (lineage.childParents.has(threadId)) return
+    lineage.childParents.set(threadId, parentId)
+    if (lineage.childParents.size > MAX_LINEAGE) lineage.childParents.delete(lineage.childParents.keys().next().value!)
   }
 
   private spawned(run: Run, threadId: string): boolean {
@@ -2210,9 +2575,18 @@ export class CodexBridge {
     const parentId = thread?.parentThreadId
     if (typeof thread?.id !== "string" || !thread.id || typeof parentId !== "string" || !parentId) return
     const parent = this.routes.get(client)?.get(parentId)
+    if (!parent || parent.finishing) {
+      // Started by a subagent no turn follows any more (see followAgents).
+      const watch = [...this.commands.values()].find((entry) => entry.client === client && entry.threadId === parentId && entry.items.has(AGENT_ITEM))
+      const name = [thread.agentNickname, thread.agentRole, thread.name].find((value) => typeof value === "string" && value)
+      if (watch) this.followSpawned(watch, thread.id, name)
+    }
     if (!parent) return this.hold(client, "thread/started", { threadId: parentId, thread: slimThread(thread) })
     if (parent.finishing) return
-    if (this.spawned(parent, parentId)) parent.spawnedChildren.add(thread.id)
+    if (this.spawned(parent, parentId)) {
+      this.addChild(parent, thread.id, parentId)
+      parent.newChildren.add(thread.id)
+    }
     this.dispatch(parent, "thread/started", { threadId: thread.id, thread: slimThread(thread) })
     this.adoptChild(parent, client, thread.id)
   }
@@ -2376,9 +2750,7 @@ export class CodexBridge {
       // current turn, and only Codex's own spawn reports count (their thread id is Codex's).
       const spawner = child ? this.spawned(run, threadId) : true
       const current = params.turnId === (child ? run.children.get(threadId) : run.turnId)
-      const spawn = (observed?.type === "subAgentActivity" && observed.kind === "started") ||
-        (observed?.type === "collabAgentToolCall" && observed.tool === "spawnAgent" && method === "item/completed" && observed.status === "completed")
-      if (spawner && current && spawn) for (const id of adopt) run.spawnedChildren.add(id)
+      if (spawner && current && spawnedThreads(method, observed)) for (const id of adopt) this.addChild(run, id, threadId)
     }
     try {
       this.handleNotification(run, method, params, threadId, child)
@@ -2410,6 +2782,7 @@ export class CodexBridge {
         }
       }
       const root = params.turn?.rootTurnId
+      if (method === "turn/started" && typeof root === "string" && root && !run.chatRoots.has(root)) run.foreignChildTurns.add(`${threadId}\0${params.turn?.id}`)
       if (method === "turn/started" && params.turn?.status !== "completed" && typeof root === "string" && root &&
           run.chatRoots.has(root) && typeof params.turn?.id === "string") {
         const turnId = params.turn.id
@@ -2419,6 +2792,8 @@ export class CodexBridge {
       }
       if (method === "turn/completed") {
         run.ownedChildTurns.delete(`${threadId}\0${params.turn?.id}`)
+        run.foreignChildTurns.delete(`${threadId}\0${params.turn?.id}`)
+        run.endedChildren.add(threadId)
         const client = run.handle?.client
         if (client) this.dropRequests(client, (r) => r.threadId === threadId && r.turnId === params.turn?.id, true)
         for (const key of run.approvalItems.keys()) if (key.startsWith(`${threadId}\0${params.turn?.id}\0`)) run.approvalItems.delete(key)
@@ -2480,31 +2855,72 @@ export class CodexBridge {
     const item = typeof params.itemId === "string" ? run.approvalItems.get(`${threadId}\0${params.turnId}\0${params.itemId}`) : undefined
     const approval = ownerTurn && (params.turnId === ownerTurn ||
       (method === "mcpServer/elicitation/request" && params.turnId == null)) ? approvalFor(method, params, item) : undefined
-    if (!sessionId || !assertPermission || !approval || (method === "item/permissions/requestApproval" && typeof params.itemId !== "string")) {
+    if (!sessionId) {
+      client.respond(id, approvalReply(method, params, "decline"))
+      return
+    }
+    this.ask({
+      client, sessionId, agent: run.agent, approvals: run.approvals, id, method, params, threadId, turnId: ownerTurn, approval,
+      form: (reply) => {
+        const question = method === "item/tool/requestUserInput" ? nativeQuestions(params.questions)
+          : params.mode === "form" || params.mode === "openai/form" || params.mode === "openaiForm" ? mcpQuestions(params.requestedSchema)
+          : undefined
+        if (!question || !run.tools?.has("question")) return
+        return () => {
+          reply()
+          this.enqueueTool(run, id, {
+            threadId, callId: `codex-question-${randomUUID()}`, toolName: "question", input: { questions: question.questions },
+            resolve: question.reply, cancel: () => approvalReply(method, params, "cancel"),
+          })
+        }
+      },
+      reject: () => this.interrupt(run),
+    })
+  }
+
+  /**
+   * Asks the user for an approval Codex requested, through OpenCode's permissions, and answers
+   * Codex. `form` shows a request that is a question instead (undefined: it can't be shown);
+   * `reject` is a plain Reject, which stops whatever asked.
+   */
+  private ask(request: {
+    client: AppServerClient; sessionId: string; agent?: string; approvals: Map<RequestId, PendingApproval>
+    id: RequestId; method: ApprovalMethod; params: Record<string, unknown>; threadId: string; turnId?: string
+    approval: ReturnType<typeof approvalFor>
+    form: (take: () => void) => (() => void) | undefined
+    reject: () => void
+  }): void {
+    const { client, sessionId, id, method, params, threadId, turnId: ownerTurn, approval } = request
+    if (request.approvals.has(id)) return
+    const { assertPermission } = this.options
+    if (!assertPermission || !approval || (method === "item/permissions/requestApproval" && typeof params.itemId !== "string")) {
       client.respond(id, approvalReply(method, params, "decline"))
       return
     }
     const approvalId = randomUUID()
-    const pending = { approvalId, threadId, method, params }
-    run.approvals.set(id, pending)
+    const pending: PendingApproval = { approvalId, threadId, method, params, owner: request.approvals }
+    request.approvals.set(id, pending)
+    const open = () => pending.owner.get(id) === pending
+    // Its subagent outlived the turn it asked in.
+    const moved = () => pending.owner !== request.approvals
     const answer = (decision: Decision, reply: unknown = approvalReply(method, params, decision)) => {
-      if (run.approvals.get(id) !== pending) return
-      run.approvals.delete(id)
+      if (!open()) return
+      pending.owner.delete(id)
       client.respond(id, reply)
     }
     void (async () => {
       for (const { action, resources, save: canSave } of approval.requirements) {
-        if (run.approvals.get(id) !== pending) return
+        if (!open()) return
         const save = canSave === false ? [] : resources.filter((resource) => !/[*?]/.test(resource))
         const source = randomUUID()
         await assertPermission({
-          sessionID: sessionId, agent: run.agent, action, resources,
+          sessionID: sessionId, agent: request.agent, action, resources,
           ...(save.length ? { save } : {}),
           metadata: { ...approval.metadata, codexApprovalId: approvalId },
           source: { type: "tool", messageID: `codex-approval-${source}`, id: source },
         })
       }
-      if (run.approvals.get(id) !== pending) return
+      if (!open()) return
       // A form with nothing to fill in is a plain approval (Codex asks for MCP tool calls this
       // way): the codex.mcp permission just granted is the answer.
       if (method === "mcpServer/elicitation/request" && emptyForm(params)) {
@@ -2512,17 +2928,8 @@ export class CodexBridge {
         return
       }
       if (method === "item/tool/requestUserInput" || method === "mcpServer/elicitation/request") {
-        const question = method === "item/tool/requestUserInput" ? nativeQuestions(params.questions)
-          : params.mode === "form" || params.mode === "openai/form" || params.mode === "openaiForm" ? mcpQuestions(params.requestedSchema)
-          : undefined
-        if (question && run.tools?.has("question")) {
-          run.approvals.delete(id)
-          this.enqueueTool(run, id, {
-            threadId, callId: `codex-question-${randomUUID()}`, toolName: "question", input: { questions: question.questions },
-            resolve: question.reply, cancel: () => approvalReply(method, params, "cancel"),
-          })
-          return
-        }
+        const show = moved() ? undefined : request.form(() => pending.owner.delete(id))
+        if (show) return show()
         if (method === "mcpServer/elicitation/request") {
           if (params.mode !== "url" || typeof params.url !== "string" || !/^https:\/\//i.test(params.url)) {
             answer("decline")
@@ -2533,10 +2940,14 @@ export class CodexBridge {
       answer("accept")
     })().catch((error: unknown) => {
       const outcome = record(error)
-      const stillPending = run.approvals.get(id) === pending
+      const stillPending = open()
       const declined = outcome?._tag === "Tool.Error"
       answer(declined ? "decline" : "cancel")
-      if (stillPending && !declined) this.interrupt(run)
+      if (stillPending && !declined) {
+        const watch = moved() ? [...this.commands.values()].find((entry) => entry.client === client && entry.threadId === threadId) : undefined
+        if (!moved()) request.reject()
+        else if (watch) void this.stopAgent(watch)
+      }
       if (stillPending && declined && typeof outcome?.message === "string" && outcome.message.trim() && ownerTurn) {
         void client.request("turn/steer", {
           threadId, expectedTurnId: ownerTurn, input: [textInput(`OpenCode declined the request: ${outcome.message}`)],
@@ -2637,6 +3048,7 @@ export class CodexBridge {
   private finish(run: Run, turn?: TurnInfo, error?: unknown): Promise<void> {
     if (run.finishing) return Promise.resolve()
     run.finishing = true
+    this.followAgents(run)
     run.started.resolve(false)
     run.stopped.abort()
     // After a continuation already attached (its messages become the follow-up: steering fails
@@ -2653,6 +3065,8 @@ export class CodexBridge {
     run.cleanEnd = !run.quotaNotice && !error && turn?.status === "completed" && !run.interrupted
     const next = run.cleanEnd && run.followUp
     const hold = !next && this.holdForCommands(run)
+    // Stop came while the turn was ending: nothing of it goes on.
+    const stoppedLate = () => run.stoppedLate || !!run.step?.options.abortSignal?.aborted
     // Everything up to the cleanup below may fail (a stream gone, a store error): the run still ends.
     const handle = run.handle
     try {
@@ -2753,8 +3167,8 @@ export class CodexBridge {
         else if (this.handles.get(run.key) === handle) {
           const idle = () => {
             if (this.active.has(run.key) || this.handles.get(run.key) !== handle) return
-            // Commands still run in it: Codex reports their end only to a subscribed client.
-            if (this.commands.get(`${run.profile.id}\0${handle.threadId}`)?.items.size) {
+            // Commands still run in it, or subagents it started work: Codex reports to a subscribed client only.
+            if (run.sessionId && this.chatCommandsRunning(run.profile.id, run.sessionId)) {
               handle.idle = setTimeout(idle, THREAD_IDLE_MS)
               handle.idle.unref?.()
               return
@@ -2770,7 +3184,7 @@ export class CodexBridge {
       // A note the turn couldn't carry goes back; a waiting one wakes the chat now, unless the
       // turn was stopped (Stop, Reset, deleting the chat): the next turn carries it.
       if (run.wakeNote && (!run.turnId || run.quotaNotice)) this.restoreWake(run.wakeNote)
-      if (run.sessionId && !run.interrupted && !run.quotaNotice) this.resumeWake(run.key)
+      if (run.sessionId && !run.interrupted && !run.stoppedLate && !run.quotaNotice) this.resumeWake(run.key)
       // Commands the turn leaves running (its own and its subagents'): checked against Codex's list
       // now, then every minute.
       const chatKey = run.sessionId && `${run.profile.id}|${run.sessionId}`
@@ -2787,8 +3201,14 @@ export class CodexBridge {
       }
       run.lease?.release()
       run.finalized = true
-      if (run.step && next && !run.step.options.abortSignal?.aborted) this.forward(run, next)
-      else if (run.step && hold && run.sessionId) {
+      const stopped = stoppedLate()
+      // A stopped subagent is stopped with what it started, also when the stop came this late.
+      if (stopped && !run.interrupted && run.subagent && run.sessionId) void this.terminateChatCommands(run.profile.id, run.sessionId)
+      if (run.step && next && !stopped) this.forward(run, next)
+      else if (run.step && (next || hold) && stopped) {
+        this.emit(run, { type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens), finishReason: { unified: "stop", raw: "interrupted" } })
+        this.closeStep(run)
+      } else if (run.step && hold && run.sessionId) {
         this.heldSteps.set(run.key, run)
         // The commands may have ended meanwhile, with or without a note (a note continues it).
         this.settleHeld(run.profile.id, run.sessionId)
@@ -2964,6 +3384,7 @@ export class CodexBridge {
       if (run.sessionId) void this.terminateChatCommands(run.profile.id, run.sessionId)
       return this.endHeld(run, "interrupted")
     }
+    if (run.finishing) run.stoppedLate = true
     if (run.interrupted || run.finishing) return
     run.interrupted = true
     run.stopped.abort()
@@ -3114,11 +3535,20 @@ export class CodexBridge {
     this.chatLineage.delete(key)
     // The old thread's commands run on, but their ends no longer concern the chat.
     this.takeWake(key)
-    for (const watch of this.commands.values()) if (watch.chatKey === `${profileId}|${sessionId}`) watch.wake = false
+    const mute = () => {
+      for (const watch of this.commands.values()) {
+        if (watch.chatKey !== `${profileId}|${sessionId}`) continue
+        watch.wake = false
+        // Nor can the user still allow what the old thread's subagents asked for.
+        this.withdrawAgentApprovals(watch, true)
+      }
+    }
+    mute()
     const run = this.active.get(key)
     if (run) {
       this.interrupt(run)
       await run.done.promise
+      mute()
       // A note the turn held but never sent was put back as it ended.
       this.takeWake(key)
     }
@@ -3276,7 +3706,10 @@ export class CodexBridge {
   /** Subagents and commands running now in a chat (live status for the GUI). */
   getActivity(profileId: string, sessionId: string): Activity[] {
     const key = `${profileId}|${sessionId}`
-    return [...(this.activity.get(key) ?? []).map((a) => ({ ...a })), ...this.commandActivity(key)]
+    const turn = (this.activity.get(key) ?? []).map((a) => ({ ...a }))
+    // A subagent an earlier turn left working can be used by this one too: listed once.
+    const listed = new Set(turn.map((agent) => agent.id))
+    return [...turn, ...this.commandActivity(key).filter((item) => !listed.has(item.id))]
   }
 
   private hasActivity(key: string): boolean {
@@ -3335,7 +3768,8 @@ export class CodexBridge {
     this.stoppedNotices.delete(this.key(profileId, sessionId))
     for (const watch of [...this.commands.values()]) {
       if (watch.chatKey !== chatKey) continue
-      if ([...watch.items.values()].some((item) => !item.processId)) await this.checkCommands(watch)
+      await this.stopAgent(watch)
+      if ([...watch.items.values()].some((item) => !item.processId && !item.subagent)) await this.checkCommands(watch)
       const ids = [...watch.items.values()].map((item) => item.processId).filter((id): id is string => !!id)
       await Promise.all(ids.map((processId) => watch.client.request("thread/backgroundTerminals/terminate", { threadId: watch.threadId, processId }, { timeoutMs: 5_000 }).catch(() => {})))
       this.dropWatch(watch)
@@ -3432,7 +3866,8 @@ function settles(promise: Promise<void>, ms: number, signal?: AbortSignal): Prom
 }
 
 export function chatTitle(text: string): string {
-  return titleFromRequest(text) || "Codex chat"
+  // An image- or file-only first message has an empty <message>.
+  return titleFromRequest(text) || (/<message>\s*<\/message>/.test(text) ? "Attachment" : "Codex chat")
 }
 
 /**
@@ -3444,8 +3879,15 @@ export function chatTitle(text: string): string {
 export function titleFromRequest(text: string): string {
   const line = (value: string) => value.trim().split(/\r?\n/).find((part) => part.trim())?.trim().slice(0, 80) ?? ""
   const current = /\nCurrent title: ([^\n]*)\nReply with only a different title\.\s*$/.exec(text)?.[1]?.trim()
-  const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(text)?.[1]
-  const conversation = /<conversation>\n([\s\S]*?)\n<\/conversation>/.exec(text)?.[1]
+  // The wrapper is whichever tag opens first, up to its last closing tag: the user's own text may
+  // hold the same tags.
+  const opens = (tag: string) => { const at = text.indexOf(`<${tag}>\n`); return at < 0 ? Infinity : at }
+  const outer = opens("conversation") < opens("message") ? "conversation" : "message"
+  const start = opens(outer) + outer.length + 3
+  const end = text.lastIndexOf(`\n</${outer}>`)
+  const inside = Number.isFinite(start) && end >= start ? text.slice(start, end) : undefined
+  const message = outer === "message" ? inside : undefined
+  const conversation = outer === "conversation" ? inside : undefined
   const candidates: string[] = []
   if (conversation !== undefined) {
     const [original, recent = ""] = conversation.replace(/^Original request:\n/, "").split("\n\nRecent conversation:\n")
@@ -3474,10 +3916,4 @@ export function autoCompactLimit(window?: number): number | undefined {
   const trigger = window - Math.max(Math.floor(window * 0.15), window >= 32_000 ? 16_000 : 0)
   if (trigger <= 0) return
   return Math.min(trigger + Math.ceil(window * 0.02), window - 1)
-}
-
-export function compactionDigest(messages: readonly string[], coveredByCodex = false): string {
-  const recent = messages.filter((message) => message.trim()).slice(-8).map((text) => text.trim().slice(0, 1_000))
-  const context = coveredByCodex ? "The Codex thread already has this conversation." : "This is a local digest of recent OpenCode messages."
-  return ["## Recent conversation", ...recent, "## Context", context].join("\n\n")
 }

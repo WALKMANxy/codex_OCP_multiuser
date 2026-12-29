@@ -2754,6 +2754,489 @@ describe("commands the plugin's stops end are named in the chat's next reply", (
   })
 })
 
+describe("Codex subagents that go on after the turn that started them", () => {
+  const user = (text: string, messageId: string) => ({
+    role: "user" as const, content: [{ type: "text" as const, text }], providerOptions: { codexMultiuser: { messageId } },
+  })
+  const on = (threadId: string, method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId, ...params } } })
+  const spawn = (id: string, name: string, from?: string) => from
+    ? on(from, "item/started", { turnId: `${from}-1`, item: { type: "subAgentActivity", id: `spawn-${id}`, kind: "started", agentThreadId: id, agentPath: `/root/${name}` } })
+    : notify("item/started", { item: { type: "subAgentActivity", id: `spawn-${id}`, kind: "started", agentThreadId: id, agentPath: `/root/${name}` } })
+  const begin = (id: string) => on(id, "turn/started", { turn: { id: `${id}-1`, rootTurnId: "$TURN", status: "inProgress", items: [] } })
+  const says = (id: string, text: string) => on(id, "item/completed", { turnId: `${id}-1`, item: { type: "agentMessage", id: `${id}-m`, text } })
+  const ends = (id: string, status = "completed", message?: string) =>
+    on(id, "turn/completed", { turn: { id: `${id}-1`, rootTurnId: "$TURN", status, items: [], error: message ? { message } : null } })
+  const shell = (id: string, item: string, command: string) =>
+    on(id, "item/started", { turnId: `${id}-1`, item: { type: "commandExecution", id: item, command, commandActions: [], cwd: ".", processId: "7", status: "inProgress" } })
+  const setup = async (scenario: unknown, options: Record<string, unknown> = {}) => {
+    const fixture = await serverFixture(scenario)
+    const wakes: string[] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false }),
+      wakeDelayMs: 100, wakeRetryMs: 200,
+      wakeSession: async (_profileId, _sessionId, text) => {
+        wakes.push(text)
+        return true
+      },
+      ...options,
+    })
+    const model = bridge.model(fixture.profile, "gpt-test")
+    const activity = () => bridge.getActivity(fixture.profile.id, "chat")
+    const turns = async () => (await fixture.log()).filter((message) => message.method === "turn/start")
+    return {
+      fixture, bridge, wakes, model, activity, turns,
+      start: async (id = "u1") => drain((await model.doStream(call("start", id))).stream),
+      dispose: async () => {
+        await bridge.dispose()
+        await fixture.dispose()
+      },
+    }
+  }
+  const until = async (check: () => boolean, ms = 3_000) => {
+    const start = Date.now()
+    while (!check() && Date.now() - start < ms) await sleep(10)
+  }
+
+  test("both stay in the live status with what they do, and one wake brings Codex their results", async () => {
+    const t = await setup({ turns: [
+      [
+        spawn("kid", "counter"), begin("kid"), spawn("kid2", "lister"), begin("kid2"), { complete: "completed" }, { sleep: 100 },
+        shell("kid", "late", "cargo test"), { sleep: 300 },
+        on("kid", "item/completed", { turnId: "kid-1", item: { type: "commandExecution", id: "late", command: "cargo test", status: "completed", exitCode: 0, aggregatedOutput: "" } }),
+        says("kid", "There are 42 files."), ends("kid"), ends("kid2", "failed", "Model overloaded"),
+      ],
+      [delta("42 files."), { complete: "completed" }],
+    ] })
+    try {
+      await t.start()
+      expect(t.activity().map((item) => [item.kind, item.id, item.label])).toEqual([["subagent", "kid", "counter"], ["subagent", "kid2", "lister"]])
+      await until(() => t.activity().length === 3)
+      expect(t.activity().find((item) => item.kind === "command")).toMatchObject({ label: "cargo test", agent: "counter" })
+      expect(t.activity().find((item) => item.id === "kid")).toMatchObject({ tools: 1, lastAction: "Bash: cargo" })
+      await until(() => t.wakes.length > 0)
+      await sleep(250)
+      expect(t.wakes).toHaveLength(1)
+      expect(t.activity()).toEqual([])
+      await drain((await t.model.doStream({
+        headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": "w1" },
+        prompt: [user("start", "u1"), { role: "assistant", content: [{ type: "text", text: "started" }] }, user(t.wakes[0], "w1")],
+      })).stream)
+      const note: string = (await t.turns()).at(-1)!.params.input[0].text
+      expect(note).toStartWith("[OpenCode: 2 subagents you started have finished.]")
+      expect(note).toContain("- Subagent counter finished.\nIts last message:\n```\nThere are 42 files.\n```")
+      expect(note).toContain("- Subagent lister failed.\nIts last message:\n```\nModel overloaded\n```")
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("one that ends during a later turn, or is interrupted, or after Reset, gets no note", async () => {
+    const t = await setup({ turns: [
+      [spawn("kid", "a"), begin("kid"), spawn("kid2", "b"), begin("kid2"), spawn("kid3", "c"), begin("kid3"), { complete: "completed" }, { sleep: 100 }, ends("kid2", "interrupted")],
+      // Codex hands a running turn the result by itself.
+      [says("kid", "done"), ends("kid"), { sleep: 100 }, { complete: "completed" }, { sleep: 400 }, ends("kid3")],
+    ] })
+    try {
+      await t.start()
+      await until(() => t.activity().length === 2)
+      await t.start("u2")
+      expect(t.activity().map((item) => item.id)).toEqual(["kid3"])
+      await t.bridge.forget(t.fixture.profile.id, "chat")
+      await until(() => t.activity().length === 0)
+      await sleep(300)
+      expect(t.activity()).toEqual([])
+      expect(t.wakes).toEqual([])
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("a subagent's own subagent is listed, and reports to it, not to the chat", async () => {
+    const t = await setup({ turns: [[
+      spawn("kid", "lead"), begin("kid"), { complete: "completed" }, { sleep: 100 },
+      spawn("grandkid", "worker", "kid"), begin("grandkid"), { sleep: 200 }, says("grandkid", "part done"), ends("grandkid"),
+      { sleep: 300 }, says("kid", "all done"), ends("kid"),
+    ]] })
+    try {
+      await t.start()
+      await until(() => t.activity().length === 2)
+      expect(t.activity().map((item) => item.label)).toEqual(["lead", "worker"])
+      await until(() => t.activity().length === 1)
+      await sleep(200)
+      expect(t.wakes).toEqual([])
+      await until(() => t.wakes.length > 0)
+      expect(t.wakes).toHaveLength(1)
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("one whose end was never reported is let go once Codex says its thread is idle", async () => {
+    const t = await setup({
+      turns: [[spawn("kid", "a"), begin("kid"), says("kid", "the result"), { complete: "completed" }]],
+      handlers: { "thread/read": { result: { thread: { id: "kid", status: { type: "idle" } } } } },
+    }, { commandCheckMs: 50, commandGraceMs: 200 })
+    try {
+      await t.start()
+      expect(t.activity()).toHaveLength(1)
+      await until(() => t.wakes.length > 0)
+      expect(t.activity()).toEqual([])
+      expect(t.wakes).toHaveLength(1)
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  describe("their approvals", () => {
+    const ask = (id: string, item: string, command: string) => ({ request: {
+      method: "item/commandExecution/requestApproval", background: true,
+      params: { threadId: id, turnId: `${id}-1`, itemId: item, command, cwd: "." },
+    } })
+    const permission = () => {
+      const asked: { input: any; settle: (error?: unknown) => void }[] = []
+      const assertPermission = (input: any) => new Promise<void>((resolve, reject) => {
+        asked.push({ input, settle: (error) => error === undefined ? resolve() : reject(error) })
+      })
+      return { asked, assertPermission }
+    }
+    const answers = async (t: Awaited<ReturnType<typeof setup>>) =>
+      (await t.fixture.log()).filter((message) => !message.method && message.result?.decision).map((message) => message.result.decision)
+
+    test("asked before or after the turn's end, the user can still answer them", async () => {
+      const p = permission()
+      const cancelled: string[] = []
+      const t = await setup({ turns: [[
+        spawn("kid", "a"), begin("kid"), shell("kid", "one", "npm test"), ask("kid", "one", "npm test"), { sleep: 100 }, { complete: "completed" }, { sleep: 200 },
+        shell("kid", "two", "cargo test"), ask("kid", "two", "cargo test"), { sleep: 500 }, says("kid", "ok"), ends("kid"),
+      ]] }, { assertPermission: p.assertPermission, cancelPermission: async (_session: string, id: string) => { cancelled.push(id) } })
+      try {
+        await t.start()
+        await until(() => p.asked.length === 2)
+        expect(await answers(t)).toEqual([])
+        expect(cancelled).toEqual([])
+        expect(p.asked.map(({ input }) => [input.sessionID, input.action, input.resources])).toEqual([
+          ["chat", "codex.execute", ["npm test"]], ["chat", "codex.execute", ["cargo test"]],
+        ])
+        for (const { settle } of p.asked) settle()
+        await until(() => t.wakes.length > 0)
+        expect(await answers(t)).toEqual(["accept", "accept"])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("Reject stops the subagent; one that ends takes its prompt back; an OpenCode tool is refused with the reason", async () => {
+      const p = permission()
+      const cancelled: string[] = []
+      const t = await setup({ turns: [[
+        spawn("kid", "a"), begin("kid"), spawn("kid2", "b"), begin("kid2"), { complete: "completed" }, { sleep: 100 },
+        { request: { method: "item/tool/call", params: { threadId: "kid", turnId: "kid-1", callId: "c", namespace: "opencode", tool: "execute", arguments: {} } } },
+        shell("kid", "one", "npm test"), ask("kid", "one", "npm test"), shell("kid2", "two", "cargo test"), ask("kid2", "two", "cargo test"),
+        { sleep: 200 }, ends("kid2", "interrupted"),
+      ]] }, { assertPermission: p.assertPermission, cancelPermission: async (_session: string, id: string) => { cancelled.push(id) } })
+      try {
+        await t.start()
+        await until(() => p.asked.length === 2)
+        p.asked[0].settle(new Error("rejected"))
+        await until(() => cancelled.length > 0)
+        await sleep(100)
+        expect(cancelled).toEqual([p.asked[1].input.metadata.codexApprovalId])
+        expect(await answers(t)).toEqual(["cancel", "cancel"])
+        const log = await t.fixture.log()
+        expect(log.filter((message) => message.method === "turn/interrupt").map((message) => message.params)).toEqual([{ threadId: "kid", turnId: "kid-1" }])
+        expect(JSON.stringify(log.find((message) => !message.method && message.result?.success === false))).toContain("The chat's turn has ended")
+        expect(t.wakes).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("another chat's turn on its thread asks nobody here, and its result isn't this chat's", async () => {
+      const p = permission()
+      const t = await setup({ turns: [[
+        spawn("kid", "a"), { complete: "completed" }, { sleep: 100 },
+        on("kid", "turn/started", { turn: { id: "kid-1", rootTurnId: "someone-elses", status: "inProgress", items: [] } }),
+        shell("kid", "one", "npm test"), ask("kid", "one", "npm test"), { sleep: 100 }, says("kid", "secret"), ends("kid"),
+      ]] }, { assertPermission: p.assertPermission })
+      try {
+        await t.start()
+        expect(t.activity()).toHaveLength(1)
+        await until(() => t.activity().length === 0)
+        await sleep(400)
+        expect(p.asked).toEqual([])
+        expect(await answers(t)).toEqual(["cancel"])
+        expect(t.wakes).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("another chat's turn already followed when the turn ends stays out too", async () => {
+      const t = await setup({ turns: [[
+        spawn("kid", "a"), begin("kid"), says("kid", "mine"), ends("kid"),
+        on("kid", "turn/started", { turn: { id: "kid-2", rootTurnId: "someone-elses", status: "inProgress", items: [] } }),
+        on("kid", "item/completed", { turnId: "kid-2", item: { type: "agentMessage", id: "m2", text: "secret" } }), { complete: "completed" }, { sleep: 100 },
+        on("kid", "turn/completed", { turn: { id: "kid-2", rootTurnId: "someone-elses", status: "completed", items: [] } }),
+      ]] })
+      try {
+        await t.start()
+        expect(t.activity()).toEqual([])
+        await sleep(400)
+        expect(t.wakes).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("another chat's turn that starts while a turn of this chat's is starting is told apart at its end", async () => {
+      const t = await setup({
+        turns: [[spawn("kid", "a"), { complete: "completed" }]],
+      })
+      try {
+        await t.start()
+        expect(t.activity()).toHaveLength(1)
+        const bridge = t.bridge as any
+        const watch = [...bridge.commands.values()][0]
+        // A turn of the chat's own that Codex hasn't given an ID yet.
+        const key = bridge.key(t.fixture.profile.id, "chat")
+        bridge.active.set(key, {})
+        bridge.agentTurn(watch, true, { id: "kid-1", rootTurnId: "someone-elses" })
+        expect(t.activity()).toHaveLength(1)
+        bridge.active.delete(key)
+        bridge.agentTurn(watch, false, { id: "kid-1", status: "completed", items: [{ type: "agentMessage", text: "secret" }] })
+        expect(t.activity()).toEqual([])
+        await sleep(300)
+        expect(t.wakes).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("one that ends before the chat's starting turn has its ID is judged once it has", async () => {
+      const t = await setup({ turns: [[spawn("kid", "a"), { complete: "completed" }]] })
+      try {
+        await t.start()
+        const bridge = t.bridge as any
+        const watch = [...bridge.commands.values()][0]
+        const key = bridge.key(t.fixture.profile.id, "chat")
+        const started = Promise.withResolvers<boolean>()
+        const starting = { started, finishing: false } as any
+        bridge.active.set(key, starting)
+        bridge.agentTurn(watch, true, { id: "kid-1", rootTurnId: "turn-new" })
+        bridge.agentTurn(watch, false, { id: "kid-1", status: "completed", items: [{ type: "agentMessage", text: "mine" }] })
+        expect(t.activity()).toHaveLength(1)
+        bridge.chatLineage.get(key).chatRoots.add("turn-new")
+        bridge.active.delete(key)
+        started.resolve(true)
+        await until(() => t.wakes.length > 0)
+        expect(t.activity()).toEqual([])
+        expect(t.wakes).toHaveLength(1)
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("one its starter reported finished, or an earlier one only named again, isn't followed", async () => {
+      const done = (id: string, name: string) => notify("item/completed", { item: {
+        type: "collabAgentToolCall", id: `wait-${id}-${name}`, tool: "wait", status: "completed", receiverThreadIds: [id], agentsStates: { [id]: { status: "completed", message: "ok" } },
+      } })
+      const t = await setup({ turns: [
+        [on("kid", "thread/started", { thread: { id: "kid", parentThreadId: "$THREAD" } }), spawn("kid", "a"), done("kid", "1"), { complete: "completed" }],
+        [done("kid", "2"), { complete: "completed" }],
+      ] })
+      try {
+        await t.start()
+        expect(t.activity()).toEqual([])
+        await t.start("u2")
+        expect(t.activity()).toEqual([])
+        await sleep(300)
+        expect(t.wakes).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("a subagent's own subagent whose thread was made just before the turn's end is followed, and can ask", async () => {
+      const p = permission()
+      const t = await setup({ turns: [[
+        spawn("kid", "lead"), begin("kid"), on("grandkid", "thread/started", { thread: { id: "grandkid", parentThreadId: "kid" } }), { complete: "completed" },
+        begin("grandkid"), spawn("grandkid", "worker", "kid"), { sleep: 50 }, shell("grandkid", "one", "npm test"), ask("grandkid", "one", "npm test"),
+      ]] }, { assertPermission: p.assertPermission })
+      try {
+        await t.start()
+        await until(() => p.asked.length === 1)
+        p.asked[0].settle()
+        await sleep(100)
+        expect(await answers(t)).toEqual(["accept"])
+        expect(t.activity().filter((item) => item.kind === "subagent").map((item) => item.label)).toEqual(["lead", "worker"])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("one Codex resolves while a later turn follows the subagent is taken back, unanswered", async () => {
+      const p = permission()
+      const cancelled: string[] = []
+      const t = await setup({ turns: [
+        [spawn("kid", "a"), begin("kid"), { complete: "completed" }, { sleep: 50 }, shell("kid", "one", "npm test"), ask("kid", "one", "npm test")],
+        [spawn("kid", "a"), { sleep: 100 }, on("kid", "serverRequest/resolved", { requestId: 0 }), { sleep: 100 }, { complete: "completed" }],
+      ] }, { assertPermission: p.assertPermission, cancelPermission: async (_session: string, id: string) => { cancelled.push(id) } })
+      try {
+        await t.start()
+        await until(() => p.asked.length === 1)
+        await t.start("u2")
+        expect(cancelled).toEqual([p.asked[0].input.metadata.codexApprovalId])
+        p.asked[0].settle()
+        await sleep(100)
+        expect(await answers(t)).toEqual([])
+      } finally {
+        await t.dispose()
+      }
+    })
+
+    test("Reset, and a subagent Codex no longer knows, take them back; the chat hears of the second", async () => {
+      const p = permission()
+      const steps = [spawn("kid", "a"), begin("kid"), { complete: "completed" }, { sleep: 50 }, shell("kid", "one", "npm test"), ask("kid", "one", "npm test")]
+      const reset = await setup({ turns: [steps] }, { assertPermission: p.assertPermission })
+      const lost = await setup({ turns: [steps], handlers: { "thread/read": { error: { code: -32600, message: "thread not found" } } } },
+        { assertPermission: p.assertPermission, commandCheckMs: 50, commandGraceMs: 300 })
+      try {
+        await Promise.all([reset.start(), lost.start()])
+        await until(() => p.asked.length === 2)
+        await reset.bridge.forget(reset.fixture.profile.id, "chat")
+        await until(() => lost.wakes.length > 0)
+        for (const { settle } of p.asked) settle()
+        await sleep(100)
+        expect(await answers(reset)).toEqual(["cancel"])
+        expect(await answers(lost)).toEqual(["cancel"])
+        expect(lost.activity().filter((item) => item.kind === "subagent")).toEqual([])
+        expect([reset.wakes.length, lost.wakes.length]).toEqual([0, 1])
+      } finally {
+        await reset.dispose()
+        await lost.dispose()
+      }
+    })
+
+    test("a subagent's own subagent can ask before Codex reports who started it", async () => {
+      const p = permission()
+      const t = await setup({ turns: [[
+        spawn("kid", "lead"), begin("kid"), { complete: "completed" }, { sleep: 100 },
+        on("grandkid", "thread/started", { thread: { id: "grandkid", parentThreadId: "kid" } }), begin("grandkid"),
+        shell("grandkid", "one", "npm test"), ask("grandkid", "one", "npm test"), spawn("grandkid", "worker", "kid"), { sleep: 200 },
+        ends("grandkid"), spawn("grandkid", "worker", "kid"),
+      ]] }, { assertPermission: p.assertPermission })
+      try {
+        await t.start()
+        await until(() => p.asked.length === 1)
+        await until(() => t.activity().some((item) => item.label === "worker"))
+        p.asked[0].settle()
+        await until(() => !t.activity().some((item) => item.id === "grandkid"))
+        await sleep(100)
+        expect(await answers(t)).toEqual(["accept"])
+        // The late report of its start doesn't bring it back.
+        expect(t.activity().filter((item) => item.kind === "subagent").map((item) => item.id)).toEqual(["kid"])
+      } finally {
+        await t.dispose()
+      }
+    })
+  })
+
+  test("a removed profile's chat isn't woken for one that had just ended", async () => {
+    const t = await setup({ turns: [[spawn("kid", "a"), begin("kid"), { complete: "completed" }, { sleep: 100 }, says("kid", "done"), ends("kid")]] }, { wakeDelayMs: 300 })
+    try {
+      await t.start()
+      await until(() => t.activity().length === 0)
+      t.bridge.stopProfile(t.fixture.profile.id, "removed")
+      await sleep(500)
+      expect(t.wakes).toEqual([])
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("a held reply still gets the first one's result when the last one ends without any", async () => {
+    const t = await setup({ turns: [
+      [spawn("kid", "a"), begin("kid"), spawn("kid2", "b"), begin("kid2"), delta("Started."), { complete: "completed" },
+        { sleep: 100 }, says("kid", "PLUM7"), ends("kid"), { sleep: 400 }, ends("kid2", "interrupted")],
+      [delta(" It said PLUM7."), { complete: "completed" }],
+    ] }, { session: async () => ({ subagent: true }) })
+    try {
+      const parts = await Promise.race([t.start(), sleep(3_000).then(() => [] as LanguageModelV3StreamPart[])])
+      expect(parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta).join("")).toBe("Started. It said PLUM7.")
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("Stop as soon as the turn has ended stops what an OpenCode subagent left running", async () => {
+    const t = await setup({ turns: [[spawn("kid", "a"), begin("kid"), delta("Started."), { complete: "completed" }]] }, { session: async () => ({ subagent: true }) })
+    try {
+      // In the same tick as the turn's end: before its end is handled any further.
+      const bridge = t.bridge as any
+      const finish = bridge.finish.bind(bridge)
+      bridge.finish = (run: unknown, ...rest: unknown[]) => {
+        const ended = finish(run, ...rest)
+        bridge.interruptSession("chat")
+        return ended
+      }
+      const parts = await Promise.race([t.start(), sleep(3_000).then(() => undefined)])
+      expect(parts?.filter((part) => part.type === "finish")).toHaveLength(1)
+      await sleep(100)
+      expect((await t.fixture.log()).filter((message) => message.method === "turn/interrupt").map((message) => message.params)).toEqual([{ threadId: "kid", turnId: "kid-1" }])
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("Stop while the turn is ending ends a reply about to be held, and what it would wait for", async () => {
+    const t = await setup({
+      turns: [[spawn("kid", "a"), begin("kid"), delta("Started."), { complete: "completed" }]],
+      handlers: { "thread/name/set": { before: [{ sleep: 400 }] } },
+    }, { session: async () => ({ subagent: true, title: "Named" }) })
+    try {
+      const stop = new AbortController()
+      void (async () => {
+        while (!(await t.fixture.log().catch(() => [])).some((message) => message.method === "thread/name/set")) await sleep(10)
+        stop.abort()
+      })()
+      const parts = await Promise.race([
+        t.model.doStream({ ...call("start", "u1"), abortSignal: stop.signal }).then(({ stream }) => drain(stream)), sleep(3_000).then(() => undefined),
+      ])
+      expect(parts).toBeDefined()
+      await until(() => t.activity().length === 0, 200)
+      expect((await t.fixture.log()).filter((message) => message.method === "turn/interrupt").map((message) => message.params))
+        .toEqual([{ threadId: "kid", turnId: "kid-1" }])
+    } finally {
+      await t.dispose()
+    }
+  })
+
+  test("an OpenCode subagent's reply waits for them; Stop interrupts them", async () => {
+    const steps = [spawn("kid", "a"), begin("kid"), delta("Started."), { complete: "completed" }]
+    const waits = await setup({ turns: [
+      [...steps, { sleep: 300 }, says("kid", "PLUM7"), ends("kid")], [delta(" It said PLUM7."), { complete: "completed" }],
+    ] }, { session: async () => ({ subagent: true }) })
+    const stops = await setup({ turns: [steps] }, { session: async () => ({ subagent: true }) })
+    try {
+      const parts = await waits.start()
+      expect(parts.filter((part) => part.type === "text-delta").map((part: any) => part.delta).join("")).toBe("Started. It said PLUM7.")
+      expect(parts.filter((part) => part.type === "finish")).toHaveLength(1)
+      const stop = new AbortController()
+      // Once the turn has ended and the reply is held for the subagent.
+      void until(() => stops.activity().length > 0).then(() => sleep(100)).then(() => stop.abort())
+      const stopped = await drain((await stops.model.doStream({ ...call("start", "u1"), abortSignal: stop.signal })).stream)
+      expect(stopped.filter((part) => part.type === "finish")).toHaveLength(1)
+      await sleep(100)
+      expect((await stops.fixture.log()).filter((message) => message.method === "turn/interrupt").map((message) => message.params))
+        .toEqual([{ threadId: "kid", turnId: "kid-1" }])
+      expect([...waits.wakes, ...stops.wakes]).toEqual([])
+    } finally {
+      await waits.dispose()
+      await stops.dispose()
+    }
+  })
+})
+
 describe("a subagent's chat (OpenCode gave it a parent)", () => {
   const command = { type: "commandExecution", id: "cmd-bg", command: "npm test", commandActions: [], cwd: ".", processId: "41", source: "unifiedExecStartup", status: "inProgress" }
   const end = (id: string, exitCode: number, aggregatedOutput: string | null) =>

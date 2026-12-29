@@ -14,7 +14,7 @@ const MAX_TITLE_CHARS = 80
 const MOVED_ON_ITEMS: ReadonlySet<string> = new Set(["userMessage", "contextCompaction"])
 export const BACKGROUND_NOTE = "Still running in the background. Codex can check on it later; Running now in the Codex popover can stop it."
 /** Max characters of a subagent's latest action in the live status. */
-const MAX_ACTIVITY_ACTION = 120
+export const MAX_ACTIVITY_ACTION = 120
 
 /** A Codex subagent (child thread) running now, for the GUI's live status; never in the chat. */
 export interface SubagentActivity {
@@ -28,7 +28,7 @@ export interface SubagentActivity {
 }
 
 /** One line, secrets redacted, capped. */
-function clean(text: string, max: number): string {
+export function clean(text: string, max: number): string {
   return truncate(oneLine(redactSecrets(text)), max)
 }
 
@@ -49,12 +49,12 @@ function programName(command: string | undefined): string {
 }
 
 /** An agent's display name: the last part of its Codex agent path (`/root/count_src` -> `count_src`). */
-function agentName(path: string | undefined): string | undefined {
+export function agentName(path: string | undefined): string | undefined {
   return path?.split("/").filter(Boolean).pop() || undefined
 }
 
 /** What a subagent's item does, for its live status (only tool items count). */
-function childAction(item: RecordObj): string | undefined {
+export function childAction(item: RecordObj): string | undefined {
   switch (item.type) {
     case "commandExecution": {
       // Codex's parse of the command (it sees through shell wrappers like powershell.exe -Command).
@@ -332,6 +332,16 @@ export class TurnTranslator {
     return [...this.agents.values()].map(({ id, kind, label, description, startedAt, tools, lastAction }) => ({
       id, kind, label, ...(description ? { description } : {}), startedAt, tools, ...(lastAction ? { lastAction } : {}),
     }))
+  }
+
+  /** Subagents whose end Codex hasn't reported: they go on after the turn (see endTurn). */
+  unfinishedAgents(): (SubagentActivity & { turnId?: string; result?: string })[] {
+    return [...this.agents.values()].filter((agent) => !agent.parentEnd).map(({ announced, parentEnd, ...agent }) => ({ ...agent }))
+  }
+
+  /** Whether the subagent's end was reported in this turn, by itself or by what started it. */
+  agentFinished(threadId: string): boolean {
+    return this.finishedAgents.has(threadId) || this.agents.get(threadId)?.parentEnd !== undefined
   }
 
   /** A subagent's name, once known (its spawn, its thread or its path). */

@@ -47,6 +47,8 @@ export interface HistoryMessage {
   id?: string
   profileId?: string
   threadId?: string
+  /** A checkpoint: the newest messages, which OpenCode kept word for word beside the summary. */
+  recent?: string
 }
 
 function string(value: unknown): string | undefined {
@@ -87,14 +89,23 @@ export function isLocalAssistant(message: unknown): boolean {
   return marker(value)?.local === true || (Array.isArray(parts) && parts.length > 0 && parts.every(isLocalPart))
 }
 
+/**
+ * Where the recent context OpenCode appends to a checkpoint starts, or -1. Only its own trailing
+ * block counts: right after the summary (the messages in it may hold the tag too).
+ */
+function recentStart(text: string): number {
+  if (!/<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text)) return -1
+  const joint = /<\/summary>\s*<recent-context>/.exec(text)
+  return joint ? joint.index + joint[0].length - "<recent-context>".length : text.lastIndexOf("<recent-context>")
+}
+
 export function checkpointSummary(text: string): string | undefined {
   if (!text.startsWith("<conversation-checkpoint>") || !text.endsWith("</conversation-checkpoint>") ||
       !text.includes("The following is a summary and serialized record of earlier conversation.")) return
   // The summary is the conversation's own text and may hold the tags; OpenCode appends the recent
   // context (the user's text) after it: the summary ends at the last </summary> before that.
   const start = text.indexOf("<summary>")
-  // Only OpenCode's own trailing block counts: the checkpoint ends with it.
-  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  const trailing = recentStart(text)
   let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
   if (end <= start) end = text.lastIndexOf("</summary>")
   if (start < 0 || end < start) return
@@ -153,7 +164,7 @@ export function recentEntries(recent: string): { role: "user" | "assistant"; tex
 /** The kept stretch of a checkpoint: its metadata's `recent`, else the `<recent-context>` in its text. */
 export function checkpointRecent(checkpoint: any, text: string): string | undefined {
   if (typeof checkpoint?.metadata?.recent === "string") return checkpoint.metadata.recent
-  return /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(text)?.[1]
+  return trailingRecent(text)
 }
 
 const sameStart = (a: string, b: string) => {
@@ -219,6 +230,17 @@ function userText(text: string): string {
   return parseSideQuestion(text) === null && !isWakeText(text) ? text : ""
 }
 
+/** The recent context OpenCode appends to a checkpoint (its own trailing block only). */
+function trailingRecent(text: string): string | undefined {
+  const start = recentStart(text)
+  if (start < 0) return
+  return text.slice(start + "<recent-context>".length, text.lastIndexOf("</recent-context>")).trim() || undefined
+}
+
+function withRecent(recent: string | undefined): { recent?: string } {
+  return recent ? { recent } : {}
+}
+
 export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
   const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
   return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {
@@ -229,7 +251,7 @@ export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
     if (message.role === "user") {
       const summary = checkpointSummary(text)
       // A side question stays a boundary, without its text (it isn't part of the conversation).
-      return summary ? [{ role: "checkpoint", text: summary }] : [{
+      return summary ? [{ role: "checkpoint", text: summary, ...withRecent(trailingRecent(text)) }] : [{
         role: "user", text: userText(text), id: string(message.providerOptions?.codexMultiuser?.messageId),
       }]
     }
@@ -261,7 +283,10 @@ export function sessionHistory(messages: readonly unknown[], beforeUserId?: stri
     }
     if (message.type === "compaction" && message.status === "completed" && typeof message.summary === "string" && message.summary.trim()) {
       const coverage = record(record(message.metadata)?.[COMPACTION_MARKER])
-      return [{ role: "checkpoint", id, text: message.summary, profileId: string(coverage?.profileId), threadId: string(coverage?.threadId) }]
+      return [{
+        role: "checkpoint", id, text: message.summary, profileId: string(coverage?.profileId), threadId: string(coverage?.threadId),
+        ...withRecent(string(message.recent) ?? string(record(message.metadata)?.recent)),
+      }]
     }
     return []
   })
@@ -270,6 +295,83 @@ export function sessionHistory(messages: readonly unknown[], beforeUserId?: stri
 export function needsSessionHistory(prompt: readonly HistoryMessage[], stored?: StoredThread): boolean {
   return prompt.some((message) => message.role === "checkpoint" ||
     (message.role === "assistant" && (!stored || !message.profileId)))
+}
+
+/** What a digest says about itself, by whether Codex's own thread has the whole conversation. */
+const DIGEST_NOTES = {
+  covered: "Codex keeps this conversation's full context in its own thread, so no model call was made for this compaction. The sections below are a plain-text digest of the conversation for other models.",
+  local: "No model call was made for this compaction. The sections below are a plain-text digest of the conversation.",
+}
+const MAX_DIGEST_CHARS = 12_000
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+/**
+ * The parts of an earlier checkpoint's summary that carry over into the next digest: its objective,
+ * its active request, and its context (all of a summary another model wrote).
+ */
+function earlierDigest(summary: string | undefined): { objective?: string; active?: string; context?: string } {
+  if (!summary) return {}
+  const section = (name: string) => {
+    const value = new RegExp(`^${name}\\n- (.*)$`, "m").exec(summary)?.[1]?.trim()
+    return value && value !== "(none)" && !value.startsWith("(see ") ? value : undefined
+  }
+  const note = Object.values(DIGEST_NOTES).find((text) => summary.includes(text))
+  const context = (note ? summary.slice(summary.indexOf(note) + note.length) : summary)
+    .replace(/^### (Earlier \(from the previous summary\)|Since the previous summary)$/gm, "").trim()
+  return { objective: section("## Objective"), active: section("### Active"), context: context || undefined }
+}
+
+/**
+ * Compaction summary built without a model, in the section template OpenCode asks for: the chat's
+ * objective, the latest request and the newest turns. An earlier checkpoint's objective carries
+ * over, with the newest part of its context (no summary inside a summary).
+ */
+export function compactionDigest(messages: readonly any[], options: { coveredByCodex?: boolean; dropLastUser?: boolean } = {}): string {
+  let history = messages.filter((message) => message?.role === "user" || message?.role === "assistant")
+  // The last user message is OpenCode's own compaction request, when it comes as a model request.
+  if (options.dropLastUser) history = history.slice(0, Math.max(0, history.findLastIndex((message) => message.role === "user")))
+  let previous: string | undefined
+  const turns: { user: boolean; text: string }[] = []
+  for (const message of history) {
+    const user = message.role === "user"
+    if (!user && isLocalAssistant(message)) continue
+    const text = partText(message.content, !user)
+    const summary = user ? checkpointSummary(text) : undefined
+    if (summary) previous = summary
+    // Side questions, wake-ups and the plugin's notices are no part of the conversation.
+    else if (user ? userText(text) : text) turns.push({ user, text })
+  }
+  const earlier = earlierDigest(previous)
+  const users = turns.filter((turn) => turn.user)
+  const objective = earlier.objective ?? (users[0] ? oneLine(users[0].text, 300) : "(none)")
+  const latest = users.length ? oneLine(users.at(-1)!.text, 300) : earlier.active ?? "(none)"
+  const lines = turns.map((turn) => `${turn.user ? "[User]" : "[Assistant]"}: ${turn.text}`)
+  // At most a quarter of the room for the earlier summary: the new turns come first.
+  const room = MAX_DIGEST_CHARS - (earlier.context ? MAX_DIGEST_CHARS / 4 : 0)
+  const kept: string[] = []
+  let total = 0
+  for (const line of lines.toReversed()) {
+    const cut = line.length > MAX_DIGEST_CHARS ? line.slice(0, MAX_DIGEST_CHARS) + TRUNCATED : line
+    if (kept.length && total + cut.length + 2 > room) break
+    kept.unshift(cut)
+    total += cut.length + 2
+  }
+  const left = MAX_DIGEST_CHARS - total - 64
+  const context = earlier.context && left > 200
+    ? earlier.context.length > left ? `[...]${earlier.context.slice(-left)}` : earlier.context : undefined
+  const see = "- (see Important Context)"
+  return [
+    "## Objective", `- ${objective}`, "", "## Requirements", see, "", "## Decisions", see, "",
+    "## Work State", "### Completed", see, "", "### Active", `- ${latest}`, "", "### Blocked", "- (none)", "",
+    "## Next Move", "1. Continue from the latest user request.", "", "## Relevant Files", "- (none)", "",
+    "## Important Context", `- ${options.coveredByCodex ? DIGEST_NOTES.covered : DIGEST_NOTES.local}`,
+    ...(context ? ["", "### Earlier (from the previous summary)", context] : []),
+    ...(kept.length ? ["", ...(context ? ["### Since the previous summary"] : []), ...kept] : []),
+  ].join("\n")
 }
 
 export function compactionCoverage(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread) {
@@ -319,6 +421,19 @@ function trimToBudget(lines: string[], budget: number): string[] {
   return tail
 }
 
+/**
+ * A checkpoint for the handoff, at most `cap` characters. The recent messages are the newest part:
+ * they are kept, from their end when they alone are too long, and the summary is cut instead.
+ */
+function checkpointBlock(summary: string, recent: string | undefined, cap: number): string {
+  const head = `[Conversation checkpoint]: ${summary}`
+  const tail = recent ? `\n\n[Most recent messages before this point]:\n${recent}` : ""
+  if (head.length + tail.length <= cap) return head + tail
+  const room = Math.max(0, cap - TRUNCATED.length)
+  if (tail.length >= room) return `${TRUNCATED.trim()}\n${tail.slice(tail.length - Math.max(0, room - 1))}`
+  return head.slice(0, room - tail.length) + TRUNCATED + tail
+}
+
 export function buildHandoff(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread): {
   text: string; checkpoint?: string
 } | undefined {
@@ -341,10 +456,9 @@ export function buildHandoff(history: readonly HistoryMessage[], profileId: stri
   let budget = LIMIT - HEADER.length
   let pinned: string | undefined
   if (saved) {
-    const whole = `[Conversation checkpoint]: ${saved.text}`
     const later = lines.reduce((total, line) => total + line.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - later) - 2
-    pinned = whole.length <= cap ? whole : whole.slice(0, cap - TRUNCATED.length) + TRUNCATED
+    pinned = checkpointBlock(saved.text, saved.recent, cap)
     budget -= pinned.length + 2
   }
   const content = trimToBudget(lines, budget)

@@ -7,9 +7,9 @@ import { Plugin, Provider } from "@opencode/plugin"
 import { samePath } from "./app-server-client.js"
 import { AuthManager, type LoginState } from "./auth.js"
 import { ChatSettings } from "./chat-settings.js"
-import { CodexBridge, chatTitle, compactionDigest } from "./codex-bridge.js"
+import { CodexBridge, chatTitle } from "./codex-bridge.js"
 import { redactSecrets } from "./debug-stream.js"
-import { COMPACTION_MARKER, checkpointRecent, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail, withMessageIdMarker } from "./handoff.js"
+import { COMPACTION_MARKER, compactionDigest, checkpointRecent, checkpointSummary, checkpointTail, checkpointWithTail, messageText, storedCheckpointTail, withMessageIdMarker } from "./handoff.js"
 import { ModelCatalog, PACKAGE_ID } from "./models.js"
 import {
   APPROVAL_MODES, DEFAULT_PROFILE_ID, addProfileToRegistry, deriveProfileHome, removeProfileFromRegistry, resolveChatDefaults,
@@ -147,8 +147,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
     // Starts a turn in an idle chat (a queued synthetic message), only while it uses this profile:
     // another model would get the wake text as the user's words.
     wakeSession: ctx.session.synthetic ? async (profileId, sessionID, text) => {
-      if (stopping) return false
+      if (stopping || !available(profileId)) return false
       const session = await ctx.session.get({ sessionID })
+      if (!available(profileId)) return false
       if (session.model && session.model.providerID !== profileId) return false
       await ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true })
       return true
@@ -402,9 +403,8 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
       // OpenCode also calls this ahead of time to prepare a summary: Codex compacts its thread when
       // the checkpoint is applied (see the bridge's compactForCheckpoint), not here.
       if (!available(input.model.providerID) || input.result) return
-      const messages = input.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : []))
       const coverage = await bridge.compactionCoverage(input.model.providerID, input.sessionID).catch(() => undefined)
-      const summary = compactionDigest(messages, !!coverage)
+      const summary = compactionDigest(input.messages, { coveredByCodex: !!coverage })
       // OpenCode passes the new message that triggered the compaction too, then folds it into the
       // checkpoint: remembered, so the context hook can put it back (see checkpointWithTail).
       bridge.rememberCheckpointTail(input.sessionID, summary, checkpointTail(input.messages as any[]))

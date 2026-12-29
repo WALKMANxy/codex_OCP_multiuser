@@ -4,6 +4,8 @@ import type { DynamicToolFunctionSpec, DynamicToolNamespaceSpec, DynamicToolOutp
 export const TOOL_NAMESPACE = "opencode"
 export const TOOL_TIMEOUT_MS = 15 * 60_000
 export const TOOL_UNAVAILABLE = "This OpenCode tool is unavailable in the current step. Continue without it."
+/** To a subagent still at work after the chat's turn ended (OpenCode runs tools only in a turn). */
+export const TOOL_NEEDS_TURN = "The chat's turn has ended, so OpenCode tools can't run now. Don't retry: continue without it, and say in your result what you couldn't do."
 const NATIVE_TOOLS = new Set([
   "read", "write", "edit", "multiedit", "apply_patch", "patch", "bash", "shell", "grep", "glob",
   "ls", "list", "webfetch", "websearch", "todowrite", "todoread", "invalid",

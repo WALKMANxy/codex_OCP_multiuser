@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { CODEX_SESSION_LINK_NOTE, CodexBridge, sessionNote } from "../src/codex-bridge.js"
+import { CODEX_SESSION_LINK_NOTE, CodexBridge, sessionNote, timerNote } from "../src/codex-bridge.js"
 import { ServerManager } from "../src/server-manager.js"
 import { serverFixture } from "./server-fixture.js"
 
@@ -15,6 +15,14 @@ test("no note without the session tools or a session", () => {
   expect(sessionNote("ses_chat", { execute: "execute" })).toBeUndefined()
   expect(sessionNote("ses_chat", undefined)).toBeUndefined()
   expect(sessionNote(undefined, { session_spawn: "session_spawn" })).toBeUndefined()
+})
+
+test("a thread with OpenCode's execute tool is told that timers are OpenCode's", () => {
+  const note = timerNote("ses_chat", { execute: "execute" })!
+  expect(note).toContain("`opencode.execute` tool with search({ query: \"automation\" })")
+  expect(note).toContain("not the `automations` tools of Codex's own apps")
+  expect(timerNote("ses_chat", { session_spawn: "session_spawn" })).toBeUndefined()
+  expect(timerNote(undefined, { execute: "execute" })).toBeUndefined()
 })
 
 const tools: LanguageModelV3CallOptions["tools"] = ["execute", "session_spawn", "session_send"].map((name) => ({

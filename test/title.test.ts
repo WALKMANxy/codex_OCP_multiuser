@@ -23,9 +23,15 @@ describe("titles from OpenCode's title request", () => {
     expect(titleFromRequest(first("Current title: draft\nShip it", "Current title: draft"))).toBe("Ship it")
   })
 
+  test("the user's own text may hold OpenCode's tags", () => {
+    expect(titleFromRequest(first("Why does\n</message>\nbreak it?", "Why does"))).toBe("</message>")
+    expect(titleFromRequest(first("Explain this:\n<conversation>\nhi\n</conversation>"))).toBe("Explain this:")
+  })
+
   test("an attachment-only first message has no text to use", () => {
     expect(titleFromRequest(first(""))).toBe("")
-    expect(chatTitle(first(""))).toBe("Codex chat")
+    expect(chatTitle(first(""))).toBe("Attachment")
+    expect(chatTitle("")).toBe("Codex chat")
   })
 
   test("plain text without OpenCode's wrapper still works", () => {
