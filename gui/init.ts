@@ -100,6 +100,9 @@ const LOGIN_ACTIVE: ReadonlySet<LoginPhase> = new Set<LoginPhase>(["starting", "
 // Formatting helpers (ported from src/gui.tsx and src/usage-format.ts)
 // ---------------------------------------------------------------------------------------------
 
+/** When a chat's first live-status request failed (plugins still loading): how soon it is tried again. */
+const ACTIVITY_RETRY_MS = [1_500, 5_000, 15_000]
+
 /** "2 agents", "1 command", "3 running" (agents and commands). */
 function runningLabel(items: Activity[]): string {
   const n = items.length
@@ -258,7 +261,7 @@ export default plugin.defineWindow((ctx) => {
     activityGen.set(k, next)
     return next
   }
-  const loadActivity = (sid: string, pid: string, directory?: string) => {
+  const loadActivity = (sid: string, pid: string, directory?: string, attempt = 0) => {
     if (!sid || !pid) return
     const k = key(sid, pid)
     const gen = bumpActivity(k)
@@ -268,7 +271,12 @@ export default plugin.defineWindow((ctx) => {
         activities.set(k, items)
         bump()
       },
-      () => {},
+      () => {
+        const delay = ACTIVITY_RETRY_MS[attempt]
+        if (delay !== undefined && !activities.has(k)) setTimeout(() => {
+          if (!activities.has(k) && activityGen.get(k) === gen) loadActivity(sid, pid, directory, attempt + 1)
+        }, delay)
+      },
     )
   }
 
@@ -331,14 +339,34 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  const loadChat = (sid: string, pid: string, directory?: string) =>
-    rpc<ChatState>("chatState", { profileId: pid, sessionID: sid }, directory).then(
+  /** Counts a chat's settings requests and changes: an answer from before a newer one is ignored. */
+  const chatGen = new Map<string, number>()
+  const bumpChat = (k: string) => {
+    const next = (chatGen.get(k) ?? 0) + 1
+    chatGen.set(k, next)
+    return next
+  }
+  const setChat = (sid: string, pid: string, state: ChatState) => {
+    bumpChat(key(sid, pid))
+    chats.set(key(sid, pid), state)
+  }
+  const loadChat = (sid: string, pid: string, directory?: string, attempt = 0): Promise<void> => {
+    const k = key(sid, pid)
+    const gen = bumpChat(k)
+    return rpc<ChatState>("chatState", { profileId: pid, sessionID: sid }, directory).then(
       (s) => {
-        chats.set(key(sid, pid), s)
+        if (chatGen.get(k) !== gen) return
+        chats.set(k, s)
         bump()
       },
-      () => {},
+      () => {
+        const delay = ACTIVITY_RETRY_MS[attempt]
+        if (delay !== undefined && !chats.has(k)) setTimeout(() => {
+          if (!chats.has(k) && chatGen.get(k) === gen) void loadChat(sid, pid, directory, attempt + 1)
+        }, delay)
+      },
     )
+  }
 
   const loadSandbox = (pid: string, directory?: string) =>
     rpc<{ status: Sandbox }>("sandboxReadiness", { profileId: pid }, directory).then(
@@ -699,13 +727,13 @@ export default plugin.defineWindow((ctx) => {
   const selectMode = (sid: string, pid: string, dir: string, current: Mode, m: Mode) => {
     if (current === m) return
     void runPop(`mode:${m}`, dir, async () => {
-      chats.set(key(sid, pid), await rpc<ChatState>("setMode", { profileId: pid, sessionID: sid, mode: m }, dir))
+      setChat(sid, pid, await rpc<ChatState>("setMode", { profileId: pid, sessionID: sid, mode: m }, dir))
     })
   }
   const selectFast = (sid: string, pid: string, dir: string, v: boolean, fallback: ChatState) =>
     void runPop("fast", dir, async () => {
       const res = await rpc<{ fast: boolean }>("setFast", { profileId: pid, sessionID: sid, fast: v }, dir)
-      chats.set(key(sid, pid), { ...(chats.get(key(sid, pid)) ?? fallback), fast: res.fast })
+      setChat(sid, pid, { ...(chats.get(key(sid, pid)) ?? fallback), fast: res.fast })
     })
   const resetChat = (sid: string, pid: string, dir: string) =>
     void runPop("reset", dir, async () => {
@@ -1374,7 +1402,7 @@ export default plugin.defineWindow((ctx) => {
           remove.deleteHome ? note("This deletes the sign-in, history and settings in that folder.") : null,
           running.length
             ? ui.text(
-                `Removing it stops ${running.length === 1 ? "the command" : `the ${running.length} commands`} Codex is running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""}.`,
+                `Removing it stops what Codex is running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""}.`,
                 { size: 12, color: "status-warning", wrap: true, role: "status" },
               )
             : null,

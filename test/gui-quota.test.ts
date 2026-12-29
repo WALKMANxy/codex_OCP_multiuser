@@ -45,6 +45,7 @@ interface Host {
   renderMenu(): string[]
   menuTree(): any
   pillTitle(): string | undefined
+  pillLabel(): string | undefined
 }
 
 async function boot(handlers: Record<string, Handler>): Promise<Host> {
@@ -59,6 +60,7 @@ async function boot(handlers: Record<string, Handler>): Promise<Host> {
     renderMenu: () => texts(pill.renderMenu({}, { sessionId: SID, directory: DIR })),
     menuTree: () => pill.renderMenu({}, { sessionId: SID, directory: DIR }),
     pillTitle: () => pill.show({ sessionId: SID, directory: DIR })?.title,
+    pillLabel: () => pill.show({ sessionId: SID, directory: DIR })?.label,
   }
   const services: Record<string, any> = {
     Server: {
@@ -158,5 +160,26 @@ describe("2.6 GUI rate limits", () => {
     const shown = h.renderMenu()
     expect(shown).toContain("50% used")
     expect(shown).not.toContain("5% used")
+  })
+})
+
+describe("running agents and commands on the pill", () => {
+  const item = (id: string, kind: string, label = "x") => ({ id, kind, label, startedAt: 1, tools: 0 })
+
+  test("a first request that failed (plugins still loading) is made again", async () => {
+    const handlers = baseHandlers()
+    let asked = 0
+    handlers.getActivity = () => {
+      if (++asked === 1) throw new Error("not loaded yet")
+      return { items: [item("a", "subagent"), item("b", "subagent")] }
+    }
+    const h = await boot(handlers)
+    h.pillLabel()
+    await settle()
+    expect(h.pillLabel()).not.toContain("agents")
+    await new Promise((r) => setTimeout(r, 1_600))
+    await settle()
+    expect(asked).toBe(2)
+    expect(h.pillLabel()).toContain("2 agents")
   })
 })
