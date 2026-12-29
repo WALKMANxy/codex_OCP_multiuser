@@ -31,7 +31,8 @@ function fakeOpenCode(sessions: any[], contexts: Record<string, any[]> = {}) {
       return { data: found }
     },
     list: async (query) => ({
-      data: sessions.filter((s) => (query.project ? s.projectID === query.project : s.location?.directory === query.directory)),
+      data: sessions.filter((s) => (query.project ? s.projectID === query.project : !query.directory || s.location?.directory === query.directory))
+        .filter((s) => !query.search || (s.title ?? "").toLowerCase().includes(query.search.toLowerCase())),
     }),
     create: async (input) => {
       const parent = input.parentID ? sessions.find((s) => s.id === input.parentID) : undefined
@@ -104,6 +105,15 @@ describe("session_spawn", () => {
     await tool(oc.api, "session_send").execute({ to: "ses_new1", text: "How far are you?" }, { sessionID: "ses_a" })
     expect(oc.delivered[1].text).not.toContain("needs no report")
     expect(oc.delivered[1].text).toContain('to answer, call the session_send tool with to="ses_a"')
+  })
+
+  test("a model can name its effort after #; a malformed one is refused", async () => {
+    const oc = fakeOpenCode(base())
+    const spawn = (model: string) => tool(oc.api, "session_spawn").execute({ title: "Side", prompt: "Look.", model }, { sessionID: "ses_a" })
+    await spawn("codex-default/gpt-6.3-astra#medium")
+    expect(oc.created[0].model).toEqual({ providerID: "codex-default", id: "gpt-6.3-astra", variant: "medium" })
+    for (const bad of ["codex-default/gpt#", "codex-default/#high", "codex-default/gpt#a#b"]) await expect(spawn(bad)).rejects.toThrow("provider/model")
+    expect(oc.created).toHaveLength(1)
   })
 
   test("the caller's permission rules go to an independent session; OpenCode gives them to a child itself", async () => {
@@ -200,11 +210,44 @@ describe("session_send", () => {
     expect(reset.delivered).toHaveLength(1)
   })
 
-  test("another project's session can't be messaged, even by ID", async () => {
+  test("another project's session is reached by ID or title, always with the user's approval", async () => {
     const oc = fakeOpenCode(base())
-    await expect(tool(oc.api, "session_send").execute({ to: "ses_other", text: "Hi." }, { sessionID: "ses_a" })).rejects.toThrow("another project")
+    const send = tool(oc.api, "session_send")
+    const sent = await send.execute({ to: "ses_other", text: "Hi." }, { sessionID: "ses_a" })
+    await send.execute({ to: "elsewhere", text: "Again." }, { sessionID: "ses_a" })
+    expect(sent.content).toContain("in D:\\other")
+    expect(oc.asserted.map((a) => [a.resources, a.metadata.project])).toEqual([[["ses_other"], "D:\\other"], [["ses_other"], "D:\\other"]])
+    expect(oc.delivered.map((d) => d.sessionID)).toEqual(["ses_other", "ses_other"])
+    // The receiver is told where it comes from, and how to answer.
+    expect(oc.delivered[0].text).toContain('project="D:\\project"')
+    expect(oc.delivered[0].text).toContain("in another project, not from the user")
+    expect(oc.delivered[0].text).toContain('to="ses_a"')
+    oc.decline()
+    await expect(send.execute({ to: "ses_other", text: "Hi." }, { sessionID: "ses_a" })).rejects.toThrow("rejected")
+    expect(oc.delivered).toHaveLength(2)
+  })
+
+  test("a session of another project that wrote here is answered without asking", async () => {
+    const oc = fakeOpenCode(base(), { ses_a: [{ type: "synthetic", metadata: { [SESSION_LINK_METADATA]: { from: "ses_other", to: "ses_a" } } }] })
+    await tool(oc.api, "session_send").execute({ to: "ses_other", text: "Yes." }, { sessionID: "ses_a" })
     expect(oc.asserted).toHaveLength(0)
-    expect(oc.delivered).toHaveLength(0)
+    expect(oc.delivered).toHaveLength(1)
+  })
+
+  test("an exact title elsewhere wins over a partial one here, and the caller's own title never matches in part", async () => {
+    const oc = fakeOpenCode([...base(), { id: "ses_q", title: "Send a message to 'Elsewhere'", location: { directory: DIR } }])
+    const send = tool(oc.api, "session_send")
+    await send.execute({ to: "Elsewhere", text: "x" }, { sessionID: "ses_a" })
+    await send.execute({ to: "elsewher", text: "x" }, { sessionID: "ses_q" })
+    expect(oc.delivered.map((d) => d.sessionID)).toEqual(["ses_other", "ses_other"])
+  })
+
+  test("a title in this project wins over the same one elsewhere; several elsewhere need the ID", async () => {
+    const oc = fakeOpenCode([...base(), { id: "ses_o2", title: "Worker B", location: { directory: "D:\\other" } }, { id: "ses_o3", title: "Elsewhere", location: { directory: "D:\\third" } }])
+    const send = tool(oc.api, "session_send")
+    await send.execute({ to: "Worker B", text: "Go." }, { sessionID: "ses_a" })
+    expect(oc.delivered.map((d) => d.sessionID)).toEqual(["ses_b"])
+    await expect(send.execute({ to: "Elsewhere", text: "x" }, { sessionID: "ses_a" })).rejects.toThrow("ses_o3, D:\\third")
   })
 
   test("nothing is sent when the caller's history can't be read (the loop guard can't count)", async () => {
@@ -220,8 +263,6 @@ describe("session_send", () => {
     await expect(send.execute({ to: "Unrelated", text: "x" }, { sessionID: "ses_a" })).rejects.toThrow("More than one")
     await expect(send.execute({ to: "Nope", text: "x" }, { sessionID: "ses_a" })).rejects.toThrow("No session")
     await expect(send.execute({ to: "Orchestrator", text: "x" }, { sessionID: "ses_a" })).rejects.toThrow("this session")
-    // Another directory's sessions aren't matched by title.
-    await expect(send.execute({ to: "Elsewhere", text: "x" }, { sessionID: "ses_a" })).rejects.toThrow("No session")
     expect(oc.delivered).toHaveLength(0)
   })
 })
@@ -238,7 +279,7 @@ describe("session_list", () => {
     const heading = async (api: SessionLinkApi) => (await tool(api, "session_list").execute({}, { sessionID: "ses_a" })).content.split("\n")
     expect((await heading(list([])))[0]).toBe("5 sessions in this project:")
     const many = await heading(list(Array.from({ length: 100 }, (_, i) => ({ id: `ses_m${i}`, title: "M", location: { directory: DIR } }))))
-    expect(many[0]).toBe("The newest 100 sessions of this project (there are more):")
+    expect(many[0]).toBe("The newest 100 sessions in this project (there are more):")
     expect(many).toHaveLength(101)
   })
 
@@ -250,6 +291,17 @@ describe("session_list", () => {
     expect(content).toContain("Worker C | ses_c | idle | sibling")
     expect(content).toContain("Unrelated review | ses_x | idle\n")
     expect(content).not.toContain("Elsewhere")
+  })
+
+  test("all_projects lists every project's with their folder; search narrows by title", async () => {
+    const oc = fakeOpenCode(base())
+    const list = async (input: any) => (await tool(oc.api, "session_list").execute(input, { sessionID: "ses_a" })).content
+    const all = await list({ all_projects: true })
+    expect(all).toStartWith("6 sessions in all projects:")
+    expect(all).toContain("Elsewhere | ses_other | idle | D:\\other")
+    expect(await list({ all_projects: true, search: "elsew" })).toBe('1 session in all projects matching "elsew":\n- Elsewhere | ses_other | idle | D:\\other')
+    expect(await list({ search: "elsew" })).toBe('No session in this project matches "elsew".')
+    expect(await list({ search: "worker" })).toStartWith('2 sessions in this project matching "worker":')
   })
 })
 
@@ -284,10 +336,10 @@ describe("helpers", () => {
     expect(text).toContain("injected")
   })
 
-  test("resolves an ID in the project, and refuses another project's session", async () => {
+  test("resolves an ID in any project", async () => {
     const oc = fakeOpenCode(base())
     expect((await resolveSession(oc.api, "ses_x", { location: { directory: DIR } })).title).toBe("Unrelated review")
-    await expect(resolveSession(oc.api, "ses_other", { location: { directory: DIR } })).rejects.toThrow("another project")
+    expect((await resolveSession(oc.api, "ses_other", { location: { directory: DIR } })).title).toBe("Elsewhere")
     await expect(resolveSession(oc.api, "ses_missing", {})).rejects.toThrow("No session has the ID")
   })
 
@@ -305,9 +357,9 @@ describe("helpers", () => {
     const at = (id: string, directory: string) => ({ id, title: id, projectID: "global", location: { directory } })
     const oc = fakeOpenCode([at("ses_g1", "/one"), at("ses_g2", "/one"), at("ses_g3", "/two")])
     const send = tool(oc.api, "session_send")
-    await expect(send.execute({ to: "ses_g3", text: "Hi." }, { sessionID: "ses_g1" })).rejects.toThrow("another project")
+    await send.execute({ to: "ses_g3", text: "Hi." }, { sessionID: "ses_g1" })
     await send.execute({ to: "ses_g2", text: "Hi." }, { sessionID: "ses_g1" })
-    expect(oc.delivered.map((d) => d.sessionID)).toEqual(["ses_g2"])
+    expect(oc.asserted.map((a) => a.metadata.project)).toEqual(["/two", undefined])
     expect((await tool(oc.api, "session_list").execute({}, { sessionID: "ses_g1" })).content).not.toContain("ses_g3")
   })
 

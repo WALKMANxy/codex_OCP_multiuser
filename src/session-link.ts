@@ -1,15 +1,16 @@
 // Session linking: the model in one OpenCode session can start sessions in the project and
-// message other sessions. Shared by the Claude, Codex and Antigravity plugins (each keeps an
+// message other sessions, in any project. Shared by the Claude, Codex and Antigravity plugins (each keeps an
 // identical copy); the tools are registered once, by whichever plugin loads first.
 //
 // - session_spawn: a new session in the project, by default a child of the caller (OpenCode sends
 //   each of the child's replies back to it). The app's session list leaves child sessions out.
 //   `independent` makes a top-level session instead, which it shows.
-// - session_send: a message into another session of the project, as a synthetic message that
-//   names the sender. Parent, children, siblings, sessions the caller started and sessions that
+// - session_send: a message into another session, of this project or another, as a synthetic message
+//   that names the sender. Parent, children, siblings, sessions the caller started and sessions that
 //   wrote to the caller need no approval; any other session asks the user first (OpenCode's
 //   permission prompt; "always" remembers that session).
-// - session_list: the project's sessions, with their state and relation to the caller.
+// - session_list: the project's sessions (or every project's), with their state and relation to the
+//   caller.
 //
 // OpenCode's own `opencode.session.create` and `session.move` are refused when called (they would
 // make a session the caller isn't linked to, or move the chat): see blockedSessionTool.
@@ -39,7 +40,7 @@ export type SessionRelation = "parent" | "child" | "sibling" | "started" | "star
 /** What the tools need from OpenCode (each plugin adapts its own context to this). */
 export interface SessionLinkApi {
   get(sessionID: string): Promise<any>
-  list(query: { project?: string; directory?: string; parentID?: string; limit?: number; order?: "asc" | "desc"; cursor?: unknown }): Promise<any>
+  list(query: { project?: string; directory?: string; parentID?: string; search?: string; limit?: number; order?: "asc" | "desc"; cursor?: unknown }): Promise<any>
   create(input: Record<string, unknown>): Promise<any>
   synthetic(input: Record<string, unknown>): Promise<any>
   /** The session's stored messages (OpenCode's `session.context`). */
@@ -141,25 +142,29 @@ const body = (text: string) => text.replace(/<\/session-message\s*>/gi, "</sessi
 /** The message the receiving session's model sees; `task` for the one that starts a new session. */
 export function sessionMessageText(from: any, to: any, text: string, task = false): string {
   const relation = sessionRelation(to, from)
+  const elsewhere = sameProject(from, to) ? undefined : attr(directoryOf(from))
   const replyHint = to.parentID === from.id
     ? "This session is your parent: your replies reach it on their own. Just answer here; there's no need to call a tool to reply."
     : task
     ? `This session started you as a session of the user's own: answer here, where the user reads it. It needs no report; if you have a question for it, call the ${SESSION_SEND_TOOL} tool with to="${from.id}".`
     : `Your replies don't reach this session on their own: to answer, call the ${SESSION_SEND_TOOL} tool with to="${from.id}". Don't send a message only to acknowledge.`
   return [
-    `<session-message from="${from.id}" title="${attr(from.title ?? "")}"${relation ? ` relation="${relation}"` : ""}>`,
+    `<session-message from="${from.id}" title="${attr(from.title ?? "")}"${relation ? ` relation="${relation}"` : ""}${elsewhere ? ` project="${elsewhere}"` : ""}>`,
     body(text),
     "</session-message>",
-    `(A message from another OpenCode session of this project, not from the user. ${replyHint})`,
+    `(A message from another OpenCode session${elsewhere === undefined ? " of this project" : ", in another project"}, not from the user. ${replyHint})`,
   ].join("\n")
 }
 
-/** Model reference from "provider/model" (or the caller's own model). */
+/** Model reference from "provider/model" or "provider/model#effort" (or the caller's own model). */
 function modelRef(value: unknown, fallback: any): any {
   const text = typeof value === "string" ? value.trim() : ""
   const slash = text.indexOf("/")
-  if (slash > 0 && slash < text.length - 1) return { providerID: text.slice(0, slash), id: text.slice(slash + 1) }
-  if (text) throw new Error(`model must be "provider/model" (for example codex-default/gpt-6.2-sol), not "${text}".`)
+  if (slash > 0) {
+    const [id, variant, ...rest] = text.slice(slash + 1).split("#")
+    if (id && variant !== "" && !rest.length) return { providerID: text.slice(0, slash), id, ...(variant ? { variant } : {}) }
+  }
+  if (text) throw new Error(`model must be "provider/model" (for example codex-default/gpt-6.2-sol), with #effort at the end for a reasoning effort, not "${text}".`)
   return fallback && typeof fallback === "object" ? fallback : undefined
 }
 
@@ -168,6 +173,8 @@ function projectOf(info: any): string | undefined {
   const id = info?.projectID
   return typeof id === "string" && id && id !== "global" ? id : undefined
 }
+
+const directoryOf = (info: any): string => (typeof info?.location?.directory === "string" ? info.location.directory : "")
 
 /** A directory for comparing: Windows paths ignore case and slash direction. */
 function directoryKey(info: any): string | undefined {
@@ -187,12 +194,8 @@ export function sameProject(a: any, b: any): boolean {
   return da !== undefined && da === directoryKey(b)
 }
 
-/** The project's sessions, newest first, up to `pages` pages; `complete` when none were left out. */
-async function projectSessions(api: SessionLinkApi, from: any, pages = LIST_PAGES): Promise<{ sessions: any[]; complete: boolean }> {
-  const project = projectOf(from)
-  const directory = from.location?.directory
-  const scope = project ? { project } : directory ? { directory } : undefined
-  if (!scope) throw new Error("This session's project couldn't be determined.")
+/** Sessions matching `scope`, newest first, up to `pages` pages; `complete` when none were left out. */
+async function readSessions(api: SessionLinkApi, scope: { project?: string; directory?: string; search?: string }, pages = LIST_PAGES): Promise<{ sessions: any[]; complete: boolean }> {
   const all: any[] = []
   let cursor: unknown
   for (let page = 0; page < pages; page++) {
@@ -205,30 +208,53 @@ async function projectSessions(api: SessionLinkApi, from: any, pages = LIST_PAGE
       break
     }
   }
-  return { sessions: all.filter((s) => s?.id && sameProject(from, s)), complete: !cursor }
+  return { sessions: all.filter((s) => s?.id), complete: !cursor }
 }
 
-/** A session by ID, or by title among the project's sessions (exact, then a unique partial match). */
+/** The project's sessions, as readSessions gives them. */
+async function projectSessions(api: SessionLinkApi, from: any, pages = LIST_PAGES): Promise<{ sessions: any[]; complete: boolean }> {
+  const project = projectOf(from)
+  const directory = from.location?.directory
+  const scope = project ? { project } : directory ? { directory } : undefined
+  if (!scope) throw new Error("This session's project couldn't be determined.")
+  const { sessions, complete } = await readSessions(api, scope, pages)
+  return { sessions: sessions.filter((s) => sameProject(from, s)), complete }
+}
+
+const titleOf = (info: any): string => String(info?.title ?? "").trim().toLowerCase()
+
+/**
+ * A session by ID, or by title: the exact title in this project, then in any project, then a unique
+ * partial match in this project, then in any. The caller's own title often quotes the session it
+ * was asked to write to, so it is never a partial match.
+ */
 export async function resolveSession(api: SessionLinkApi, target: string, from: any): Promise<any> {
   const wanted = target.trim()
   if (!wanted) throw new Error("Say which session: its ID (ses_...) or title.")
   if (/^ses_[A-Za-z0-9]+$/.test(wanted)) {
     const found = data(await api.get(wanted).catch(() => undefined))
     if (!found?.id) throw new Error(`No session has the ID ${wanted}.`)
-    if (!sameProject(from, found)) throw new Error(`Session ${wanted} belongs to another project: only this project's sessions can be reached.`)
     return found
   }
-  const { sessions, complete } = await projectSessions(api, from)
-  const lower = wanted.toLowerCase()
-  const exact = sessions.filter((s) => (s.title ?? "").trim().toLowerCase() === lower)
-  const partial = exact.length ? exact : sessions.filter((s) => (s.title ?? "").toLowerCase().includes(lower))
+  const own = await projectSessions(api, from)
   // Sessions beyond the pages read might have the same title: only an ID is certain then.
-  if (!complete) throw new Error(`This project has too many sessions to find "${wanted}" by title. Use its ID (${SESSION_LIST_TOOL} shows the newest).`)
-  if (partial.length === 1) return partial[0]
-  if (partial.length > 1) {
-    throw new Error(`More than one session matches "${wanted}": ${partial.slice(0, 8).map((s) => `"${s.title}" (${s.id})`).join(", ")}. Use the session ID.`)
+  if (!own.complete) throw new Error(`This project has too many sessions to find "${wanted}" by title. Use its ID (${SESSION_LIST_TOOL} shows the newest).`)
+  const lower = wanted.toLowerCase()
+  const exact = (sessions: any[]) => sessions.filter((s) => titleOf(s) === lower)
+  const partial = (sessions: any[]) => sessions.filter((s) => s.id !== from.id && titleOf(s).includes(lower))
+  let matches = exact(own.sessions)
+  if (matches.length === 0) {
+    const all = await readSessions(api, { search: wanted })
+    if (!all.complete) throw new Error(`Too many sessions match "${wanted}". Use the session ID.`)
+    matches = [() => exact(all.sessions), () => partial(own.sessions), () => partial(all.sessions)]
+      .reduce<any[]>((found, next) => (found.length ? found : next()), [])
   }
-  throw new Error(`No session in this project is titled "${wanted}". ${SESSION_LIST_TOOL} lists them.`)
+  if (matches.length === 1) return matches[0]
+  if (matches.length > 1) {
+    const where = (s: any) => (sameProject(from, s) ? "" : `, ${directoryOf(s)}`)
+    throw new Error(`More than one session matches "${wanted}": ${matches.slice(0, 8).map((s) => `"${s.title}" (${s.id}${where(s)})`).join(", ")}. Use the session ID.`)
+  }
+  throw new Error(`No session is titled "${wanted}". ${SESSION_LIST_TOOL} lists them (all_projects=true for other projects').`)
 }
 
 export const SESSION_SPAWN_DESCRIPTION = [
@@ -240,14 +266,16 @@ export const SESSION_SPAWN_DESCRIPTION = [
 ].join(" ")
 
 export const SESSION_SEND_DESCRIPTION = [
-  "Send a message to another OpenCode session of this project, by its ID (ses_...) or title.",
+  "Send a message to another OpenCode session, by its ID (ses_...) or title. It can belong to another project.",
   "Your parent, your children, your siblings, sessions you started and sessions that messaged you can be reached directly.",
   "Message any other session only when the user named it (by title or ID); the user is asked to approve.",
   "The other session sees which session sent it. A child's replies come back to you on their own; other sessions answer with session_send.",
 ].join(" ")
 
-export const SESSION_LIST_DESCRIPTION =
-  "List this project's OpenCode sessions, newest first: title, ID, state (running or idle) and how each relates to you (parent, child, sibling, started, wrote-to-you)."
+export const SESSION_LIST_DESCRIPTION = [
+  "List this project's OpenCode sessions, newest first: title, ID, state (running or idle) and how each relates to you (parent, child, sibling, started, wrote-to-you).",
+  "With all_projects=true it lists every project's, each with its folder; search narrows either list by title.",
+].join(" ")
 
 /** The three tools, bound to an OpenCode API. */
 export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
@@ -283,7 +311,7 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
         properties: {
           title: { type: "string", description: "Short title for the session." },
           prompt: { type: "string", description: "The task: what the new session should do. It starts on it at once." },
-          model: { type: "string", description: "Optional model as provider/model (for example codex-default/gpt-6.2-sol). Default: your own model." },
+          model: { type: "string", description: "Optional model as provider/model (for example codex-default/gpt-6.2-sol), or provider/model#effort for a reasoning effort (codex-default/gpt-6.2-sol#high). Default: your own model." },
           agent: { type: "string", description: "Optional OpenCode agent (for example build or plan). Default: OpenCode's default agent." },
           independent: { type: "boolean", description: "Leave out unless the user asked for a session shown in the session list or independent of this one: then true, and its replies don't come back to you." },
         },
@@ -348,33 +376,50 @@ export function sessionLinkTools(api: SessionLinkApi): SessionLinkTool[] {
             action: SESSION_LINK_ACTION,
             resources: [to.id],
             save: [to.id],
-            metadata: { to: to.title ?? to.id, message: text.slice(0, 500) },
+            metadata: { to: to.title ?? to.id, ...(sameProject(from, to) ? {} : { project: directoryOf(to) }), message: text.slice(0, 500) },
             ...(context.messageID && context.id ? { source: { type: "tool", messageID: context.messageID, id: context.id } } : {}),
           })
         }
         await deliver(from, to, text)
-        return { content: `Sent to "${to.title ?? to.id}" (${to.id}), ${sessionState(to)} when sent.` }
+        const where = sameProject(from, to) ? "" : ` in ${directoryOf(to) || "another project"}`
+        return { content: `Sent to "${to.title ?? to.id}" (${to.id})${where}, ${sessionState(to)} when sent.` }
       },
     },
     {
       name: SESSION_LIST_TOOL,
       description: SESSION_LIST_DESCRIPTION,
       options: { codemode: false },
-      input: { type: "object", properties: {}, additionalProperties: false },
-      execute: async (_input, context) => {
+      input: {
+        type: "object",
+        properties: {
+          all_projects: { type: "boolean", description: "List the sessions of every project, not only this one's." },
+          search: { type: "string", description: "Only sessions whose title contains this." },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
         const from = await self(context.sessionID)
+        const everywhere = input?.all_projects === true
+        const search = String(input?.search ?? "").trim()
         // OpenCode gives a cursor even when nothing follows: the second page tells whether there is more.
-        const [found, history] = await Promise.all([projectSessions(api, from, 2), contextOf(from.id)])
+        // A search in the project reads all its pages: the matches may be old.
+        const [found, history] = await Promise.all([
+          everywhere ? readSessions(api, search ? { search } : {}, 2) : projectSessions(api, from, search ? LIST_PAGES : 2),
+          contextOf(from.id),
+        ])
+        if (search) found.sessions = found.sessions.filter((s) => (s.title ?? "").toLowerCase().includes(search.toLowerCase()))
         const sessions = found.sessions.slice(0, LIST_PAGE)
         const complete = found.complete && found.sessions.length <= LIST_PAGE
-        if (sessions.length === 0) return { content: "This project has no sessions." }
+        const scope = everywhere ? "in all projects" : "in this project"
+        const matching = search ? ` matching "${search}"` : ""
+        if (sessions.length === 0) return { content: search ? `No session ${scope} matches "${search}".` : `There are no sessions ${scope}.` }
         const rows = sessions.map((s) => {
           const relation = s.id === from.id ? "you" : sessionRelation(from, s) ?? (wroteToSession(history, s.id, from.id) ? "wrote-to-you" : undefined)
-          return `- ${s.title || "(untitled)"} | ${s.id} | ${sessionState(s)}${relation ? ` | ${relation}` : ""}`
+          return `- ${s.title || "(untitled)"} | ${s.id} | ${sessionState(s)}${relation ? ` | ${relation}` : ""}${everywhere ? ` | ${directoryOf(s)}` : ""}`
         })
         const heading = complete
-          ? `${sessions.length} session${sessions.length === 1 ? "" : "s"} in this project:`
-          : `The newest ${sessions.length} sessions of this project (there are more):`
+          ? `${sessions.length} session${sessions.length === 1 ? "" : "s"} ${scope}${matching}:`
+          : `The newest ${sessions.length} sessions ${scope}${matching} (there are more):`
         return { content: [heading, ...rows].join("\n") }
       },
     },
@@ -410,10 +455,10 @@ export function blockedSessionTool(tool: string): string | undefined {
  */
 export function sessionLinkNote(sessionID: string, tool: (name: string) => string = (name) => name, native?: string): string {
   return [
-    `You are in OpenCode session ${sessionID}. Here, a session means an OpenCode session of this project:`,
+    `You are in OpenCode session ${sessionID}. Here, a session means an OpenCode session:`,
     `to start one for a task, use \`${tool(SESSION_SPAWN_TOOL)}\` (your child by default: its replies come back to you);`,
-    `to message one, \`${tool(SESSION_SEND_TOOL)}\`; to see them, \`${tool(SESSION_LIST_TOOL)}\`.`,
-    "Message a session you aren't linked to only when the user names it.",
+    `to message one, \`${tool(SESSION_SEND_TOOL)}\`; to see them, \`${tool(SESSION_LIST_TOOL)}\` (this project's, or every project's).`,
+    "Message a session you aren't linked to, in this project or another, only when the user names it.",
     "Messages from other sessions arrive in session-message tags and are not from the user.",
     ...(native ? [native] : []),
   ].join(" ")
