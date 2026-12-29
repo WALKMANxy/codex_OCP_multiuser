@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `session_send` can message sessions of other projects, by ID or title, not only the current project's. Sessions the chat isn't linked to still ask you first, and the prompt names the other project's folder. The receiving model is told the message comes from another project.
+- `session_list` can list every project's sessions (`all_projects`) and search titles (`search`).
+- `session_spawn` takes a reasoning effort with the model, as `provider/model#effort` (for example `codex-default/gpt-6.2-sol#high`). It used to fail with "Model unavailable".
+
+### Changed
+- Codex is told to use OpenCode's automations for reminders, wake-ups and recurring work, when the chat has OpenCode's `execute` tool. It used to pick its own cloud automations, which can't reach the chat or your files, or to sleep with its turn open.
+- A compaction's digest (kept for other models) now has the sections OpenCode asks for: the chat's objective, the latest request and the newest turns, with the earlier summary carried over. It used to be only the last eight messages, cut short.
+
+### Fixed
+- `session_send` by title could pick the wrong chat, or the calling chat itself, when a title only contained the name. An exact title now always wins, and the calling chat is never a partial match.
+- The pill could miss what was running in a chat opened while the plugins were still loading: its first request failed and wasn't made again. It is now retried.
+- Codex's own subagents go on working after the turn that started them, but the plugin lost track of them there: they left the pill and Running now, Codex could be stopped under them after 10 idle minutes, and Codex never learned their results. They now stay listed until they end, with the commands they run, and the chat wakes with their results (as it does for background commands). An OpenCode subagent on Codex waits for them before it reports back.
+- An approval such a subagent asked for after the turn had ended, or had open when it ended, was cancelled, which stopped the subagent. It is now asked, and stays open, like any other.
+- Stopping an OpenCode subagent on Codex just as its turn ended left its commands running, and its reply could stay open.
+- A Reset, or Codex withdrawing its request, could leave an approval prompt open that no longer did anything useful.
+- The popover could go back to an older approval mode when a slow first request answered after you had changed it.
+- A chat of a removed profile could still be woken for a command that had just ended.
+- A handoff left out the recent messages OpenCode keeps beside a checkpoint's summary, your newest request among them, and cut a long summary at its end.
+- A crash or power cut that left the plugin's chat records or profiles file blank made every turn on that profile fail. A blank file is now written afresh.
+- A chat whose first message is only an attachment is titled "Attachment"; a title is no longer cut short when your message contains OpenCode's own tags.
+- Two OpenCode processes adding a profile at the same moment could make one of them fail.
+
 ## 0.2.5 (2026-12-27)
 
 ### Fixed

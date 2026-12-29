@@ -111,18 +111,18 @@ When enabled (the default), Codex also gets OpenCode's own tools as Codex dynami
 
 The tool set is fixed per Codex thread at thread start to keep the prompt cache stable. Toggling the switch mid-chat applies after Reset, and the popover says so. In Ask and Plan, relayed tools that can change things ask first under `codex.tool`. Turn it off for a chat, or for new chats in Settings, to send Codex only its own tools.
 
-## Other Sessions of the Project
+## Other Sessions
 
 Every model in OpenCode gets these session tools (shared by the Claude, Codex and Antigravity plugins and registered once). They are regular tools, so they work with OpenCode tools off too:
 
 - `session_spawn` starts a session in the same project. By default it is a child of the chat that started it: it shows under that chat, and its reply comes back to it. Ask for a separate session to get a top-level one in your session list instead; it answers you, not the chat that started it.
-- `session_send` sends a message to another session, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
-- `session_list` lists the project's sessions.
+- `session_send` sends a message to another session, in this project or any other, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
+- `session_list` lists the project's sessions, or every project's, and can search their titles.
 - `subagents` lists the subagent sessions the chat started, with each one's state.
 
-Only sessions of the same project can be reached (outside git, only those of the same folder), and a fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
+A title is looked up in the same project first (outside git, the same folder), then in all of them. A fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
 
-In Codex chats, Codex is told its OpenCode session and that its own `spawn_agent` and `send_input` are Codex subagents, not OpenCode sessions (as developer instructions that follow the ones configured in Codex).
+In Codex chats, Codex is told its OpenCode session and that its own `spawn_agent` and `send_input` are Codex subagents, not OpenCode sessions. With OpenCode's `execute` tool, it is also told to use OpenCode's automations for reminders and recurring work, instead of its own cloud automations. (Both are developer instructions that follow the ones configured in Codex.)
 
 ## Fast and reasoning effort
 
@@ -152,6 +152,7 @@ The chat stays reachable while Codex works:
 - **Stop** ends the current answer only. Commands Codex started keep running in the background, and your next message starts a new turn at once.
 - **Background commands**: Codex's commands that outlive their tool call (dev servers, long tests and builds) show as "still running in the background" in the reply and in **Running now** in the Codex popover, with time since their last output and a **Stop** button for each. Commands run by Codex's own subagents show there too, labelled with the subagent. The plugin keeps their Codex app-server running while any runs (it used to stop it 10 minutes after the turn, ending them). Deleting the chat stops them; Reset leaves them running until they end.
 - **When a background command finishes** while the chat is idle, the chat wakes and Codex gets a short note: which command ended, its exit code and the end of its output. It then reports the result or carries on. Commands ending within a few seconds share one wake. No wake for a command you stopped yourself. Each wake is a model turn.
+- **Codex's own subagents** can go on after the turn that started them. They stay in **Running now** until they end, their approvals still reach you, and the chat wakes with their results. OpenCode tools need a running turn, so such a subagent can't use them then.
 - **Stopped commands are named**: only stopping Codex itself ends its commands (removing the profile, a changed Codex folder or program, reloading the plugin, Codex hanging or exiting). The chat's next reply then says which commands were stopped and why. The remove-profile dialog lists them before you confirm.
 - **Silence**: a turn with no Codex event for 10 minutes gets a notice saying what still runs and how to get Codex back. Nothing is stopped for silence. A sleep Codex announces (GPT-6.3 Astra's Persistent mode) doesn't count.
 
@@ -217,7 +218,7 @@ Weekly: 40% used
 - Switching model, toggling Plan, changing mode (Codex adds a short permissions note), or running Reset can invalidate or add to the cache.
 - No hidden calls: no warm-up turns, no title model calls, and no automatic free-reset use. Titles come from OpenCode. OpenCode's compaction summary is made locally; Codex compacts its thread only when OpenCode applies that summary, when the thread reaches Codex's own limit, or when you run `/codex-compact`.
 - Fast and `ultra` use your limits faster. GPT-6.3 Astra's `persistent` effort can keep one turn working for up to 24 hours and uses far more.
-- A background command that finishes while the chat is idle wakes it: one model turn per wake.
+- A background command or Codex subagent that finishes while the chat is idle wakes it: one model turn per wake.
 - Your default profile's baseline includes your own Codex config (MCP servers, plugins), the same as in the Codex CLI.
 
 ## Known limits
