@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 (2026-12-29)
 
 ### Added
 - `session_send` can message sessions of other projects, by ID or title, not only the current project's. Sessions the chat isn't linked to still ask you first, and the prompt names the other project's folder. The receiving model is told the message comes from another project.
