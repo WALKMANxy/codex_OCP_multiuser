@@ -304,12 +304,19 @@ async function deepestRealPath(target: string): Promise<string> {
   const resolved = resolve(target)
   const pending: string[] = []
   let cursor = resolved
+  let retried = false
   while (true) {
     try {
       const real = await realpath(cursor)
       return pending.length ? resolve(real, ...pending.reverse()) : real
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || await optionalStat(cursor, lstat)) throw error
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      if (await optionalStat(cursor, lstat)) {
+        // There after all: another process has just made it, else it is a dangling link.
+        if (retried) throw error
+        retried = true
+        continue
+      }
       const parent = dirname(cursor)
       if (parent === cursor) return resolved
       pending.push(basename(cursor))
@@ -438,6 +445,14 @@ export function normalizeRegistry(raw: unknown): CodexMultiuserRegistry {
   }
 }
 
+/**
+ * True for a file with nothing in it but whitespace or zero bytes: what an empty file, or one
+ * whose data a crash or power cut never wrote to disk, reads as. There's nothing in it left to keep.
+ */
+export function isBlankFileText(text: string): boolean {
+  return /^[\s\0]*$/.test(text)
+}
+
 /** Reads the registry; a missing or empty file is an empty registry, bad JSON throws. */
 async function readRegistry(registryPath: string): Promise<CodexMultiuserRegistry> {
   let text: string
@@ -447,7 +462,7 @@ async function readRegistry(registryPath: string): Promise<CodexMultiuserRegistr
     if (err?.code === "ENOENT") return emptyRegistry()
     throw err
   }
-  if (!text.trim()) return emptyRegistry()
+  if (isBlankFileText(text)) return emptyRegistry()
   let parsed: unknown
   try {
     parsed = JSON.parse(text)

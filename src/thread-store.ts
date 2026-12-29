@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { resolvePluginDataDir, withFileLock, writePrivateJson, type ResolveProfilesOptions } from "./registry.js"
+import { isBlankFileText, resolvePluginDataDir, withFileLock, writePrivateJson, type ResolveProfilesOptions } from "./registry.js"
 
 export interface StoredThread {
   threadId: string
@@ -25,7 +25,9 @@ export interface StoredThread {
 export async function readPrivateJson(path: string): Promise<unknown> {
   try {
     if (!(await lstat(path)).isFile()) throw new Error("Plugin data must be a regular file")
-    return JSON.parse(await readFile(path, "utf8"))
+    const text = await readFile(path, "utf8")
+    // Blank after a crash: as if missing, so it is written afresh instead of failing every turn.
+    return isBlankFileText(text) ? undefined : JSON.parse(text)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
     throw error
