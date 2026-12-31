@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- When OpenCode compacted the chat because of a subagent's result, another session's message or a wake-up (background work ended), Codex was sent nothing and the turn ended without a word, so the chat stopped until you wrote again. Codex now gets the message, or the wake-up's follow-up.
+- The same happened to your own message after OpenCode restarted, or when another model had answered since Codex's last turn.
+
 ## 0.2.6 (2026-12-29)
 
 ### Added
