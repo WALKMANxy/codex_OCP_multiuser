@@ -364,6 +364,11 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         const tail = Array.isArray(stored) ? storedCheckpointTail(stored, keepId) : []
         if (tail.length) input.messages = [...input.messages, ...tail] as any
       }
+      // OpenCode's stored messages don't reach behind a checkpoint: from its own text, then.
+      const newest = (input.messages as any[]).findLast((message) => message?.role === "user" || message?.role === "assistant")
+      if (newest?.role === "user" && checkpointSummary(messageText(newest))) {
+        input.messages = [...input.messages, ...bridge.foldedTailFor(input.sessionID, checkpointRecent(newest, messageText(newest)))] as any
+      }
       // The checkpoint's stored metadata names the thread a summary this plugin made covers; the
       // request rebuilds the checkpoint without it, so the bridge is told here.
       for (const message of input.messages as any[]) {
@@ -625,6 +630,10 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
           } else if (event.type === "session.inbox.enqueued") {
             const { item } = event.data
             const payload = item.payload as { text?: unknown; files?: unknown[]; skills?: unknown[]; agents?: unknown[] }
+            // These never pass the `prompt` hook (see there): remembered from here.
+            if (item.type === "synthetic" && typeof payload.text === "string") {
+              bridge.rememberPrompt(sessionID, { id: event.data.inboxID, text: payload.text, attachments: Boolean(payload.files?.length) })
+            }
             // A subagent's result or another session's message (synthetic) too: Codex gets it
             // mid-turn, as the user's own messages, not only once its whole turn ends.
             if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" &&

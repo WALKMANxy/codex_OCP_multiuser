@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, checkpointSummary, COMPACTION_MARKER, promptHistory, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
+import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
 
 test("a checkpoint's summary ends before the recent context, whatever the texts hold", () => {
   const text = (summary: string, recent: string) =>
@@ -269,6 +269,25 @@ test("side questions (/btw) stay out of a handoff's history, as boundaries only"
   expect(promptHistory(prompt).filter((entry) => entry.role === "user").map((entry) => entry.text)).toEqual(["hello", ""])
   expect(sessionHistory([user("u1", "hello"), user("u2", "/btw are you there?")])?.map((entry) => entry.text)).toEqual(["hello", ""])
   expect(buildHandoff(promptHistory(prompt), "codex-default")?.text).not.toContain("are you there")
+})
+
+test("a kept stretch is read by OpenCode's own labels: what is still to be answered comes after the last output", () => {
+  const recent = [
+    "[User]: go", "[Assistant]: on it", '[Assistant tool call]: bash({"command":"ls"})\n[Tool result]: "a\\nb"',
+    "[Synthetic context]: <result>\n\nof two paragraphs</result>", "[Shell]: ls\nREADME.md",
+    "[User]: The working directory has been changed to D:\\other.", "[User]: and this?",
+  ].join("\n\n")
+  expect(recentEntries(recent)).toEqual([
+    { role: "user", text: "go" }, { role: "assistant", text: "on it" },
+    { role: "assistant", text: 'bash({"command":"ls"})' }, { role: "assistant", text: '"a\\nb"' },
+    { role: "user", text: "<result>\n\nof two paragraphs</result>" }, { role: "user", text: "and this?" },
+  ])
+  // Known ones keep their IDs, the same text twice included; the rest go as text.
+  const known = [{ id: "r1", text: "same", attachments: false }, { id: "r2", text: "same\r\n", attachments: false }]
+  const tail = foldedTail("[Tool error]: no\n\n[Synthetic context]: same\n\n[Synthetic context]: same\n\n[User]: new", known)
+  expect(tail.map(({ id, content }) => [id, content[0].text])).toEqual([["r1", "same"], ["r2", "same"], [undefined, "new"]])
+  expect(foldedTail("[User]: go\n\n[Assistant]: done", known)).toEqual([])
+  expect(foldedTail(undefined, known)).toEqual([])
 })
 
 test("the wake text stays out of handoff history, from the prompt and from the session", () => {

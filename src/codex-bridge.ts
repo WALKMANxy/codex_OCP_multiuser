@@ -11,7 +11,7 @@ import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, compactionDigest, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
-  keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
+  foldedTail, keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -3503,6 +3503,11 @@ export class CodexBridge {
   async keptTailFor(profileId: string, sessionId: string, recent: string | undefined): Promise<any[] | undefined> {
     const stored = await this.threads.get(profileId, sessionId).catch(() => undefined)
     return keptTailFromPrompts(recent, this.recordedPrompts.get(sessionId) ?? [], stored?.lastCoveredUserMessageId ?? stored?.lastUserMessageId)
+  }
+
+  /** The unanswered messages of a checkpoint's kept stretch, from its text (see foldedTail). */
+  foldedTailFor(sessionId: string, recent: string | undefined): any[] {
+    return foldedTail(recent, this.recordedPrompts.get(sessionId) ?? [])
   }
 
   /** The user messages a summary the plugin made folded in, if this plugin instance made it. */

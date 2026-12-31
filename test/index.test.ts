@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { restoreMessageIds } from "../src/handoff.js"
+import { restoreMessageIds, WAKE_TEXT } from "../src/handoff.js"
 import { setupCodex } from "../src/index.js"
 import { serverFixture } from "./server-fixture.js"
 
@@ -523,10 +523,9 @@ describe("a compaction that kept a stretch of recent messages (keepID before the
       registrations.get("language")(binding)
       const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
       const reply = (id: string, text: string) => ({ id, role: "assistant", content: [{ type: "text", text }] })
-      const turn = async (messages: any[]) => {
-        const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages }
+      const turn = async (messages: any[], input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages }) => {
         await registrations.get("context")(input)
-        const id = messages.at(-1).id
+        const id = input.messages.at(-1).id
         const { stream } = await (binding as any).language.doStream({
           prompt: input.messages.map(({ id: _id, metadata: _metadata, providerMetadata, ...message }: any) => ({ ...message, ...(providerMetadata ? { providerOptions: providerMetadata } : {}) })),
           headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": id, "x-opencode-request-kind": "primary" },
@@ -551,8 +550,10 @@ describe("a compaction that kept a stretch of recent messages (keepID before the
         content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
       }
       const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages: [checkpoint] }
-      await registrations.get("context")(input)
-      return input.messages
+      const before = (await fixture.log()).length
+      await turn([checkpoint], input)
+      const started = (await fixture.log()).slice(before).filter((message) => message.method === "turn/start")
+      return { messages: input.messages, inputs: started.map((message: any) => message.params.input.map((part: any) => part.text)) }
     } finally {
       await dispose?.()
       await fixture.dispose()
@@ -560,14 +561,113 @@ describe("a compaction that kept a stretch of recent messages (keepID before the
   }
 
   test("the new message goes back after the checkpoint, not the old one already answered", async () => {
-    const messages = await run(true)
+    const { messages, inputs } = await run(true)
+    expect(inputs.map((input) => input.at(-1))).toEqual(["about channels"])
     expect(messages.map((message: any) => message.id)).toEqual(["c1", "u_new"])
     expect(messages[1].content[0].text).toBe("about channels")
   })
 
-  test("another model answered in the kept stretch: nothing is put back (never the old message)", async () => {
-    const messages = await run(false)
-    expect(messages.map((message: any) => message.id)).toEqual(["c1"])
+  test("another model answered in the kept stretch: Codex gets the new message behind the history, never the old one", async () => {
+    const { messages, inputs } = await run(false)
+    expect(messages.map((message: any) => message.id)).toEqual(["c1", "u_new"])
+    expect(inputs).toHaveLength(1)
+    expect(inputs[0]).toHaveLength(2)
+    expect(inputs[0][0]).toContain("[Assistant]: phase 3 ready")
+    expect(inputs[0][1]).toBe("about channels")
+  })
+})
+
+describe("a compaction OpenCode ran for a message that isn't the user's", () => {
+  const RESULT = "<background-result>\nRESULT-ALPHA\n\n[User]s aside, done\n</background-result>"
+  /** A chat whose first turn is done, then a checkpoint with `recent`; `queued` came through the inbox. */
+  const run = async (recent: string, queued: Record<string, string>, repeat = false) => {
+    const fixture = await serverFixture({ turns: [[{ complete: "completed" }], [{ complete: "completed" }], [{ complete: "completed" }]] })
+    const registrations = new Map<string, any>()
+    const register = (key: string, value: any) => {
+      registrations.set(key, value)
+      return Promise.resolve({ dispose: async () => { registrations.delete(key) } })
+    }
+    const seen = Promise.withResolvers<void>()
+    const context = {
+      location: { directory: fixture.dir },
+      options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
+      provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
+      agent: { transform: (fn: any) => register("agent", fn) },
+      aisdk: { hook: register },
+      // As OpenCode answers it after a compaction: nothing from behind the checkpoint.
+      session: { hook: register, get: async () => ({ title: "Test chat", location: { directory: fixture.dir } }), context: async () => [] },
+      rpc: { register: (_: any, methods: any) => register("rpc", methods) },
+      event: {
+        async *subscribe() {
+          for (const [id, text] of Object.entries(queued)) {
+            yield { type: "session.inbox.enqueued", location: { directory: fixture.dir }, data: { sessionID: "chat", inboxID: id, item: { type: "synthetic", delivery: "queue", payload: { text } } } }
+          }
+          seen.resolve()
+        },
+      },
+    }
+    await mkdir(fixture.profile.codexHome)
+    let dispose: Awaited<ReturnType<typeof setupCodex>> | undefined
+    try {
+      dispose = await setupCodex(context as unknown as Parameters<typeof setupCodex>[0], fixture.serverOptions)
+      await seen.promise
+      const profileId = fixture.profile.id
+      const binding = { model: { package: "aisdk:codex-multiuser", providerID: profileId, modelID: "gpt-test" } }
+      registrations.get("language")(binding)
+      const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
+      const turn = async (messages: any[]) => {
+        const input: any = { model: { providerID: profileId }, sessionID: "chat", tools: {}, system: [], messages }
+        await registrations.get("context")(input)
+        const headers: any = {}
+        await registrations.get("model.request")({ model: { providerID: profileId }, sessionID: "chat", kind: "primary", agent: "build", headers })
+        const { stream } = await (binding as any).language.doStream({
+          prompt: input.messages.map(({ id: _id, metadata: _metadata, providerMetadata, ...message }: any) => ({ ...message, ...(providerMetadata ? { providerOptions: providerMetadata } : {}) })),
+          headers,
+        })
+        for await (const _ of stream) {}
+        return input.messages
+      }
+      await turn([user("u1", "go")])
+      const compaction: any = { model: { providerID: profileId }, sessionID: "chat", messages: [user("u1", "go"), { id: "a1", role: "assistant", content: [{ type: "text", text: "standing by", providerMetadata: { [profileId]: { codexMultiuser: true } } }] }] }
+      await registrations.get("compaction")(compaction)
+      const { summary, metadata } = compaction.result
+      const checkpoint = () => ({
+        id: "c1", role: "user", metadata: { keepID: "r1", ...metadata },
+        content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+      })
+      const before = (await fixture.log()).length
+      const messages = await turn([checkpoint()])
+      if (repeat) await turn([checkpoint()])
+      const started = (await fixture.log()).slice(before).filter((message) => message.method === "turn/start")
+      return { messages: messages.slice(1), inputs: started.map((message: any) => message.params.input.at(-1).text) }
+    } finally {
+      await dispose?.()
+      await fixture.dispose()
+    }
+  }
+
+  test("a subagent's result folded into the checkpoint reaches Codex, once", async () => {
+    const { messages, inputs } = await run(`[Synthetic context]: ${RESULT}`, { r1: RESULT }, true)
+    expect(messages.map((message: any) => message.id)).toEqual(["r1"])
+    expect(inputs).toEqual([RESULT])
+  })
+
+  test("after a restart, when the plugin never saw it: from the checkpoint's own text", async () => {
+    const { messages, inputs } = await run(`[Assistant tool call]: bash({})\n[Tool result]: "ok"\n\n[Synthetic context]: ${RESULT}`, {})
+    expect(messages).toHaveLength(1)
+    expect(inputs).toEqual([RESULT])
+  })
+
+  test("nothing left to answer: nothing is put back", async () => {
+    const { messages, inputs } = await run(`[Synthetic context]: ${RESULT}\n\n[Assistant]: got it`, { r1: RESULT })
+    expect(messages).toEqual([])
+    expect(inputs).toEqual([])
+  })
+
+  test("a wake-up stays a wake-up: its text is never sent to Codex", async () => {
+    const { messages, inputs } = await run(`[Synthetic context]: ${WAKE_TEXT}`, { r1: WAKE_TEXT })
+    expect(messages.map((message: any) => message.id)).toEqual(["r1"])
+    expect(inputs.join()).not.toContain(WAKE_TEXT)
   })
 })
 

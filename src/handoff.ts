@@ -153,11 +153,20 @@ export interface RecordedPrompt {
   readonly attachments: boolean
 }
 
-/** The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries. */
+/**
+ * The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries,
+ * whole. Subagent results, other sessions' messages and the plugin's wake-ups are `[Synthetic
+ * context]`: input like the user's. Tool calls and results count as the model's output; what the user
+ * ran in the shell, and a changed folder, are neither.
+ */
 export function recentEntries(recent: string): { role: "user" | "assistant"; text: string }[] {
-  const parts = recent.split(/^\[(User|Assistant)\]: ?/m).slice(1)
+  const parts = recent.split(/^\[(User|Assistant|Assistant tool call|Tool result|Tool error|Synthetic context|Shell)\]: ?/m).slice(1)
   const entries: { role: "user" | "assistant"; text: string }[] = []
-  for (let i = 0; i + 1 < parts.length; i += 2) entries.push({ role: parts[i] === "User" ? "user" : "assistant", text: parts[i + 1].trim() })
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const text = parts[i + 1].trim()
+    if (parts[i] === "Shell" || (parts[i] === "User" && /^The working directory has been changed to [^\n]*\.$/.test(text))) continue
+    entries.push({ role: parts[i] === "User" || parts[i] === "Synthetic context" ? "user" : "assistant", text })
+  }
   return entries
 }
 
@@ -192,6 +201,22 @@ export function keptTailFromPrompts(recent: string | undefined, prompts: readonl
   if (!trailing.length || unseen.length !== trailing.length) return undefined
   if (unseen.some((prompt, i) => prompt.attachments || !sameStart(prompt.text, trailing[i].text))) return undefined
   return unseen.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
+}
+
+/**
+ * The messages a checkpoint kept only as text and nobody answered, from that text: when they can't be
+ * matched to the recorded prompts (a restart, attachments), Codex must still get them, or the turn
+ * would end without a word. Those recorded keep their IDs, so one Codex already has isn't sent again.
+ */
+export function foldedTail(recent: string | undefined, prompts: readonly RecordedPrompt[]): any[] {
+  const entries = recentEntries(recent ?? "")
+  const used = new Set<string>()
+  // From the newest back: of the same text sent twice, the later one is the later message.
+  return entries.slice(entries.findLastIndex((entry) => entry.role === "assistant") + 1).filter(({ text }) => text).reverse().map(({ text }) => {
+    const known = prompts.findLast((prompt) => !used.has(prompt.id) && prompt.text.replace(/\r\n?/g, "\n").trim() === text)
+    if (known) used.add(known.id)
+    return { ...(known ? { id: known.id } : {}), role: "user", content: [{ type: "text", text }] }
+  }).reverse()
 }
 
 /**

@@ -2456,6 +2456,33 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
     }
   })
 
+  test("a wake folded into a checkpoint OpenCode made for it still carries its note", async () => {
+    const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
+      [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
+      [delta("The tests passed."), { complete: "completed" }],
+    ] })
+    try {
+      await start()
+      await until(() => wakes.length > 0)
+      const recent = `[User]: start\n\n[Assistant]: started\n\n[Synthetic context]: ${wakes[0]}`
+      bridge.rememberPrompt("chat", { id: "w1", text: wakes[0], attachments: false })
+      const tail = bridge.foldedTailFor("chat", recent)
+      expect(tail.map(({ id }) => id)).toEqual(["w1"])
+      const prompt = [
+        user(`<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>`, "c1"),
+        ...tail.map(({ id, content }) => user(content[0].text, id)),
+      ]
+      const reply = await drain((await model.doStream({ headers: { "x-opencode-session-id": "chat", "x-opencode-user-message-id": "w1" }, prompt })).stream)
+      expect(reply.filter((part) => part.type === "text-delta").map((part: any) => part.delta)).toEqual(["The tests passed."])
+      const input = (await methods("turn/start")).at(-1)!.params.input
+      expect(input.at(-1).text).toStartWith("[OpenCode: a background command you started has finished.]")
+      expect(input.map((part: any) => part.text).join()).not.toContain("<conversation-checkpoint>")
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
   test("a wake that only gets a quota notice carries its note after recovery", async () => {
     const { fixture, bridge, wakes, methods, model, start } = await setup({ turns: [
       [notify("item/started", { item: command }), { complete: "completed" }, { sleep: 100 }, end("cmd-bg", 0, "ok")],
