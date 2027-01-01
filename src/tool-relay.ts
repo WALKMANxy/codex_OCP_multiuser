@@ -102,6 +102,22 @@ export function storedToolResults(messages: readonly unknown[], ids: ReadonlySet
   return results
 }
 
+/**
+ * A tool call that just ended (OpenCode's `execute.after` event), as a stored session message. Kept at
+ * once for the turn that waits for it: a compaction can hide the result from the next request, and
+ * OpenCode may apply a summary it prepared before the call ended, without asking the plugin again.
+ */
+export function endedToolMessage(event: any): { content: unknown[] } {
+  const { content, output } = event?.result ?? {}
+  const text = (value: unknown) => [{ type: "text", text: typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value) }]
+  return { content: [{
+    type: "tool", id: event?.id,
+    state: event?.status === "completed"
+      ? { status: "completed", content: Array.isArray(content) ? content : text(content ?? output) }
+      : { status: "error", error: event?.error },
+  }] }
+}
+
 function storedOutput(state: any): LanguageModelV3ToolResultOutput | undefined {
   if (state?.status === "error") {
     const message = typeof state.error?.message === "string" && state.error.message ? state.error.message : "The OpenCode tool failed."

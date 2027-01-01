@@ -21,7 +21,7 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     options: { homeDir: fixture.dir, registryPath: `${fixture.dir}/registry/registry.json` },
     provider: { transform: (fn: any) => register("provider", fn), reload: async () => {} },
     agent: { transform: (fn: any) => register("agent", fn) },
-    tool: { transform: (fn: any) => register("tool", fn) },
+    tool: { transform: (fn: any) => register("tool", fn), hook: register },
     aisdk: { hook: register },
     session: {
       hook: register,
@@ -57,6 +57,12 @@ test("plugin wires providers, Fast settings, local hooks and default approval pr
     tools.set("subagents", theirs)
     registrations.get("tool")({ get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) })
     expect(tools.get("subagents")).toBe(theirs)
+
+    // A tool's answer is kept when it ends: a compaction can hide it from the next request.
+    const kept = spyOn(CodexBridge.prototype, "captureToolResults")
+    registrations.get("execute.after")({ tool: "question", sessionID: "chat", id: "call-1", status: "completed", result: { output: "yes" } })
+    expect(kept.mock.calls).toEqual([["chat", [{ content: [{ type: "tool", id: "call-1", state: { status: "completed", content: [{ type: "text", text: "yes" }] } }] }]]])
+    kept.mockRestore()
 
     const profileId = fixture.profile.id
     const sessionID = "chat"

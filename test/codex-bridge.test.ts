@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { CodexBridge, autoCompactLimit, type ApprovalInput } from "../src/codex-bridge.js"
+import { QUIET_TEXT, CodexBridge, autoCompactLimit, type ApprovalInput } from "../src/codex-bridge.js"
 import type { ApprovalMode } from "../src/registry.js"
 import { ServerManager } from "../src/server-manager.js"
 import { ThreadStore } from "../src/thread-store.js"
@@ -86,7 +86,8 @@ test("turns send only new user input, resume after process replacement and repor
     const first = await drain((await model.doStream(firstCall)).stream)
     expect(first.find((part) => part.type === "text-delta")).toMatchObject({ delta: "pong" })
     expect(first.find((part) => part.type === "finish")).toMatchObject({
-      usage: { inputTokens: { total: 30, noCache: 20, cacheRead: 10 }, outputTokens: { total: 12, text: 8, reasoning: 4 } },
+      // The first request's output (7) is in the last one's input (30): with the whole output, the real 35.
+      usage: { inputTokens: { total: 23, noCache: 20, cacheRead: 3 }, outputTokens: { total: 12, text: 8, reasoning: 4 } },
     })
     await fixture.manager.stop(fixture.profile.id)
     await drain((await model.doStream(call("again", "u2"))).stream)
@@ -322,7 +323,7 @@ test("a message OpenCode sends while a turn runs is steered once, never sent to 
     while ((await reader.read()).value?.type !== "text-delta") {}
     // OpenCode's own request for a message sent meanwhile: Codex takes it as a steer, no reply of its own.
     const second = await drain((await model.doStream(at([user("start", "u1"), user("also this", "u2")], "u2"))).stream)
-    expect(second.filter((part) => part.type === "text-delta")).toEqual([])
+    expect(second.flatMap((part) => part.type === "text-delta" ? [part.delta] : [])).toEqual([QUIET_TEXT])
     while (!(await reader.read()).done) {}
     const history = [user("start", "u1"), { role: "assistant" as const, content: [{ type: "text" as const, text: "partial" }] }, user("also this", "u2")]
     await drain((await model.doStream(at([...history, user("next", "u3")], "u3"))).stream)
@@ -1122,7 +1123,7 @@ describe("a message steered into a running turn is shown in place, and its reque
   })
 
   test("several steers in a row: one OpenCode hasn't delivered yet ends the next step too", async () => {
-    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 500 }, delta("after"), { complete: "completed" }]] })
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 500 }, delta("after"), { sleep: 200 }, delta("end"), { complete: "completed" }]] })
     try {
       const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
       await readUntil(reader, (part) => part.type === "text-delta")
@@ -1130,14 +1131,82 @@ describe("a message steered into a running turn is shown in place, and its reque
       await readUntil(reader, () => false)
       // Taken by Codex after the step ended, before OpenCode's next request.
       expect(await bridge.steerSession("chat", "inbox-2", "second")).toBe(true)
+      // Not before it showed something: OpenCode asks the model again after an empty step.
       const middle = await drain((await model.doStream(delivered("inbox-1", "first"))).stream)
-      expect(texts(middle)).toEqual([])
-      // Nothing shown: "tool-calls" without calls, or OpenCode 2.6 would ask Codex again.
-      expect(middle.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "steer" } })
+      expect(texts(middle)).toEqual(["after"])
+      expect(middle.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
       const rest = await drain((await model.doStream(delivered("inbox-2", "first", "second"))).stream)
-      expect(texts(rest)).toEqual(["after"])
+      expect(texts(rest)).toEqual(["end"])
       expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
       expect((await fixture.log()).filter((message) => message.method === "turn/steer")).toHaveLength(2)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("a message with files (only OpenCode can hand it over) ends the step once it showed something, and is steered into the same turn", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[{ sleep: 150 }, delta("before"), { sleep: 400 }, delta("after"), { complete: "completed" }]], steers: [[]] })
+    try {
+      const reading = drain((await model.doStream(call("start", "u1"))).stream)
+      await sleep(50)
+      bridge.requestDelivery("chat", "u1")
+      bridge.requestDelivery("chat", "inbox-1")
+      const first = await reading
+      expect(texts(first)).toEqual(["before"])
+      expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
+      expect((await fixture.log()).filter((message) => message.method === "turn/steer")).toHaveLength(0)
+      const request = delivered("inbox-1", "redesign the filter")
+      ;(request.prompt.at(-1) as any).content.push({ type: "file", mediaType: "image/png", filename: "filter.png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" })
+      const rest = await drain((await model.doStream(request)).stream)
+      expect(texts(rest)).toEqual(["after"])
+      const log = await fixture.log()
+      expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+      const steers = log.filter((message) => message.method === "turn/steer")
+      expect(steers.map((message) => message.params.clientUserMessageId)).toEqual(["inbox-1"])
+      expect(JSON.stringify(steers[0].params.input)).toContain("redesign the filter")
+      expect(steers[0].params.input.some((part: any) => /image/i.test(part.type))).toBe(true)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("messages taken back or queued before their boundary don't end the step", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[{ sleep: 200 }, delta("before"), { sleep: 100 }, delta("after"), { complete: "completed" }]], steers: [[]] })
+    try {
+      const reading = drain((await model.doStream(call("start", "u1"))).stream)
+      await sleep(50)
+      bridge.requestDelivery("chat", "inbox-1")
+      bridge.cancelDelivery("chat", "inbox-1", false)
+      expect(await bridge.steerSession("chat", "inbox-2", "never mind")).toBe(true)
+      bridge.cancelDelivery("chat", "inbox-2", true)
+      const parts = await reading
+      expect(texts(parts)).toEqual(["before", "after"])
+      expect(parts.filter((part) => part.type === "finish")).toMatchObject([{ finishReason: { raw: "completed" } }])
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  })
+
+  test("OpenCode's \"no visible output\" message after a hand-over isn't passed on, and the message waiting still gets its boundary", async () => {
+    const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 300 }, delta("after"), { sleep: 300 }, delta("end"), { complete: "completed" }]] })
+    try {
+      const reader = (await model.doStream(call("start", "u1"))).stream.getReader()
+      await readUntil(reader, (part) => part.type === "text-delta")
+      bridge.requestDelivery("chat", "inbox-1")
+      await readUntil(reader, () => false)
+      const request = delivered("n1")
+      const nudge = user("Your previous response had no visible output. Continue and produce a visible response.", "n1")
+      const nudged = await drain((await model.doStream({ ...request, prompt: [...request.prompt, nudge] })).stream)
+      expect(texts(nudged)).toEqual(["after"])
+      expect(nudged.at(-1)).toMatchObject({ finishReason: { raw: "steer" } })
+      const rest = await drain((await model.doStream(delivered("inbox-1", "look"))).stream)
+      expect(texts(rest)).toEqual(["end"])
+      const log = await fixture.log()
+      expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
+      expect(log.filter((message) => message.method === "turn/steer").map((message) => message.params.clientUserMessageId)).toEqual(["inbox-1"])
     } finally {
       await bridge.dispose()
       await fixture.dispose()
@@ -1164,7 +1233,7 @@ describe("a message steered into a running turn is shown in place, and its reque
     }
   })
 
-  test("a turn that ends during the hand-over with nothing more to say finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+  test("a turn that ends during the hand-over with nothing more to say shows nothing, and isn't an empty step for OpenCode", async () => {
     const { fixture, bridge, model } = await setup({ turns: [[delta("before"), { sleep: 100 }, { complete: "completed" }]] })
     const ended = Promise.withResolvers<void>()
     fixture.manager.subscribe({ notification: (_, __, method) => { if (method === "turn/completed") ended.resolve() } })
@@ -1178,8 +1247,8 @@ describe("a message steered into a running turn is shown in place, and its reque
       await ended.promise
       await sleep(50)
       const rest = await drain((await model.doStream(delivered("inbox-1", "also this"))).stream)
-      expect(texts(rest)).toEqual([])
-      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "completed" } })
+      expect(texts(rest)).toEqual([QUIET_TEXT])
+      expect(rest.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "completed" } })
     } finally {
       await bridge.dispose()
       await fixture.dispose()
@@ -1870,9 +1939,9 @@ describe("side questions (/btw) are answered beside the conversation", () => {
       expect(await methods("turn/steer")).toHaveLength(0)
       // OpenCode delivers the message after the turn: shown already, so nothing more.
       const later = await drain((await model.doStream(call("/btw how is it going?", "inbox-btw"))).stream)
-      expect(texts(later)).toEqual([])
-      // An empty step: "tool-calls" without calls, or OpenCode 2.6 would ask Codex again.
-      expect(later.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+      // Invisible: OpenCode would ask Codex again after an empty step.
+      expect(texts(later)).toEqual([QUIET_TEXT])
+      expect(later.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
       expect(await methods("thread/sample")).toHaveLength(1)
       expect(await methods("turn/start")).toHaveLength(1)
     } finally {
@@ -2530,7 +2599,7 @@ describe("a command that ends after its turn wakes the idle chat, and Codex gets
       expect(input[0]).toContain("`npm test` exited with code 0")
       expect(input[1]).toBe("what now?")
       const late = await drain((await model.doStream(wakeCall(user("what now?", "u2"), user(wakes[0], "w1")))).stream)
-      expect(late.filter((part) => part.type === "text-delta")).toEqual([])
+      expect(late.flatMap((part) => part.type === "text-delta" ? [part.delta] : [])).toEqual([QUIET_TEXT])
       expect(await methods("turn/start")).toHaveLength(2)
     } finally {
       await bridge.dispose()

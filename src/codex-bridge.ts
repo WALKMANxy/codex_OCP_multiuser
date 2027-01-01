@@ -10,8 +10,8 @@ import type { UsageSummary } from "./usage.js"
 import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
-  buildHandoff, checkpointSummary, checkpointToCompact, compactionCoverage, compactionDigest, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
-  foldedTail, keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, type HistoryMessage, type RecordedPrompt,
+  buildHandoff, checkpointSummary, summaryKey, checkpointToCompact, compactionCoverage, compactionDigest, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
+  foldedTail, keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, withAppliedCheckpoint, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -353,7 +353,13 @@ function commandLabel(command: unknown): string {
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
 
-/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+/** Text that shows as nothing, though OpenCode counts it as visible output (see quietStop). */
+export const QUIET_TEXT = "\u200B"
+
+/** OpenCode's own message after a step that showed nothing (see quietStop): it tells a working Codex nothing. */
+const isEmptyStepNudge = (text: string) => text.trim().startsWith("Your previous response had no visible output.")
+
+/** Whether OpenCode counts this part as visible output of its step (reasoning doesn't). */
 export function isVisiblePart(part: Part): boolean {
   return (part.type === "text-delta" && part.delta.trim().length > 0) ||
     part.type === "tool-input-start" || part.type === "tool-call"
@@ -466,6 +472,8 @@ interface Run {
   handedOver?: boolean
   /** The turn ended without Codex running one (it already had the message, a title, a side answer). */
   quietFinish?: boolean
+  /** A hand-over waits for the step to show something (see handOver). */
+  handOverOnOutput?: boolean
   /** A steered message waits for the step's native tools to settle before the step ends. */
   handOverDue?: boolean
   /** The step showed OpenCode tool calls: it ends once its native tools settle (see endToolStep). */
@@ -541,6 +549,15 @@ interface Run {
   usageFresh?: boolean
   /** Codex is compacting: usage reported meanwhile is the compaction's, not the context size. */
   compacting?: boolean
+  /** The summary of the checkpoint the turn's latest request starts from, if OpenCode compacted the chat. */
+  checkpoint?: string
+  /**
+   * The most a step reports as its context size, from a compaction by OpenCode in the middle of the
+   * turn (Codex can't follow until it ends) until Codex's own: OpenCode would compact after every step.
+   */
+  sizeCap?: number
+  /** Codex compacted since a step last reported the context size: OpenCode still has the old one. */
+  compactedSinceReport?: boolean
   finishing?: boolean
   /** Codex already reported this turn's failure through an `error` notification. */
   errorReported?: boolean
@@ -566,7 +583,7 @@ interface Step {
   options: LanguageModelV3CallOptions
   tools: Set<string>
   cleanupAbort: () => void
-  /** Whether this step showed anything yet: OpenCode 2.6 nudges an empty "stop" step (see quietStop). */
+  /** Whether this step showed anything yet: OpenCode nudges an empty one (see quietStop). */
   shown?: boolean
   /** The step OpenCode attached after a hand-over (Send now). */
   afterSteer?: boolean
@@ -587,19 +604,41 @@ interface PendingTool {
   awaiting?: { approvalId: string }
 }
 
-function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, reasoning = last?.reasoningOutputTokens): LanguageModelV3Usage {
+/**
+ * A step's usage. OpenCode takes input + output as the context size. The output is the whole
+ * step's, and all but the last request's is in that request's input already: it is taken off the
+ * cached input, so the sum stays the real size. `maxContext` bounds that sum (see Run.sizeCap).
+ */
+function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, reasoning = last?.reasoningOutputTokens, maxContext = Infinity): LanguageModelV3Usage {
+  const total = last && Math.min(last.inputTokens, Math.max(1, Math.min(last.inputTokens + last.outputTokens, maxContext) - (output ?? 0)))
+  let over = last ? last.inputTokens - total! : 0
+  const less = (tokens: number) => {
+    const taken = Math.min(tokens, over)
+    over -= taken
+    return tokens - taken
+  }
+  const cacheRead = last && less(last.cachedInputTokens)
+  const cacheWrite = last?.cacheWriteInputTokens === undefined ? undefined : less(last.cacheWriteInputTokens)
   return {
     inputTokens: {
-      total: last?.inputTokens,
-      noCache: last && Math.max(0, last.inputTokens - last.cachedInputTokens - (last.cacheWriteInputTokens ?? 0)),
-      cacheRead: last?.cachedInputTokens,
-      cacheWrite: last?.cacheWriteInputTokens,
+      total,
+      noCache: last && Math.max(0, total! - cacheRead! - (cacheWrite ?? 0)),
+      cacheRead,
+      cacheWrite,
     },
     outputTokens: {
       total: output,
       text: output === undefined ? undefined : Math.max(0, output - (reasoning ?? 0)),
       reasoning,
     },
+  }
+}
+
+/** The summary of the checkpoint a request's prompt starts from. */
+function appliedCheckpoint(options: LanguageModelV3CallOptions): string | undefined {
+  for (const message of options.prompt.toReversed()) {
+    const summary = message.role === "user" ? checkpointSummary(messageText(message)) : undefined
+    if (summary) return summary
   }
 }
 
@@ -794,6 +833,8 @@ export class CodexBridge {
   /** The thread a checkpoint the plugin made covers, by chat and summary hash (see noteCheckpointCoverage). */
   private readonly checkpointCoverage = new Map<string, { profileId: string; threadId: string }>()
   private readonly compacting = new Map<string, Promise<void>>()
+  /** The context size each chat's steps last reported to OpenCode. */
+  private readonly reportedSizes = new Map<string, number>()
   /** Codex threads (profile and thread ID) whose timed-out compaction Codex didn't confirm stopped, by the app-server running it. */
   private readonly heldCompactions = new Map<string, AppServerClient>()
   private readonly unsubscribe: () => void
@@ -1506,7 +1547,7 @@ export class CodexBridge {
     if (this.heldSteps.get(run.key) !== run) return
     this.heldSteps.delete(run.key)
     if (!run.step) return
-    this.emit(run, { type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens), finishReason: { unified: "stop", raw } })
+    this.emit(run, { type: "finish", usage: this.stepUsage(run), finishReason: { unified: "stop", raw } })
     this.closeStep(run)
   }
 
@@ -1632,7 +1673,37 @@ export class CodexBridge {
       early: [], steered: new Map(), steeredIds: new Set(), approvalItems: new Map(), approvals: new Map(), children: new Map(), newChildren: new Set(), ...this.lineageOf(key, sessionId),
       pendingTools: new Map(), deliveredTools: new Set(), buffered: [], bufferedSize: 0, steerPending: new Map(), admitted: new Set(), queue: Promise.resolve(), stopped: new AbortController(),
       agent: options.headers?.["x-opencode-agent"] || undefined,
+      checkpoint: appliedCheckpoint(options),
     }
+  }
+
+  /** The usage a step ends with. */
+  private stepUsage(run: Run, last = run.usage): LanguageModelV3Usage {
+    const usage = usageFor(last, run.outputTokens, run.reasoningTokens, run.sizeCap)
+    if (usage.inputTokens.total && run.sessionId) {
+      this.reportedSizes.set(run.key, usage.inputTokens.total + (usage.outputTokens.total ?? 0))
+      run.compactedSinceReport = false
+    }
+    return usage
+  }
+
+  /** OpenCode may have compacted the chat between two steps of the turn (see Run.sizeCap). */
+  private followCheckpoint(run: Run, options: LanguageModelV3CallOptions) {
+    const checkpoint = appliedCheckpoint(options)
+    if (!checkpoint || checkpoint === run.checkpoint) return
+    run.checkpoint = checkpoint
+    const size = this.reportedSizes.get(run.key)
+    // Set off by a size from before Codex compacted: there is nothing left to shrink.
+    if (run.compactedSinceReport) this.noteCompacted(run)
+    // Below what set it off, with room for the results and messages OpenCode adds to it.
+    else if (size) run.sizeCap = Math.round(size * 0.85)
+  }
+
+  /** Codex compacted the thread since OpenCode applied the chat's checkpoint: the next turn doesn't ask for it again. */
+  private noteCompacted(run: Run) {
+    if (!run.sessionId || !run.stored || !run.checkpoint) return
+    run.stored = { ...run.stored, compactedCheckpoint: summaryKey(run.checkpoint) }
+    this.writeStored(run, run.sessionId, run.stored)
   }
 
   private attach(run: Run, controller: Controller, options: LanguageModelV3CallOptions): Step {
@@ -1712,8 +1783,12 @@ export class CodexBridge {
     this.clearContinuation(run)
     const delivered = new Set(run.deliveredTools)
     run.deliveredTools.clear()
+    this.followCheckpoint(run, options)
     // Known to the stream at once: a cancel from here on detaches this step (see cancelStep).
     attached(this.attach(run, controller, options))
+    const last = options.prompt.findLast((message) => message.role === "user")
+    // OpenCode's nudge took the place of the messages the step was handed over for: they still need a boundary.
+    if (last && isEmptyStepNudge(messageText(last))) for (const id of run.steerPending.keys()) run.steerPending.set(id, false)
     // Steered messages up to this request's own are delivered now.
     const seen = latestInput(options).id
     if (seen && run.steerPending.has(seen)) {
@@ -1836,7 +1911,14 @@ export class CodexBridge {
       run.steerPending.set(steered, false)
       if (run.steerPending.size > 64) run.steerPending.delete(run.steerPending.keys().next().value!)
     }
+    // Taken back meanwhile: OpenCode would have nothing to deliver, and end its run.
+    if (!run.steerPending.size) return
     if (!run.step || run.pendingTools.size) return
+    // A step that showed nothing yet isn't ended: it would leave an empty reply (see quietStop).
+    if (!run.step.shown) {
+      run.handOverOnOutput = true
+      return
+    }
     // A native tool shown in this step must get its result in it too (OpenCode rejects a result
     // without its call): the step ends once the step's tools have settled.
     const due = !!run.translator?.hasOpenTools()
@@ -1851,13 +1933,14 @@ export class CodexBridge {
       return
     }
     run.handOverDue = false
+    run.handOverOnOutput = false
     clearTimeout(run.handOverTimer)
     // Everything steered so far reaches OpenCode at this boundary.
     for (const id of run.steerPending.keys()) run.steerPending.set(id, true)
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
       type: "finish", finishReason: { unified: "stop", raw: "steer" },
-      usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
+      usage: this.stepUsage(run, run.usageFresh ? run.usage : undefined),
     })
     run.usage = undefined
     run.outputTokens = undefined
@@ -1909,7 +1992,7 @@ export class CodexBridge {
       if ((own < 0 || !id) && index < output) return []
       if (id && (run.admitted.has(id) || steered?.has(id) || sent?.has(id) ||
           run.stored?.steeredMessageIds?.includes(id) || run.stored?.sentMessageIds?.includes(id))) return []
-      if (index < lastAssistant || inputKind(message) !== kind) return []
+      if (index < lastAssistant || inputKind(message) !== kind || isEmptyStepNudge(messageText(message))) return []
       return [{ message, id }]
     })
   }
@@ -1968,7 +2051,11 @@ export class CodexBridge {
     }
     // Record lastTurnId as soon as turn/start succeeds so our own running turn counts as latest.
     const stored = run.stored = { ...run.stored, lastTurnId: run.turnId, [kind]: [...newest].slice(-limit) }
-    // Multiple steers can succeed together. Write their snapshots in order before finalizing.
+    this.writeStored(run, sessionId, stored)
+  }
+
+  /** Multiple steers can succeed together. Writes their snapshots in order before finalizing. */
+  private writeStored(run: Run, sessionId: string, stored: StoredThread) {
     const write = () => this.threads.set(run.profile.id, sessionId, stored)
       .catch((error: unknown) => this.options.onBackgroundError?.(error))
     run.deliveryWrite = run.deliveryWrite ? run.deliveryWrite.then(write) : write()
@@ -2148,7 +2235,7 @@ export class CodexBridge {
     for (const part of run.translator?.finish() ?? []) this.emit(run, part)
     this.emit(run, {
       type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
-      usage: usageFor(run.usageFresh ? run.usage : undefined, run.outputTokens, run.reasoningTokens),
+      usage: this.stepUsage(run, run.usageFresh ? run.usage : undefined),
     })
     run.usage = undefined
     run.outputTokens = undefined
@@ -2340,11 +2427,7 @@ export class CodexBridge {
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
       const stored = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
-      // The recent messages OpenCode kept beside a checkpoint's summary are in the prompt's text of it.
-      const applied = prior.findLast((message) => message.role === "checkpoint" && message.recent)
-      const history = applied ? stored?.map((message) =>
-        message.role === "checkpoint" && !message.recent && message.text.trim() === applied.text.trim() ? { ...message, recent: applied.recent } : message) : stored
-      const handoff = buildHandoff(history ?? prior, run.profile.id, run.stored)
+      const handoff = buildHandoff(stored ? withAppliedCheckpoint(stored, prior) : prior, run.profile.id, run.stored)
       if (handoff) {
         input.unshift(textInput(handoff.text))
         run.handoffCheckpoint = handoff.checkpoint
@@ -2834,6 +2917,11 @@ export class CodexBridge {
         run.compacting = method === "item/started"
         run.usage = undefined
         run.usageFresh = false
+        if (method === "item/completed") {
+          run.sizeCap = undefined
+          run.compactedSinceReport = true
+          this.noteCompacted(run)
+        }
       }
       for (const part of run.translator?.handle(method, params) ?? []) {
         if (part.type === "error") run.errorReported = true
@@ -2993,8 +3081,15 @@ export class CodexBridge {
     const step = run.step
     if (!step) return
     try {
-      step.controller.enqueue(this.quietStop(run, step, part))
-      if (isVisiblePart(part)) step.shown = true
+      for (const out of this.quietStop(run, step, part)) step.controller.enqueue(out)
+      if (isVisiblePart(part)) {
+        step.shown = true
+        if (run.handOverOnOutput) {
+          run.handOverOnOutput = false
+          // Once what is being shown now is out.
+          queueMicrotask(() => { if (run.step === step) this.handOver(run) })
+        }
+      }
       if ((part.type === "tool-call" || ((part.type === "text-delta" || part.type === "reasoning-delta") && part.delta.trim())) &&
           part.providerMetadata?.[run.profile.id]?.codexLocal !== true) run.hasRealReply = true
     } catch {
@@ -3004,16 +3099,23 @@ export class CodexBridge {
   }
 
   /**
-   * OpenCode 2.6 answers a "stop" step that showed nothing with "Your previous response had no
-   * visible output" and asks the model again (a duplicate reply). Such a step the plugin ends itself
-   * (a hand-over, a turn Codex didn't run, the turn's end alone in the step after a hand-over) ends
-   * as "tool-calls" instead: without calls, that just ends OpenCode's turn. A Codex answer that is
-   * empty on its own keeps "stop" (and OpenCode's nudge).
+   * OpenCode answers a step that showed nothing with "Your previous response had no visible output"
+   * and asks the model again (a duplicate reply); 2.7 does so for "tool-calls" without calls too, and
+   * fails the run at the third in a row. Such a step the plugin ends itself (a turn Codex didn't run,
+   * the turn's end alone in the step after a hand-over) gets an invisible text first, marked as the
+   * plugin's own. A Codex answer that is empty on its own stays empty (and gets OpenCode's nudge).
    */
-  private quietStop(run: Run, step: Step, part: Part): Part {
-    if (part.type !== "finish" || part.finishReason.unified !== "stop" || step.shown) return part
-    if (!step.afterSteer && !run.quietFinish && part.finishReason.raw !== "steer") return part
-    return { ...part, finishReason: { ...part.finishReason, unified: "tool-calls" } }
+  private quietStop(run: Run, step: Step, part: Part): Part[] {
+    if (part.type !== "finish" || part.finishReason.unified !== "stop" || step.shown) return [part]
+    if (!step.afterSteer && !run.quietFinish) return [part]
+    const id = randomUUID()
+    const providerMetadata = { [run.profile.id]: { codexLocal: true } }
+    return [
+      { type: "text-start", id, providerMetadata },
+      { type: "text-delta", id, delta: QUIET_TEXT, providerMetadata },
+      { type: "text-end", id, providerMetadata },
+      part,
+    ]
   }
 
   private localText(run: Run, text: string, type: "text" | "reasoning" = "text") {
@@ -3125,7 +3227,7 @@ export class CodexBridge {
         }
         run.quietFinish = !turn && !error && !run.quotaNotice
         if (!next && !hold) this.emit(run, {
-          type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens),
+          type: "finish", usage: this.stepUsage(run),
           finishReason: run.quotaNotice
             ? { unified: run.subagent ? "error" : "stop", raw: "rate_limited" }
             : { unified: info === "contextWindowExceeded" ? "length" : error || turn?.status === "failed" ? "error" : "stop", raw: turn?.status },
@@ -3206,7 +3308,7 @@ export class CodexBridge {
       if (stopped && !run.interrupted && run.subagent && run.sessionId) void this.terminateChatCommands(run.profile.id, run.sessionId)
       if (run.step && next && !stopped) this.forward(run, next)
       else if (run.step && (next || hold) && stopped) {
-        this.emit(run, { type: "finish", usage: usageFor(run.usage, run.outputTokens, run.reasoningTokens), finishReason: { unified: "stop", raw: "interrupted" } })
+        this.emit(run, { type: "finish", usage: this.stepUsage(run), finishReason: { unified: "stop", raw: "interrupted" } })
         this.closeStep(run)
       } else if (run.step && hold && run.sessionId) {
         this.heldSteps.set(run.key, run)
@@ -3424,6 +3526,26 @@ export class CodexBridge {
     for (const run of [...this.heldSteps.values()]) if (run.sessionId === sessionId) this.interrupt(run)
   }
 
+  /**
+   * A message sent into the running turn that only OpenCode can hand over (it has files): the step
+   * ends at its next good moment, and OpenCode's next request brings it (see admit).
+   */
+  requestDelivery(sessionId: string, id: string) {
+    const active = [...this.active.values()].filter((candidate) => candidate.sessionId === sessionId && !candidate.finishing)
+    const run = active.length === 1 ? active[0] : undefined
+    // This turn's own message, or one it has already (its event came late).
+    if (!run || id === run.userMessageId || run.admitted.has(id) || run.steeredIds.has(id) || run.batchIds?.includes(id)) return
+    this.handOver(run, id)
+  }
+
+  /**
+   * The message left OpenCode's inbox (`gone`), or waits for a turn of its own: no step ends for it.
+   * A queued one Codex took already still gets its boundary: its request continues this turn.
+   */
+  cancelDelivery(sessionId: string, id: string, gone: boolean) {
+    for (const run of this.active.values()) if (run.sessionId === sessionId && (gone || !run.steeredIds.has(id))) run.steerPending.delete(id)
+  }
+
   abandonToolStep(sessionId: string) {
     for (const run of this.continuations.values()) {
       if (run.sessionId !== sessionId || run.step) continue
@@ -3450,9 +3572,10 @@ export class CodexBridge {
    */
   captureToolResults(sessionId: string, messages: readonly unknown[]): void {
     // By session, whichever profile's turn waits: the compaction may run with another model.
-    for (const run of this.continuations.values()) {
-      if (run.sessionId !== sessionId || run.step || !run.deliveredTools.size) continue
-      const found = transcriptToolResults(messages, run.deliveredTools)
+    // A tool can end before its step does, while the turn isn't a continuation yet.
+    for (const run of new Set([...this.active.values(), ...this.continuations.values()])) {
+      if (run.sessionId !== sessionId || !run.deliveredTools.size) continue
+      const found = new Map([...storedToolResults(messages, run.deliveredTools), ...transcriptToolResults(messages, run.deliveredTools)])
       if (found.size) run.capturedResults = new Map([...run.capturedResults ?? [], ...found])
     }
   }

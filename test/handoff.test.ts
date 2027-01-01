@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, WAKE_TEXT } from "../src/handoff.js"
+import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, WAKE_TEXT, withAppliedCheckpoint } from "../src/handoff.js"
 
 test("a checkpoint's summary ends before the recent context, whatever the texts hold", () => {
   const text = (summary: string, recent: string) =>
@@ -296,4 +296,22 @@ test("the wake text stays out of handoff history, from the prompt and from the s
     expect(history.filter((entry) => entry.role === "user").map((entry) => entry.text).slice(0, 2)).toEqual(["build it", ""])
     expect(buildHandoff(history, "codex-default")?.text).not.toContain(WAKE_TEXT)
   }
+})
+
+test("a checkpoint goes to Codex as the request has it, and is still known by its stored text", () => {
+  const stored = [
+    { role: "checkpoint" as const, text: "older digest" },
+    { role: "checkpoint" as const, text: "digest" },
+    { role: "user" as const, text: "and now?", id: "u2" },
+  ]
+  const request = [{ role: "checkpoint" as const, text: "Claude's own summary\n\ndigest\n", recent: "[User]: kept" }]
+  const plain = buildHandoff(withAppliedCheckpoint(stored, [{ role: "checkpoint", text: "digest" }]), "codex-default")!
+  const full = buildHandoff(withAppliedCheckpoint(stored, request), "codex-default")!
+  expect(plain.text).not.toContain("Claude's own summary")
+  expect(full.text).toContain("[Conversation checkpoint]: Claude's own summary\n\ndigest")
+  expect(full.text).toContain("[User]: kept")
+  expect(full.checkpoint).toBe(plain.checkpoint!)
+  // Another checkpoint than the stored one: left as it is.
+  expect(withAppliedCheckpoint(stored, [{ role: "checkpoint", text: "something else" }])).toEqual(stored)
+  expect(withAppliedCheckpoint(stored, [])).toEqual(stored)
 })

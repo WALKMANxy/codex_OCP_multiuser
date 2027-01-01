@@ -49,6 +49,8 @@ export interface HistoryMessage {
   threadId?: string
   /** A checkpoint: the newest messages, which OpenCode kept word for word beside the summary. */
   recent?: string
+  /** A checkpoint: its summary in the request, when another plugin put more in front of it. */
+  shown?: string
 }
 
 function string(value: unknown): string | undefined {
@@ -266,6 +268,22 @@ function withRecent(recent: string | undefined): { recent?: string } {
   return recent ? { recent } : {}
 }
 
+/**
+ * The stored history with its newest checkpoint as the request has it: with the recent messages
+ * OpenCode kept beside the summary, and with what another plugin added to the summary (Claude Code's
+ * own). Its stored text stays what it is known by.
+ */
+export function withAppliedCheckpoint(stored: readonly HistoryMessage[], request: readonly HistoryMessage[]): HistoryMessage[] {
+  const applied = request.findLast((message) => message.role === "checkpoint")
+  const text = applied?.text.trim()
+  const index = text ? stored.findLastIndex((message) => message.role === "checkpoint" && !!message.text.trim() && text.endsWith(message.text.trim())) : -1
+  return stored.map((message, i) => i !== index ? message : {
+    ...message,
+    ...withRecent(message.recent ?? applied!.recent),
+    ...(text !== message.text.trim() ? { shown: text } : {}),
+  })
+}
+
 export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
   const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
   return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {
@@ -416,12 +434,17 @@ export function checkpointToCompact(prompt: readonly HistoryMessage[], history: 
   const applied = prompt.findLast((message) => message.role === "checkpoint")
   const made = history.findLast((message) => message.role === "checkpoint")
   if (!applied || !made?.id || !stored?.threadId || made.text.trim() !== applied.text.trim()) return
-  if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactionAttemptedFor) return
+  if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactionAttemptedFor ||
+      checkpointKey(applied) === stored.compactedCheckpoint) return
   return made.id
 }
 
 function checkpointKey(message: HistoryMessage): string {
-  return createHash("sha256").update(message.text.trim()).digest("hex")
+  return summaryKey(message.text)
+}
+
+export function summaryKey(summary: string): string {
+  return createHash("sha256").update(summary.trim()).digest("hex")
 }
 
 function trimToBudget(lines: string[], budget: number): string[] {
@@ -448,15 +471,16 @@ function trimToBudget(lines: string[], budget: number): string[] {
 
 /**
  * A checkpoint for the handoff, at most `cap` characters. The recent messages are the newest part:
- * they are kept, from their end when they alone are too long, and the summary is cut instead.
+ * they are kept and the summary is cut instead, down to 40% of the room. Then they lose their start.
  */
 function checkpointBlock(summary: string, recent: string | undefined, cap: number): string {
   const head = `[Conversation checkpoint]: ${summary}`
   const tail = recent ? `\n\n[Most recent messages before this point]:\n${recent}` : ""
   if (head.length + tail.length <= cap) return head + tail
   const room = Math.max(0, cap - TRUNCATED.length)
-  if (tail.length >= room) return `${TRUNCATED.trim()}\n${tail.slice(tail.length - Math.max(0, room - 1))}`
-  return head.slice(0, room - tail.length) + TRUNCATED + tail
+  const forHead = Math.min(head.length, Math.max(room - tail.length, Math.floor(room * 0.4)))
+  if (tail.length <= room - forHead) return head.slice(0, forHead) + TRUNCATED + tail
+  return `${head.slice(0, forHead)}${TRUNCATED}\n${tail.slice(tail.length - Math.max(0, room - forHead - 1))}`
 }
 
 export function buildHandoff(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread): {
@@ -483,7 +507,7 @@ export function buildHandoff(history: readonly HistoryMessage[], profileId: stri
   if (saved) {
     const later = lines.reduce((total, line) => total + line.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - later) - 2
-    pinned = checkpointBlock(saved.text, saved.recent, cap)
+    pinned = checkpointBlock(saved.shown ?? saved.text, saved.recent, cap)
     budget -= pinned.length + 2
   }
   const content = trimToBudget(lines, budget)

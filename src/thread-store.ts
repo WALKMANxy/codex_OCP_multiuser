@@ -16,6 +16,8 @@ export interface StoredThread {
   handoffCheckpoint?: string
   /** The OpenCode checkpoint (its compaction message ID) Codex was last asked to compact this thread for. */
   compactionAttemptedFor?: string
+  /** The OpenCode checkpoint (a hash of its summary) Codex compacted the thread by itself after. */
+  compactedCheckpoint?: string
   codeMode?: boolean
   toolNames?: Record<string, string>
   /** Commands the plugin's stop ended (see CodexBridge.dispose): the chat's next reply says so once. */

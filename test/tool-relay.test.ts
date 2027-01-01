@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CodexBridge } from "../src/codex-bridge.js"
 import { mcpQuestions } from "../src/question-bridge.js"
-import { snapshotTools, TOOL_RESULT_LOST, transcriptToolResults } from "../src/tool-relay.js"
+import { endedToolMessage, snapshotTools, TOOL_RESULT_LOST, transcriptToolResults } from "../src/tool-relay.js"
 import { rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -394,6 +394,39 @@ describe("a compaction that drops the tool results from the next prompt never le
     expect(TOOL_RESULT_LOST).toMatch(/may already have run/)
     expect(TOOL_RESULT_LOST).not.toMatch(/run the tool again if/i)
   })
+  for (const [name, event, reply] of [
+    ["a result kept as its tool ended is used when OpenCode's stored context starts at the checkpoint",
+      { status: "completed", result: { content: [{ type: "text", text: "as it ended" }] } }, { success: true, contentItems: [{ type: "inputText", text: "as it ended" }] }],
+    ["so is its error", { status: "error", error: { message: "boom" } }, { success: false, contentItems: [{ type: "inputText", text: "boom" }] }],
+  ] as [string, unknown, unknown][]) {
+    test(name, async () => {
+      const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })
+      const bridge = new CodexBridge(fixture.manager, {
+        cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+        history: async () => [],
+      })
+      try {
+        const model = bridge.model(fixture.profile, "gpt-test")
+        const initial = call("u1", "use tool")
+        const reader = (await model.doStream(initial)).stream.getReader()
+        // The tool can end before the step that called it does.
+        for (let captured = false; ;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value.type === "tool-call" && !captured) {
+            captured = true
+            bridge.captureToolResults("other-chat", [endedToolMessage({ id: "tool-1", status: "completed", result: { content: "not this chat's" } })])
+            bridge.captureToolResults("chat", [endedToolMessage({ id: "tool-1", ...(event as object) })])
+          }
+        }
+        await drain((await model.doStream(compacted(initial))).stream)
+        expect((await fixture.log()).filter((message) => message.result?.contentItems).map((message) => message.result)).toEqual([reply])
+      } finally {
+        await bridge.dispose()
+        await fixture.dispose()
+      }
+    })
+  }
   for (const [name, state, reply] of cases) {
     test(name, async () => {
       const fixture = await serverFixture({ turns: [[request(), delta("continued"), { complete: "completed" }]] })
@@ -449,7 +482,7 @@ describe("tool steps report the usage Codex sends once their call's result is ba
       const third = await drain((await model.doStream(resume(secondOptions, "tool-2"))).stream)
       expect([first, second, third].map((parts) => parts.at(-1)?.type === "finish" && (parts.at(-1) as any).finishReason.unified))
         .toEqual(["tool-calls", "tool-calls", "stop"])
-      expect([first, second, third].map(total)).toEqual([undefined, 21_901, 22_028])
+      expect([first, second, third].map(total)).toEqual([undefined, 21_901, 22_028 - 24]) // less the output that request read
       // Every request's output is counted once.
       expect([first, second, third].map((parts) => (parts.at(-1) as any).usage.outputTokens.total)).toEqual([undefined, 43, 29])
     } finally {
@@ -480,6 +513,92 @@ describe("tool steps report the usage Codex sends once their call's result is ba
       }
     })
   }
+})
+
+describe("OpenCode compacts in the middle of a Codex turn", () => {
+  const event = (method: string, params: Record<string, unknown>) => ({ notify: { method, params: { threadId: "$THREAD", turnId: "$TURN", ...params } } })
+  const usage = (inputTokens: number, outputTokens = 1) => event("thread/tokenUsage/updated", {
+    tokenUsage: { last: { inputTokens, cachedInputTokens: inputTokens, outputTokens, reasoningOutputTokens: 0 }, modelContextWindow: null },
+  })
+  const dynamic = (id: string) => event("item/started", { item: { type: "dynamicToolCall", id, namespace: "opencode", tool: "execute" } })
+  const ownCompaction = [event("item/started", { item: { type: "contextCompaction", id: "cc" } }), event("item/completed", { item: { type: "contextCompaction", id: "cc" } })]
+  const sizeOf = (parts: LanguageModelV3StreamPart[]) => {
+    const { inputTokens, outputTokens } = (parts.at(-1) as any).usage
+    return inputTokens.total + outputTokens.total
+  }
+  const checkpoint = (summary: string) => ({
+    role: "user" as const,
+    content: [{ type: "text" as const, text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>${summary}</summary>\n</conversation-checkpoint>` }],
+  })
+  const run = async (steps: unknown[][], next: (bridge: CodexBridge, sizes: number[], log: () => Promise<any[]>) => Promise<void>, summaries = ["digest", "digest", "digest"]) => {
+    const fixture = await serverFixture({
+      turns: [[...steps.flatMap((step, i) => [...step, dynamic(`tool-${i}`), request("execute", `tool-${i}`)]), delta("done"), { complete: "completed" }]],
+      handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
+    })
+    let stored: any[] = []
+    const bridge = new CodexBridge(fixture.manager, {
+      cwd: fixture.dir, paths: { homeDir: fixture.dir }, selection: (_, model) => ({ model, fast: false, codeMode: true, mode: "auto" as const }),
+      history: async () => stored,
+    })
+    try {
+      const model = bridge.model(fixture.profile, "gpt-test")
+      const initial = call("u1", "use tools")
+      const sizes = [sizeOf(await drain((await model.doStream(initial)).stream))]
+      for (const i of steps.keys()) {
+        // OpenCode's request after its compaction: the checkpoint, then the tool call it ran.
+        const options = resume(initial, `tool-${i}`)
+        options.prompt = [checkpoint(summaries[i]), ...options.prompt.filter((message) => message.role === "assistant" || message.role === "tool")]
+        sizes.push(sizeOf(await drain((await model.doStream(options)).stream)))
+      }
+      const threadId = (await fixture.log()).find((message) => message.method === "turn/start")?.params.threadId
+      const after = call("u2", "and now?")
+      after.prompt = [checkpoint(summaries[steps.length - 1]), ...after.prompt.filter((message) => message.role === "user")]
+      stored = [
+        { type: "user", id: "u1", text: "use tools" },
+        { type: "compaction", id: "cp", status: "completed", summary: summaries[steps.length - 1], metadata: { codexMultiuserCompaction: { profileId: fixture.profile.id, threadId } } },
+        { type: "user", id: "u2", text: "and now?" },
+      ]
+      await drain((await model.doStream(after)).stream)
+      await next(bridge, sizes, fixture.log)
+    } finally {
+      await bridge.dispose()
+      await fixture.dispose()
+    }
+  }
+  const compactions = (log: any[]) => log.filter((message) => message.method === "thread/compact/start").length
+
+  test("the size that set it off doesn't set off another one after every step; the next turn compacts", async () => {
+    await run([[usage(221_000)], [usage(223_000)], [usage(224_000)]], async (_, sizes, log) => {
+      expect(sizes[0]).toBe(221_001)
+      for (const size of sizes.slice(1, 3)) {
+        expect(size).toBeLessThan(219_000 - 20_000)
+        expect(size).toBeGreaterThan(150_000)
+      }
+      expect(compactions(await log())).toBe(1)
+    })
+  })
+
+  test("once Codex compacted itself the real size counts again, and the next turn doesn't compact again", async () => {
+    await run([[usage(221_000)], [...ownCompaction, usage(30_000)], [usage(222_000)]], async (_, sizes, log) => {
+      expect(sizes.slice(0, 3)).toEqual([221_001, 30_001, 222_001])
+      expect(compactions(await log())).toBe(0)
+    })
+  })
+
+  test("after its own compaction a turn that grows past the trigger again is handled like the first time", async () => {
+    await run([[usage(221_000)], [...ownCompaction, usage(222_000)], [usage(223_000)]], async (_, sizes, log) => {
+      expect(sizes[1]).toBe(222_001)
+      expect(sizes[2]).toBeLessThan(219_000 - 20_000)
+      expect(compactions(await log())).toBe(1)
+    }, ["digest", "digest again", "digest again"])
+  })
+
+  test("a compaction set off by a size from before Codex compacted asks for no other", async () => {
+    await run([[usage(221_000)], ownCompaction, [usage(40_000)]], async (_, sizes, log) => {
+      expect(sizes[2]).toBe(40_001)
+      expect(compactions(await log())).toBe(0)
+    }, ["digest", "digest again", "digest again"])
+  })
 })
 
 // Regression guard (passes on dev too): with no step open there is nothing to hand over, and the

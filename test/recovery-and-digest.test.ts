@@ -47,6 +47,13 @@ test("a handoff gives Codex the messages OpenCode kept beside a checkpoint, and 
   const huge = buildHandoff(promptHistory([checkpoint("summary", `${"r".repeat(40_000)} NEWEST REQUEST`), user("go on")]), "codex")!
   expect(huge.text.length).toBeLessThanOrEqual(16_100)
   expect(huge.text).toEndWith("NEWEST REQUEST")
+  expect(huge.text).toContain("[Conversation checkpoint]: summary")
+  // Both too long: the summary keeps its start, 40% of the room.
+  const both = buildHandoff(promptHistory([checkpoint("S".repeat(40_000), `${"r".repeat(40_000)} NEWEST REQUEST`), user("go on")]), "codex")!
+  expect(both.text.length).toBeLessThanOrEqual(16_100)
+  expect(both.text).toEndWith("NEWEST REQUEST")
+  expect(both.text.match(/S{9,}/)![0].length).toBeGreaterThan(6_000)
+  expect(both.text.match(/r{9,}/)![0].length).toBeGreaterThan(8_000)
   // From OpenCode's stored messages too.
   const stored = sessionHistory([{ type: "compaction", id: "c1", status: "completed", summary: "what happened", recent }])!
   expect(buildHandoff(stored, "codex")!.text).toContain("NEWEST REQUEST")

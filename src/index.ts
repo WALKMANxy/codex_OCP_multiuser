@@ -21,7 +21,7 @@ import { CodexMultiuserRpc } from "./rpc.js"
 import { WindowsSandbox } from "./sandbox.js"
 import { SandboxUsersSync } from "./sandbox-sync.js"
 import { ServerManager, type ServerManagerOptions } from "./server-manager.js"
-import { isRelayedTool } from "./tool-relay.js"
+import { endedToolMessage, isRelayedTool } from "./tool-relay.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
 import { blockedSessionTool, insertSessionLinkAsk, sessionLinkTools } from "./session-link.js"
 import { UsageTracker } from "./usage.js"
@@ -317,6 +317,9 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
         registrations.push(await (ctx as any).tool.hook("execute.before", (event: any) => {
           const reason = blockedSessionTool(String(event?.tool ?? ""))
           if (reason) throw new Error(reason)
+        }))
+        registrations.push(await (ctx as any).tool.hook("execute.after", (event: any) => {
+          bridge.captureToolResults(String(event?.sessionID), [endedToolMessage(event)])
         }))
       } catch {}
     }
@@ -636,17 +639,24 @@ export async function setupCodex(ctx: Plugin.Context, serverOptions: Partial<Ser
             }
             // A subagent's result or another session's message (synthetic) too: Codex gets it
             // mid-turn, as the user's own messages, not only once its whole turn ends.
-            if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" &&
-                !payload.files?.length && !payload.skills?.length && !payload.agents?.length) {
+            if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string") {
               const { inboxID } = event.data
-              const pending = new AbortController()
-              steering.set(inboxID, pending)
-              background(bridge.steerSession(sessionID, inboxID, payload.text, pending.signal).finally(() => {
-                if (steering.get(inboxID) === pending) steering.delete(inboxID)
-              }))
+              // With files, skills or agents only OpenCode can hand it over: the step ends soon for it.
+              if (payload.files?.length || payload.skills?.length || payload.agents?.length) bridge.requestDelivery(sessionID, inboxID)
+              else {
+                const pending = new AbortController()
+                steering.set(inboxID, pending)
+                background(bridge.steerSession(sessionID, inboxID, payload.text, pending.signal).finally(() => {
+                  if (steering.get(inboxID) === pending) steering.delete(inboxID)
+                }))
+              }
             }
           } else if (event.type === "session.inbox.cancelled" || event.type === "session.inbox.delivery.changed") {
-            if (event.type === "session.inbox.cancelled" || event.data.delivery === "queue") steering.get(event.data.inboxID)?.abort()
+            const { inboxID } = event.data
+            if (event.type === "session.inbox.cancelled" || event.data.delivery === "queue") {
+              steering.get(inboxID)?.abort()
+              bridge.cancelDelivery(sessionID, inboxID, event.type === "session.inbox.cancelled")
+            } else if (!steering.has(inboxID)) bridge.requestDelivery(sessionID, inboxID)
           } else if (event.type === "session.deleted") {
             latestUser.delete(sessionID)
             for (const profile of profiles.values()) {
