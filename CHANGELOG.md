@@ -14,6 +14,7 @@
 - Chats could be compacted too early after long turns: all of a turn's output was added to a context size that already held most of it.
 - When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost, and Codex was told they couldn't be recovered. OpenCode often prepares its summary ahead of time, so the plugin never saw them. They are now kept as soon as each tool ends.
 - A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
+- When your first message to Codex after another model set off a compaction, Codex didn't get that compaction's summary.
 
 ## 0.2.7 (2026-12-31)
 
