@@ -11,7 +11,7 @@ import { resetText } from "./usage-format.js"
 import { redactSecrets } from "./debug-stream.js"
 import {
   buildHandoff, checkpointSummary, summaryKey, checkpointToCompact, compactionCoverage, compactionDigest, endsWithOwnToolResults, isLocalAssistant, isWakeText, needsSessionHistory,
-  foldedTail, keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, withAppliedCheckpoint, type HistoryMessage, type RecordedPrompt,
+  foldedTail, keptTailFromPrompts, parseSideQuestion, promptHistory, restoreMessageIds, sessionHistory, WAKE_TEXT, storedHandoff, type HistoryMessage, type RecordedPrompt,
 } from "./handoff.js"
 import type { RequestId, ThreadItem, ThreadStartResponse, ThreadTokenUsage, TurnInfo, UserInput } from "./protocol.js"
 import { mcpQuestions, nativeQuestions } from "./question-bridge.js"
@@ -2427,7 +2427,10 @@ export class CodexBridge {
       const raw = run.userMessageId && needsSessionHistory(prior, run.stored)
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
       const stored = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
-      const handoff = buildHandoff(stored ? withAppliedCheckpoint(stored, prior) : prior, run.profile.id, run.stored)
+      const whole = raw && sessionHistory(raw)
+      const handoff = stored && whole
+        ? storedHandoff(stored, whole, prior, run.profile.id, run.stored)
+        : buildHandoff(prior, run.profile.id, run.stored)
       if (handoff) {
         input.unshift(textInput(handoff.text))
         run.handoffCheckpoint = handoff.checkpoint
@@ -2435,7 +2438,6 @@ export class CodexBridge {
       // OpenCode stores the compaction after the message that triggered it, so the checkpoint the
       // prompt starts from is looked for in the whole stored history, not only before that message.
       // (Codex's compaction leaves its background terminals running: probed on app-server.)
-      const whole = raw && sessionHistory(raw)
       const checkpoint = whole && checkpointToCompact(prior, whole, run.profile.id, run.stored)
       if (checkpoint) await this.compactForCheckpoint(run, checkpoint)
     }

@@ -284,6 +284,25 @@ export function withAppliedCheckpoint(stored: readonly HistoryMessage[], request
   })
 }
 
+/**
+ * The handoff of a chat's stored history up to the current message. OpenCode stores a compaction after
+ * the message that set it off, so `stored` may end before the checkpoint the request starts from: with
+ * something to hand over, that checkpoint (from the `whole` history) then stands for what came before it.
+ */
+export function storedHandoff(
+  stored: readonly HistoryMessage[],
+  whole: readonly HistoryMessage[],
+  request: readonly HistoryMessage[],
+  profileId: string,
+  thread?: StoredThread,
+): ReturnType<typeof buildHandoff> {
+  const handoff = buildHandoff(withAppliedCheckpoint(stored, request), profileId, thread)
+  const applied = request.findLast((message) => message.role === "checkpoint")
+  const last = whole.findLast((message) => message.role === "checkpoint")
+  if (!handoff || !applied || !last || !applied.text.trim().endsWith(last.text.trim()) || stored.some((message) => message.id === last.id)) return handoff
+  return buildHandoff([...stored, ...withAppliedCheckpoint([last], [applied])], profileId, thread) ?? handoff
+}
+
 export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
   const last = prompt.findLastIndex((message) => message.role === "user" && !checkpointSummary(partText(message.content)))
   return prompt.slice(0, last < 0 ? 0 : last).flatMap((message): HistoryMessage[] => {

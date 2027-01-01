@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, WAKE_TEXT, withAppliedCheckpoint } from "../src/handoff.js"
+import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, storedHandoff, WAKE_TEXT, withAppliedCheckpoint } from "../src/handoff.js"
 
 test("a checkpoint's summary ends before the recent context, whatever the texts hold", () => {
   const text = (summary: string, recent: string) =>
@@ -314,4 +314,23 @@ test("a checkpoint goes to Codex as the request has it, and is still known by it
   // Another checkpoint than the stored one: left as it is.
   expect(withAppliedCheckpoint(stored, [{ role: "checkpoint", text: "something else" }])).toEqual(stored)
   expect(withAppliedCheckpoint(stored, [])).toEqual(stored)
+})
+
+test("a compaction set off by the message itself is handed over, though OpenCode stores it after that message", () => {
+  const before = [
+    { role: "checkpoint" as const, text: "older digest", id: "c1" },
+    { role: "user" as const, text: "ship it", id: "u1" },
+    { role: "assistant" as const, text: "shipped", id: "a1", profileId: "claude1" },
+  ]
+  const whole = [...before, { role: "user" as const, text: "and now?", id: "u2" }, { role: "checkpoint" as const, text: "digest", id: "c2" }]
+  const request = [{ role: "checkpoint" as const, text: "Claude's own summary\n\ndigest", recent: "[User]: kept" }]
+  const handoff = storedHandoff(before, whole, request, "codex-default")!
+  expect(handoff.text).toContain("Claude's own summary\n\ndigest")
+  expect(handoff.text).toContain("[User]: kept")
+  expect(handoff.text).not.toContain("older digest")
+  // Nothing of another model's to hand over: Codex has it all in its thread.
+  const own = before.map((message) => message.role === "assistant" ? { ...message, profileId: "codex-default" } : message)
+  expect(storedHandoff(own, whole, request, "codex-default", { threadId: "t", lastTurnId: "turn" } as any)).toBeUndefined()
+  // The request starts from another checkpoint than the newest stored one.
+  expect(storedHandoff(before, whole, [{ role: "checkpoint", text: "older digest" }], "codex-default")!.text).toContain("older digest")
 })
