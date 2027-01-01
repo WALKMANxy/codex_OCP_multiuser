@@ -356,8 +356,10 @@ type Finish = Extract<Part, { type: "finish" }>
 /** Text that shows as nothing, though OpenCode counts it as visible output (see quietStop). */
 export const QUIET_TEXT = "\u200B"
 
-/** OpenCode's own message after a step that showed nothing (see quietStop): it tells a working Codex nothing. */
-const isEmptyStepNudge = (text: string) => text.trim().startsWith("Your previous response had no visible output.")
+/** OpenCode's own message after a step that showed nothing (see quietStop): it tells a working Codex nothing. Only its exact words: a user may quote them. */
+const isEmptyStepNudge = (message: LanguageModelV3CallOptions["prompt"][number]) => message.role === "user" &&
+  messageText(message).trim() === "Your previous response had no visible output. Continue and produce a visible response." &&
+  !message.content.some((part) => part.type === "file")
 
 /** Whether OpenCode counts this part as visible output of its step (reasoning doesn't). */
 export function isVisiblePart(part: Part): boolean {
@@ -549,8 +551,8 @@ interface Run {
   usageFresh?: boolean
   /** Codex is compacting: usage reported meanwhile is the compaction's, not the context size. */
   compacting?: boolean
-  /** The summary of the checkpoint the turn's latest request starts from, if OpenCode compacted the chat. */
-  checkpoint?: string
+  /** The checkpoint the turn's latest request starts from, if OpenCode compacted the chat. */
+  checkpoint?: { readonly summary: string; readonly id?: string }
   /**
    * The most a step reports as its context size, from a compaction by OpenCode in the middle of the
    * turn (Codex can't follow until it ends) until Codex's own: OpenCode would compact after every step.
@@ -634,12 +636,18 @@ function usageFor(last?: ThreadTokenUsage["last"], output = last?.outputTokens, 
   }
 }
 
-/** The summary of the checkpoint a request's prompt starts from. */
-function appliedCheckpoint(options: LanguageModelV3CallOptions): string | undefined {
+/** The checkpoint a request's prompt starts from. */
+function appliedCheckpoint(options: LanguageModelV3CallOptions): Run["checkpoint"] {
   for (const message of options.prompt.toReversed()) {
     const summary = message.role === "user" ? checkpointSummary(messageText(message)) : undefined
-    if (summary) return summary
+    const id = message.providerOptions?.codexMultiuser?.messageId
+    if (summary) return { summary, ...(typeof id === "string" ? { id } : {}) }
   }
+}
+
+/** Its ID tells a checkpoint from another: two in a row can have the same summary (a turn of only tool calls). */
+function sameCheckpoint(a: Run["checkpoint"], b: Run["checkpoint"]): boolean {
+  return a?.id && b?.id ? a.id === b.id : a?.summary === b?.summary
 }
 
 function latestInput(options: LanguageModelV3CallOptions): PromptInput {
@@ -1690,19 +1698,19 @@ export class CodexBridge {
   /** OpenCode may have compacted the chat between two steps of the turn (see Run.sizeCap). */
   private followCheckpoint(run: Run, options: LanguageModelV3CallOptions) {
     const checkpoint = appliedCheckpoint(options)
-    if (!checkpoint || checkpoint === run.checkpoint) return
+    if (!checkpoint || sameCheckpoint(checkpoint, run.checkpoint)) return
     run.checkpoint = checkpoint
     const size = this.reportedSizes.get(run.key)
     // Set off by a size from before Codex compacted: there is nothing left to shrink.
     if (run.compactedSinceReport) this.noteCompacted(run)
     // Below what set it off, with room for the results and messages OpenCode adds to it.
-    else if (size) run.sizeCap = Math.round(size * 0.85)
+    else if (size) run.sizeCap = Math.round(size * 0.7)
   }
 
   /** Codex compacted the thread since OpenCode applied the chat's checkpoint: the next turn doesn't ask for it again. */
   private noteCompacted(run: Run) {
     if (!run.sessionId || !run.stored || !run.checkpoint) return
-    run.stored = { ...run.stored, compactedCheckpoint: summaryKey(run.checkpoint) }
+    run.stored = { ...run.stored, compactedCheckpoint: summaryKey(run.checkpoint.summary), compactedCheckpointId: run.checkpoint.id }
     this.writeStored(run, run.sessionId, run.stored)
   }
 
@@ -1788,7 +1796,7 @@ export class CodexBridge {
     attached(this.attach(run, controller, options))
     const last = options.prompt.findLast((message) => message.role === "user")
     // OpenCode's nudge took the place of the messages the step was handed over for: they still need a boundary.
-    if (last && isEmptyStepNudge(messageText(last))) for (const id of run.steerPending.keys()) run.steerPending.set(id, false)
+    if (last && isEmptyStepNudge(last)) for (const id of run.steerPending.keys()) run.steerPending.set(id, false)
     // Steered messages up to this request's own are delivered now.
     const seen = latestInput(options).id
     if (seen && run.steerPending.has(seen)) {
@@ -1992,7 +2000,7 @@ export class CodexBridge {
       if ((own < 0 || !id) && index < output) return []
       if (id && (run.admitted.has(id) || steered?.has(id) || sent?.has(id) ||
           run.stored?.steeredMessageIds?.includes(id) || run.stored?.sentMessageIds?.includes(id))) return []
-      if (index < lastAssistant || inputKind(message) !== kind || isEmptyStepNudge(messageText(message))) return []
+      if (index < lastAssistant || inputKind(message) !== kind || isEmptyStepNudge(message)) return []
       return [{ message, id }]
     })
   }
@@ -2428,9 +2436,11 @@ export class CodexBridge {
         ? await this.options.history?.(run.sessionId).catch(() => undefined) : undefined
       const stored = raw && sessionHistory(raw, run.batchStart?.id ?? run.userMessageId)
       const whole = raw && sessionHistory(raw)
+      const from = run.batchStart?.index ?? options.prompt.findLastIndex((message) => message.role === "user")
+      const current = options.prompt.slice(from).filter((message) => message.role === "user").map(messageText)
       const handoff = stored && whole
-        ? storedHandoff(stored, whole, prior, run.profile.id, run.stored)
-        : buildHandoff(prior, run.profile.id, run.stored)
+        ? storedHandoff(stored, whole, prior, run.profile.id, run.stored, current)
+        : buildHandoff(prior, run.profile.id, run.stored, current)
       if (handoff) {
         input.unshift(textInput(handoff.text))
         run.handoffCheckpoint = handoff.checkpoint

@@ -3,7 +3,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { CodexBridge } from "../src/codex-bridge.js"
-import { buildHandoff, checkpointSummary, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, sessionHistory, storedHandoff, WAKE_TEXT, withAppliedCheckpoint } from "../src/handoff.js"
+import { buildHandoff, checkpointSummary, compactionDigest, COMPACTION_MARKER, foldedTail, promptHistory, recentEntries, restoreMessageIds, sessionHistory, storedHandoff, WAKE_TEXT, withAppliedCheckpoint, withMessageIdMarker } from "../src/handoff.js"
 
 test("a checkpoint's summary ends before the recent context, whatever the texts hold", () => {
   const text = (summary: string, recent: string) =>
@@ -333,4 +333,69 @@ test("a compaction set off by the message itself is handed over, though OpenCode
   expect(storedHandoff(own, whole, request, "codex-default", { threadId: "t", lastTurnId: "turn" } as any)).toBeUndefined()
   // The request starts from another checkpoint than the newest stored one.
   expect(storedHandoff(before, whole, [{ role: "checkpoint", text: "older digest" }], "codex-default")!.text).toContain("older digest")
+})
+
+test("another model's turn of only tool calls is handed over too, with the checkpoint its next message set off", () => {
+  const raw = [
+    user("u0", "old"),
+    { type: "assistant", id: "a0", model: { providerID: "claude1" }, content: [{ type: "tool", id: "c", name: "execute", state: { status: "completed" } }] },
+    user("u2", "next"),
+    checkpoint("cp", "must preserve sqlite"),
+  ]
+  const request = [{ role: "checkpoint" as const, text: "must preserve sqlite", recent: "[User]: old\n\n[Assistant tool call]: execute\n\n[User]: first\n\n[User]: next" }]
+  const { text } = storedHandoff(sessionHistory(raw, "u2")!, sessionHistory(raw)!, request, "codex-default", undefined, ["first", "next"])!
+  expect(text).toContain("must preserve sqlite")
+  expect(text).toContain("[User]: old")
+  // Codex gets the messages themselves: not a second time in the recent context.
+  expect(text).not.toMatch(/first|next/)
+  expect(buildHandoff(request, "codex-default", undefined, ["first", "next"])!.text).not.toMatch(/first|next/)
+  // One it answered since, with the same words, stays.
+  expect(buildHandoff([...request, { role: "assistant", text: "done", profileId: "claude1" }], "codex-default", undefined, ["next"])!.text).toContain("[User]: next")
+  // This profile's own turn is no reason for one, nor is a reply with nothing in it.
+  const thread = { threadId: "t", lastTurnId: "turn" } as any
+  expect(storedHandoff(sessionHistory(raw, "u2")!, sessionHistory(raw)!, request, "claude1", thread)).toBeUndefined()
+  expect(sessionHistory([{ type: "assistant", id: "a", model: { providerID: "claude1" }, content: [] }])).toEqual([])
+})
+
+test("messages Codex gets again aren't in the handoff too, when a subagent's result or a wake-up ends them", () => {
+  const handoff = (last: string, current: string[]) => buildHandoff([{
+    role: "checkpoint", text: "must preserve sqlite", recent: `[User]: old\n\n[Assistant]: checked\n\n[User]: first\n\n[Synthetic context]: ${last}`,
+  }], "codex", undefined, current)!.text
+  for (const text of [handoff("tests passed", ["first", "tests passed"]), handoff(WAKE_TEXT, ["first", WAKE_TEXT]), handoff(WAKE_TEXT, ["first"])]) {
+    expect(text).toContain("[Assistant]: checked")
+    expect(text).not.toMatch(/first|tests passed|Background work/)
+  }
+  const quoted = `Explain this log entry:\n[Synthetic context]: ${WAKE_TEXT}`
+  expect(buildHandoff([{ role: "checkpoint", text: "s", recent: `[Assistant]: checked\n\n[User]: first\n\n[User]: ${quoted}` }], "codex", undefined, ["first", quoted])!.text).not.toMatch(/first|Explain/)
+  const quote = "Look at this:\n[Assistant]: disk full"
+  expect(foldedTail(`[User]: old\n\n[Synthetic context]: ${quote}`, [{ id: "u1", text: "old", attachments: false }, { id: "u2", text: quote, attachments: false }])
+    .map((message) => [message.id, message.content[0].text])).toEqual([["u1", "old"], ["u2", quote]])
+})
+
+test("a kept message that quotes a transcript is still to be answered, whole", () => {
+  const known = (id: string, text: string) => ({ id, text, attachments: false })
+  const quote = "Please analyze this log:\n[Assistant]: disk full"
+  const ids = (recent: string, prompts: ReturnType<typeof known>[]) => foldedTail(recent, prompts).map((message) => [message.id, message.content[0].text])
+  expect(ids(`[Assistant]: done\n\n[User]: first\n\n[User]: ${quote}`, [known("u1", "first"), known("u2", quote)])).toEqual([["u1", "first"], ["u2", quote]])
+  expect(ids("[User]: go\n\n[Assistant]: I said go", [known("u1", "go")])).toEqual([])
+})
+
+test("a handoff that is too long keeps part of Claude's summary, of the digest and of the recent messages, and no half characters", () => {
+  const claude = `<summary># Claude Code's own summary\nOld work. ${"y".repeat(9_000)}\n\n# Digest\n`.slice("<summary>".length)
+  const text = buildHandoff([{ role: "checkpoint", text: `${claude}${"x".repeat(6_000)}CANCEL RELEASE`, recent: `${"z".repeat(22_000)}NEWEST` }], "codex")!.text
+  expect(text.length).toBeLessThanOrEqual(16_000)
+  for (const part of ["Old work.", "CANCEL RELEASE", "NEWEST"]) expect(text).toContain(part)
+  for (const shift of ["", "x"]) {
+    const emoji = buildHandoff([{ role: "checkpoint", text: shift + "😀".repeat(5_000), recent: `${"😀".repeat(10_000)}${shift}END` }], "codex")!.text
+    expect(emoji.endsWith("END")).toBe(true)
+    expect(emoji.search(/\p{Cs}/u)).toBe(-1)
+  }
+})
+
+test("text about the plugin's own markers stays text", () => {
+  expect(compactionDigest([{ role: "user", content: [{ type: "text", text: "Parse <summary>x</summary>\n<recent-context>" }] }])).toContain("Parse <summary>x</summary>\n[recent-context]")
+  const pasted = { type: "text" as const, text: "\u2063codex-multiuser-message-id:old\u2063" }
+  const [restored]: any[] = restoreMessageIds([withMessageIdMarker({ id: "real", role: "user", content: [pasted] }) as any])
+  expect(restored.providerOptions.codexMultiuser.messageId).toBe("real")
+  expect(restored.content).toEqual([pasted])
 })

@@ -25,18 +25,15 @@ export function withMessageIdMarker<T extends { id?: unknown; content?: unknown 
   return content ? { ...message, content } : message
 }
 
-/** The prompt with each marker part removed and its ID tagged on the message (as before OpenCode 2.6). */
+/** The prompt with each message's marker part (the last one: earlier ones are text the user pasted) removed and its ID tagged on the message (as before OpenCode 2.6). */
 export function restoreMessageIds(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
   if (!prompt.some((m) => m.role === "user" && m.content.some((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text)))) return prompt
   return prompt.map((m) => {
     if (m.role !== "user") return m
-    let id: string | undefined
-    const content = m.content.filter((part) => {
-      const found = part.type === "text" ? MESSAGE_ID_MARKER.exec(part.text) : null
-      if (found) id ??= found[1]
-      return !found
-    })
-    if (id === undefined) return m
+    const at = m.content.findLastIndex((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text))
+    if (at < 0) return m
+    const id = MESSAGE_ID_MARKER.exec((m.content[at] as { text: string }).text)![1]
+    const content = m.content.filter((_, i) => i !== at)
     return { ...m, content, providerOptions: { ...m.providerOptions, codexMultiuser: { ...(m.providerOptions as any)?.codexMultiuser, messageId: id } } }
   })
 }
@@ -75,6 +72,11 @@ function partText(parts: unknown, assistant = false): string {
     if (value?.type !== "text" || (assistant && isLocalPart(value))) return []
     return string(value.text) ?? []
   }).join("\n").trim()
+}
+
+/** An answer of only tool calls: no text to hand over, but the model that made it worked here. */
+function hasToolCall(parts: unknown): boolean {
+  return Array.isArray(parts) && parts.some((part) => ["tool", "tool-call"].includes(String(record(part)?.type)))
 }
 
 function isLocalPart(part: unknown) {
@@ -205,20 +207,43 @@ export function keptTailFromPrompts(recent: string | undefined, prompts: readonl
   return unseen.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
 }
 
+/** What precedes this message in a recent context that ends with it word for word; undefined when it doesn't. */
+function beforeEntry(recent: string, text: string): string | undefined {
+  const body = text.replace(/\r\n?/g, "\n").trim()
+  if (!body) return
+  for (const label of ["[User]: ", "[Synthetic context]: "]) {
+    if (!recent.endsWith(label + body)) continue
+    const before = recent.slice(0, recent.length - label.length - body.length)
+    if (!before || before.endsWith("\n")) return before.trimEnd()
+  }
+}
+
 /**
  * The messages a checkpoint kept only as text and nobody answered, from that text: when they can't be
  * matched to the recorded prompts (a restart, attachments), Codex must still get them, or the turn
  * would end without a word. Those recorded keep their IDs, so one Codex already has isn't sent again.
  */
 export function foldedTail(recent: string | undefined, prompts: readonly RecordedPrompt[]): any[] {
-  const entries = recentEntries(recent ?? "")
   const used = new Set<string>()
+  // First those the stretch ends with word for word: what they quote can look like other entries.
+  let rest = (recent ?? "").replace(/\r\n?/g, "\n").trimEnd()
+  const whole: any[] = []
+  for (const prompt of prompts.toReversed()) {
+    const text = prompt.text.replace(/\r\n?/g, "\n").trim()
+    const before = used.has(prompt.id) ? undefined : beforeEntry(rest, text)
+    if (before === undefined) continue
+    used.add(prompt.id)
+    whole.unshift({ id: prompt.id, role: "user", content: [{ type: "text", text }] })
+    rest = before
+  }
+  const entries = recentEntries(rest)
   // From the newest back: of the same text sent twice, the later one is the later message.
-  return entries.slice(entries.findLastIndex((entry) => entry.role === "assistant") + 1).filter(({ text }) => text).reverse().map(({ text }) => {
+  const folded = entries.slice(entries.findLastIndex((entry) => entry.role === "assistant") + 1).filter(({ text }) => text).reverse().map(({ text }) => {
     const known = prompts.findLast((prompt) => !used.has(prompt.id) && prompt.text.replace(/\r\n?/g, "\n").trim() === text)
     if (known) used.add(known.id)
     return { ...(known ? { id: known.id } : {}), role: "user", content: [{ type: "text", text }] }
   }).reverse()
+  return [...folded, ...whole]
 }
 
 /**
@@ -288,6 +313,7 @@ export function withAppliedCheckpoint(stored: readonly HistoryMessage[], request
  * The handoff of a chat's stored history up to the current message. OpenCode stores a compaction after
  * the message that set it off, so `stored` may end before the checkpoint the request starts from: with
  * something to hand over, that checkpoint (from the `whole` history) then stands for what came before it.
+ * `current`: see buildHandoff.
  */
 export function storedHandoff(
   stored: readonly HistoryMessage[],
@@ -295,12 +321,13 @@ export function storedHandoff(
   request: readonly HistoryMessage[],
   profileId: string,
   thread?: StoredThread,
+  current: readonly string[] = [],
 ): ReturnType<typeof buildHandoff> {
-  const handoff = buildHandoff(withAppliedCheckpoint(stored, request), profileId, thread)
+  const handoff = buildHandoff(withAppliedCheckpoint(stored, request), profileId, thread, current)
   const applied = request.findLast((message) => message.role === "checkpoint")
   const last = whole.findLast((message) => message.role === "checkpoint")
   if (!handoff || !applied || !last || !applied.text.trim().endsWith(last.text.trim()) || stored.some((message) => message.id === last.id)) return handoff
-  return buildHandoff([...stored, ...withAppliedCheckpoint([last], [applied])], profileId, thread) ?? handoff
+  return buildHandoff([...stored, ...withAppliedCheckpoint([last], [applied])], profileId, thread, current) ?? handoff
 }
 
 export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
@@ -309,11 +336,12 @@ export function promptHistory(prompt: LanguageModelV3Prompt): HistoryMessage[] {
     if (message.role !== "user" && message.role !== "assistant") return []
     if (message.role === "assistant" && isLocalAssistant(message)) return []
     const text = partText(message.content, message.role === "assistant")
-    if (!text) return []
+    if (!text && !(message.role === "assistant" && hasToolCall(message.content))) return []
     if (message.role === "user") {
       const summary = checkpointSummary(text)
       // A side question stays a boundary, without its text (it isn't part of the conversation).
-      return summary ? [{ role: "checkpoint", text: summary, ...withRecent(trailingRecent(text)) }] : [{
+      const id = string(message.providerOptions?.codexMultiuser?.messageId)
+      return summary ? [{ role: "checkpoint", text: summary, ...(id ? { id } : {}), ...withRecent(trailingRecent(text)) }] : [{
         role: "user", text: userText(text), id: string(message.providerOptions?.codexMultiuser?.messageId),
       }]
     }
@@ -340,7 +368,7 @@ export function sessionHistory(messages: readonly unknown[], beforeUserId?: stri
     if (message.type === "assistant") {
       if (isLocalAssistant(message)) return []
       const text = partText(message.content, true)
-      if (!text) return []
+      if (!text && !hasToolCall(message.content)) return []
       return [{ role: "assistant", text, id, profileId: string(record(message.model)?.providerID) }]
     }
     if (message.type === "compaction" && message.status === "completed" && typeof message.summary === "string" && message.summary.trim()) {
@@ -426,6 +454,7 @@ export function compactionDigest(messages: readonly any[], options: { coveredByC
   const context = earlier.context && left > 200
     ? earlier.context.length > left ? `[...]${earlier.context.slice(-left)}` : earlier.context : undefined
   const see = "- (see Important Context)"
+  // OpenCode's recent context starts at the first such pair of tags: not at one the conversation talks about.
   return [
     "## Objective", `- ${objective}`, "", "## Requirements", see, "", "## Decisions", see, "",
     "## Work State", "### Completed", see, "", "### Active", `- ${latest}`, "", "### Blocked", "- (none)", "",
@@ -433,7 +462,7 @@ export function compactionDigest(messages: readonly any[], options: { coveredByC
     "## Important Context", `- ${options.coveredByCodex ? DIGEST_NOTES.covered : DIGEST_NOTES.local}`,
     ...(context ? ["", "### Earlier (from the previous summary)", context] : []),
     ...(kept.length ? ["", ...(context ? ["### Since the previous summary"] : []), ...kept] : []),
-  ].join("\n")
+  ].join("\n").replace(/(<\/summary>\s*)<recent-context>/g, "$1[recent-context]")
 }
 
 export function compactionCoverage(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread) {
@@ -454,7 +483,8 @@ export function checkpointToCompact(prompt: readonly HistoryMessage[], history: 
   const made = history.findLast((message) => message.role === "checkpoint")
   if (!applied || !made?.id || !stored?.threadId || made.text.trim() !== applied.text.trim()) return
   if (made.profileId !== profileId || made.threadId !== stored.threadId || made.id === stored.compactionAttemptedFor ||
-      checkpointKey(applied) === stored.compactedCheckpoint) return
+      (checkpointKey(applied) === stored.compactedCheckpoint &&
+        (!applied.id || !stored.compactedCheckpointId || applied.id === stored.compactedCheckpointId))) return
   return made.id
 }
 
@@ -488,6 +518,24 @@ function trimToBudget(lines: string[], budget: number): string[] {
   return tail
 }
 
+/** Claude Code's own summary in a checkpoint of the Claude plugin's, and the heading of the digest after it. */
+const CLAUDE_SUMMARY_START = "# Claude Code's own summary\n"
+const CLAUDE_SUMMARY_END = "\n\n# Digest\n"
+
+/**
+ * A checkpoint's summary cut to `room` characters (plus the marker). With Claude Code's own summary in
+ * it, each of the two gets at least half: that one keeps its start (the request), the digest its end
+ * (the newest part).
+ */
+function clipSummary(text: string, room: number): string {
+  const at = text.includes(CLAUDE_SUMMARY_START) ? text.indexOf(CLAUDE_SUMMARY_END) : -1
+  const body = room - CLAUDE_SUMMARY_END.length
+  if (text.length <= room || at < 0 || body <= 0) return text.slice(0, room) + TRUNCATED
+  const digest = text.slice(at + CLAUDE_SUMMARY_END.length)
+  const forDigest = Math.min(digest.length, Math.max(body - at, Math.floor(body / 2)))
+  return text.slice(0, body - forDigest) + TRUNCATED + CLAUDE_SUMMARY_END + digest.slice(digest.length - forDigest)
+}
+
 /**
  * A checkpoint for the handoff, at most `cap` characters. The recent messages are the newest part:
  * they are kept and the summary is cut instead, down to 40% of the room. Then they lose their start.
@@ -498,11 +546,27 @@ function checkpointBlock(summary: string, recent: string | undefined, cap: numbe
   if (head.length + tail.length <= cap) return head + tail
   const room = Math.max(0, cap - TRUNCATED.length)
   const forHead = Math.min(head.length, Math.max(room - tail.length, Math.floor(room * 0.4)))
-  if (tail.length <= room - forHead) return head.slice(0, forHead) + TRUNCATED + tail
-  return `${head.slice(0, forHead)}${TRUNCATED}\n${tail.slice(tail.length - Math.max(0, room - forHead - 1))}`
+  if (tail.length <= room - forHead) return clipSummary(head, forHead) + tail
+  return `${clipSummary(head, forHead)}\n${tail.slice(tail.length - Math.max(0, room - forHead - 1))}`
 }
 
-export function buildHandoff(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread): {
+/** A checkpoint's recent context without the messages it ends with that Codex gets as its input anyway. */
+function recentBefore(recent: string | undefined, current: readonly string[]): string | undefined {
+  let rest = recent?.replace(/\r\n?/g, "\n").trimEnd() ?? ""
+  const waiting = current.filter((text) => !isWakeText(text))
+  while (rest) {
+    // A whole message first: it can quote a wake-up. One of its own is never anyone's input.
+    const message = waiting.length ? beforeEntry(rest, waiting.at(-1)!) : undefined
+    const before = message ?? beforeEntry(rest, WAKE_TEXT)
+    if (before === undefined) break
+    if (message !== undefined) waiting.pop()
+    rest = before
+  }
+  return rest || undefined
+}
+
+/** `current`: the texts of the user messages Codex gets after the handoff, oldest first. */
+export function buildHandoff(history: readonly HistoryMessage[], profileId: string, stored?: StoredThread, current: readonly string[] = []): {
   text: string; checkpoint?: string
 } | undefined {
   const coveredUser = stored?.lastCoveredUserMessageId ?? stored?.lastUserMessageId
@@ -526,11 +590,12 @@ export function buildHandoff(history: readonly HistoryMessage[], profileId: stri
   if (saved) {
     const later = lines.reduce((total, line) => total + line.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - later) - 2
-    pinned = checkpointBlock(saved.shown ?? saved.text, saved.recent, cap)
+    pinned = checkpointBlock(saved.shown ?? saved.text, conversational.length ? saved.recent : recentBefore(saved.recent, current), cap)
     budget -= pinned.length + 2
   }
   const content = trimToBudget(lines, budget)
-  return { text: [HEADER, ...(pinned ? [pinned] : []), ...content].join("\n\n"), checkpoint: saved && checkpointKey(saved) }
+  // Without halves of a character (an emoji cut in two): Codex refuses a request with one.
+  return { text: [HEADER, ...(pinned ? [pinned] : []), ...content].join("\n\n").replace(/\p{Cs}/gu, ""), checkpoint: saved && checkpointKey(saved) }
 }
 
 /**

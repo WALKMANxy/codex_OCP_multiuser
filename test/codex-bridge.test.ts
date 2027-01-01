@@ -1156,7 +1156,8 @@ describe("a message steered into a running turn is shown in place, and its reque
       expect(texts(first)).toEqual(["before"])
       expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
       expect((await fixture.log()).filter((message) => message.method === "turn/steer")).toHaveLength(0)
-      const request = delivered("inbox-1", "redesign the filter")
+      // It starts like OpenCode's own note to a silent chat, which Codex never gets.
+      const request = delivered("inbox-1", "Your previous response had no visible output. Please redesign the filter")
       ;(request.prompt.at(-1) as any).content.push({ type: "file", mediaType: "image/png", filename: "filter.png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" })
       const rest = await drain((await model.doStream(request)).stream)
       expect(texts(rest)).toEqual(["after"])
@@ -1164,7 +1165,7 @@ describe("a message steered into a running turn is shown in place, and its reque
       expect(log.filter((message) => message.method === "turn/start")).toHaveLength(1)
       const steers = log.filter((message) => message.method === "turn/steer")
       expect(steers.map((message) => message.params.clientUserMessageId)).toEqual(["inbox-1"])
-      expect(JSON.stringify(steers[0].params.input)).toContain("redesign the filter")
+      expect(JSON.stringify(steers[0].params.input)).toContain("Please redesign the filter")
       expect(steers[0].params.input.some((part: any) => /image/i.test(part.type))).toBe(true)
     } finally {
       await bridge.dispose()

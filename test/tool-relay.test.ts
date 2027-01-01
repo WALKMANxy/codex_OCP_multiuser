@@ -526,11 +526,12 @@ describe("OpenCode compacts in the middle of a Codex turn", () => {
     const { inputTokens, outputTokens } = (parts.at(-1) as any).usage
     return inputTokens.total + outputTokens.total
   }
-  const checkpoint = (summary: string) => ({
+  const checkpoint = (summary: string, id?: string) => ({
     role: "user" as const,
+    ...(id ? { providerOptions: { codexMultiuser: { messageId: id } } } : {}),
     content: [{ type: "text" as const, text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>${summary}</summary>\n</conversation-checkpoint>` }],
   })
-  const run = async (steps: unknown[][], next: (bridge: CodexBridge, sizes: number[], log: () => Promise<any[]>) => Promise<void>, summaries = ["digest", "digest", "digest"]) => {
+  const run = async (steps: unknown[][], next: (bridge: CodexBridge, sizes: number[], log: () => Promise<any[]>) => Promise<void>, summaries = ["digest", "digest", "digest"], ids: string[] = []) => {
     const fixture = await serverFixture({
       turns: [[...steps.flatMap((step, i) => [...step, dynamic(`tool-${i}`), request("execute", `tool-${i}`)]), delta("done"), { complete: "completed" }]],
       handlers: { "thread/compact/start": { result: {}, steps: [{ notify: { method: "thread/compacted", params: { threadId: "$THREAD", turnId: "t" } } }] } },
@@ -547,12 +548,12 @@ describe("OpenCode compacts in the middle of a Codex turn", () => {
       for (const i of steps.keys()) {
         // OpenCode's request after its compaction: the checkpoint, then the tool call it ran.
         const options = resume(initial, `tool-${i}`)
-        options.prompt = [checkpoint(summaries[i]), ...options.prompt.filter((message) => message.role === "assistant" || message.role === "tool")]
+        options.prompt = [checkpoint(summaries[i], ids[i]), ...options.prompt.filter((message) => message.role === "assistant" || message.role === "tool")]
         sizes.push(sizeOf(await drain((await model.doStream(options)).stream)))
       }
       const threadId = (await fixture.log()).find((message) => message.method === "turn/start")?.params.threadId
       const after = call("u2", "and now?")
-      after.prompt = [checkpoint(summaries[steps.length - 1]), ...after.prompt.filter((message) => message.role === "user")]
+      after.prompt = [checkpoint(summaries[steps.length - 1], ids[steps.length - 1]), ...after.prompt.filter((message) => message.role === "user")]
       stored = [
         { type: "user", id: "u1", text: "use tools" },
         { type: "compaction", id: "cp", status: "completed", summary: summaries[steps.length - 1], metadata: { codexMultiuserCompaction: { profileId: fixture.profile.id, threadId } } },
@@ -591,6 +592,13 @@ describe("OpenCode compacts in the middle of a Codex turn", () => {
       expect(sizes[2]).toBeLessThan(219_000 - 20_000)
       expect(compactions(await log())).toBe(1)
     }, ["digest", "digest again", "digest again"])
+  })
+
+  test("a later checkpoint with the same summary (only tool calls since) is another one", async () => {
+    await run([[usage(221_000)], [...ownCompaction, usage(222_000)], [usage(223_000)]], async (_, sizes, log) => {
+      expect(sizes[2]).toBeLessThan(219_000 - 20_000)
+      expect(compactions(await log())).toBe(1)
+    }, ["digest", "digest", "digest"], ["cp1", "cp2", "cp2"])
   })
 
   test("a compaction set off by a size from before Codex compacted asks for no other", async () => {
