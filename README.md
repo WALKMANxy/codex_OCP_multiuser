@@ -142,7 +142,7 @@ Files are saved in the plugin's own folder, never in a Codex home: on Windows un
 
 ## Turns, steering, and handoff
 
-Each chat keeps one persistent Codex thread across restarts. Each turn sends only your new message while Codex keeps and caches the history. A message sent while Codex is working joins the running turn (Codex's own steer) instead of starting over. Once Codex takes it, the reply step ends, so your message shows where Codex read it, and Codex's answer continues after it.
+Each chat keeps one persistent Codex thread across restarts. Each turn sends only your new message while Codex keeps and caches the history. A message sent while Codex is working joins the running turn (Codex's own steer) instead of starting over. Once Codex takes it, the reply step ends, so your message shows where Codex read it, and Codex's answer continues after it. A message with files, skills or agents joins at that same point, when OpenCode hands it over.
 
 ### While Codex works
 
@@ -160,7 +160,7 @@ From Codex 0.177.3, a message you send while a command runs reaches Codex at onc
 
 When a chat that started on another model switches to a Codex profile, the first Codex turn receives a summary of the earlier conversation (up to about 16k characters). OpenCode's own system prompt is not sent; Codex brings its own instructions and reads `AGENTS.md` itself.
 
-OpenCode's compaction requests are answered locally without a model call. Once OpenCode applies that checkpoint, the next turn first has Codex compact the thread (shown as "Compacting context…", and Stop interrupts it), once per checkpoint, then sends your message. Codex's own limit for each thread is set 2% of the window above OpenCode's compaction trigger, as a backstop for growth during a long turn. `/codex-compact` asks Codex to compact now. A turn waiting for OpenCode tool results keeps them when a compaction hides them from the chat; if a result is lost anyway, Codex is told the tool may already have run. Interrupting stops the Codex turn and withdraws its open prompts.
+OpenCode's compaction requests are answered locally without a model call. Once OpenCode applies that checkpoint, the next turn first has Codex compact the thread (shown as "Compacting context…", and Stop interrupts it), once per checkpoint, then sends your message. Codex's own limit for each thread is set 2% of the window above OpenCode's compaction trigger, as a backstop for growth during a long turn; once it compacted there, the next turn doesn't compact again. Until then OpenCode is told a size below its trigger, or it would compact after every step. `/codex-compact` asks Codex to compact now. A turn waiting for OpenCode tool results keeps them when a compaction hides them from the chat; if a result is lost anyway, Codex is told the tool may already have run. Interrupting stops the Codex turn and withdraws its open prompts.
 
 ## Coexistence with the Codex desktop app and CLI
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- A message with files or images sent while Codex works now joins the running turn, like a text message, instead of waiting for the turn to end.
+- After a switch from Claude, Codex also gets the summary Claude wrote itself at its last compaction (with claude-opencode-multiuser 0.5.7), not only the digest of the newest turns.
+
+### Fixed
+- OpenCode 2.7 treats a reply step that showed nothing as an empty answer and asks for a visible one. With messages just sent, that request went to Codex as if you had written it. Steps no longer end empty, and it is no longer passed on.
+- A message you took back just before Codex's reply made room for it could stop the turn.
+- In a long turn, OpenCode could compact the chat again after each step, without freeing anything, until Codex compacted its thread. A compaction Codex hasn't followed yet no longer sets off another.
+- Codex was made to compact a second time after it had compacted by itself in a turn.
+- Chats could be compacted too early after long turns: all of a turn's output was added to a context size that already held most of it.
+- When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost, and Codex was told they couldn't be recovered. OpenCode often prepares its summary ahead of time, so the plugin never saw them. They are now kept as soon as each tool ends.
+- A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
+
 ## 0.2.7 (2026-12-31)
 
 ### Fixed
