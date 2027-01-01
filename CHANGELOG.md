@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.8 (2027-01-01)
 
 ### Changed
 - A message with files or images sent while Codex works now joins the running turn, like a text message, instead of waiting for the turn to end.
